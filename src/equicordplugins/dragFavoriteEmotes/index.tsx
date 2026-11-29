@@ -57,6 +57,7 @@ export default definePlugin({
                 {
                     match: /\[(\i\.\i)\](?=.{0,5}\[\i\?\?)/,
                     replace: '[arguments[0].collected.isDragging?"":$1]',
+                    noWarn: true,
                 },
                 {
                     match: /(\[\i,\i\]=\i\.useState\(""\))/,

@@ -53,8 +53,8 @@ export default definePlugin({
         {
             find: ".EMOJI_PICKER_CONSTANTS_EMOJI_CONTAINER_PADDING_HORIZONTAL)",
             replacement: {
-                match: /(openPopoutType:void 0(?=.+?isBurstReaction:(\i).+?\.intention===(\i\.\i\.REACTION)).+?\[\2,\i\]=\i\.useState\()!1\)(?<=pickerIntention:(\i).+?)/,
-                replace: (_, rest, _isBurstReactionVariable, REACTION_INTENTION, pickerIntention) => `${rest}$self.shouldSuperReactByDefault&&${pickerIntention}===${REACTION_INTENTION})`
+                match: /(?<=\.getGuildId\(\)\?\?\i\?\?null,)(\[\i,\i\]=\i\.useState\()!1\)/,
+                replace: "$1$self.shouldSuperReactByDefault&&arguments[0].pickerIntention===0)"
             }
         }
     ],
