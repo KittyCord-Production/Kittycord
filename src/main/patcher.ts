@@ -141,6 +141,10 @@ if (!IS_VANILLA) {
 
     process.env.DATA_DIR = DATA_DIR;
     if (settings.plugins?.NoTrack?.disableStackDumping !== false) process.env.ELECTRON_ENABLE_STACK_DUMPING = "true";
+
+    if (settings.disableBackgroundOptimization !== false) {
+        app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+    }
 } else {
     console.log("[Kittycord] Running in vanilla mode. Not loading Kittycord");
 }

@@ -7,6 +7,7 @@
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
+import { EmojiIntention } from "@vencord/discord-types/enums";
 import { OverridePremiumTypeStore } from "@webpack/common";
 
 export const settings = definePluginSettings({
@@ -53,8 +54,8 @@ export default definePlugin({
         {
             find: ".EMOJI_PICKER_CONSTANTS_EMOJI_CONTAINER_PADDING_HORIZONTAL)",
             replacement: {
-                match: /(?<=\.getGuildId\(\)\?\?\i\?\?null,)(\[\i,\i\]=\i\.useState\()!1\)/,
-                replace: "$1$self.shouldSuperReactByDefault&&arguments[0].pickerIntention===0)"
+                match: /(?<=\[(\i),\i\]=\i\.useState\()!1(?=.+?isBurstReaction:\1)/,
+                replace: `arguments[0]?.pickerIntention===${EmojiIntention.REACTION}&&$self.shouldSuperReactByDefault`
             }
         }
     ],

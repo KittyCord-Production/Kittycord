@@ -47,6 +47,7 @@ export interface Settings {
     updateChannel: "stable" | "beta";
     useQuickCss: boolean;
     eagerPatches: boolean;
+    disableBackgroundOptimization: boolean;
     enabledThemes: string[];
     enabledThemeLinks: string[];
     enableOnlineThemes: boolean;
@@ -117,6 +118,7 @@ const DefaultSettings: Settings = {
     updateChannel: "stable",
     useQuickCss: true,
     themeLinks: [],
+    disableBackgroundOptimization: true,
     eagerPatches: false, // Eagerly patching no longer works due to module factories with the same id being able to have different sources now.
     enabledThemes: [],
     enabledThemeLinks: [],
