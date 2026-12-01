@@ -393,7 +393,7 @@ export default definePlugin({
                 },
                 {
                     // Share the temporary checkbox with the All Quests list.
-                    match: /(?<=\{ref:\i)(?=\}\),!\i&&)/,
+                    match: /(?<=\{ref:\i)(?=(?:,GridComponent:\i\?\i:\i)?\}\),!\i&&)/,
                     replace: ",questifyVisibility"
                 },
                 {
@@ -412,7 +412,7 @@ export default definePlugin({
                 },
                 {
                     // Subscribes the Quest page sort/filter state to Questify rerenders.
-                    match: /\{(ref:\i,\.\.\.\i\}=\i,\i=\i\.useRef\(null\),)/,
+                    match: /\{((?:GridComponent:\i=\i,)?ref:\i,\.\.\.\i\}=\i,\i=\i\.useRef\(null\),)/,
                     replace: "{questifyVisibility,$1questRerenderTrigger=$self.useQuestRerender(),"
                 },
                 {
