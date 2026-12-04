@@ -253,7 +253,7 @@ export default definePlugin({
         },
         {
             // Hides the Quest & Orbs badges on user profiles.
-            find: ".MODAL]:26",
+            find: ".VIDEO_TILE_BACKGROUND]:12",
             group: true,
             predicate: () => !getQuestifySettings().disableQuestsEverything && getQuestifySettings().disableOrbsAndQuestsBadges,
             replacement: [

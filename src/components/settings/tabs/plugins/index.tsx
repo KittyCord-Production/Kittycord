@@ -27,6 +27,7 @@ import { Divider } from "@components/Divider";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { FormSwitch } from "@components/FormSwitch";
 import { Heading } from "@components/Heading";
+import { Margins } from "@components/margins";
 import { Notice } from "@components/Notice";
 import { Paragraph } from "@components/Paragraph";
 import { SettingsTab } from "@components/settings";
@@ -36,7 +37,6 @@ import { ChangeList } from "@utils/ChangeList";
 import { classNameFactory } from "@utils/css";
 import { isTruthy } from "@utils/guards";
 import { Logger } from "@utils/Logger";
-import { Margins } from "@utils/margins";
 import { classes } from "@utils/misc";
 import { PluginTarget } from "@utils/pluginTargets";
 import { promptToRestart } from "@utils/promptToRestart";
@@ -510,7 +510,7 @@ export default function PluginSettings() {
 
             <ErrorBoundary noop>
                 <TextInput
-                    inputClassName={cl("filter-control")}
+                    style={{ height: 40 }}
                     placeholder="Search for a plugin..."
                     value={searchValue.value}
                     onChange={onSearch}

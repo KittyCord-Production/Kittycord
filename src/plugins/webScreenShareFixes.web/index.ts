@@ -124,11 +124,11 @@ export default definePlugin({
             ]
         },
         {
-            find: 'case"video":(',
+            find: 'case"video":[',
             predicate: () => settings.store.betterCodecs,
             replacement: {
-                match: /\i\?\[(\i\.\i)\.H265,\i\.\i\.H264,\i\.\i\.VP8(,\i\.\i\.VP9)?\]:\[\i\.\i\.H264,\i\.\i\.VP8(?:,\i\.\i\.VP9)?\]/,
-                replace: '["AV1"$2,$1.H264,$1.VP8]'
+                match: /\[(\i\.\i)\.H264,\i\.\i\.VP8\](?=\.forEach)/,
+                replace: '["AV1",$1.VP9,$1.H264,$1.VP8]'
             }
         },
         // Stream thumbnail generator
