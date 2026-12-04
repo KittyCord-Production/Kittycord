@@ -387,10 +387,10 @@ export default definePlugin({
             predicate: () => settings.store.removeChannelSuggestions
         },
         {
-            find: "UserProfileBadgeListRows",
+            find: "isTargetUserBot:",
             replacement: {
-                match: /let (\i)=\i&&!\i(?=,\i=\1\?Math\.max\()/,
-                replace: "let $1=!1"
+                match: /let (\i)=\i&&!\i(?=,\i=\1\?Math\.max\()|(?<=let \i=)\i(?=\?0:Math\.max\()|(?<=Math\.max\(\i\.length-6,0\);return \i=)\i(?=\?)/g,
+                replace: (_, collapsed) => collapsed ? `let ${collapsed}=!1` : "!0"
             },
             predicate: () => settings.store.showAllBadges
         },

@@ -58,17 +58,24 @@ export default definePlugin({
 
     patches: [
         {
-            find: "renderCategoryExtras",
+            find: "hideFavoritesTile",
             replacement: [
                 {
                     match: /(render\(\){)(.{1,50}getItemGrid)/,
                     replace: "$1;$self.insertCollections(this);$2",
                 },
                 {
-                    match: /("span",\{className:\i\.\i,children:)(\i)/,
-                    replace: "$1$self.hidePrefix($2),",
-                },
+                    match: /(\i)\.name\),renderExtras:(?:this\.renderCategoryExtras|\i\.\i),/,
+                    replace: "$&onContextMenu:(e)=>$self.openCategoryContextMenu(e,$1),"
+                }
             ],
+        },
+        {
+            find: ".TRENDING_GIFS?(0,",
+            replacement: {
+                match: /(?<=\.TRENDING_GIFS\?.{0,150}?"span",\{className:.{0,40}?,children:)\i/,
+                replace: "$self.hidePrefix($&)",
+            },
         },
         {
             find: "renderHeaderContent()",
@@ -84,14 +91,6 @@ export default definePlugin({
                 replace: "$1if($self.shouldStopFetch(arguments[0])) return;$2",
             },
         },
-        {
-            // discord knows ball
-            find: "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif",
-            replacement: {
-                match: /(\i)\.name\),renderExtras:this\.renderCategoryExtras,/,
-                replace: "$&onContextMenu:(e)=>$self.openCategoryContextMenu(e,$1),"
-            }
-        }
     ],
 
     start() {

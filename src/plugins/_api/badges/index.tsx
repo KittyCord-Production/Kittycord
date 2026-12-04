@@ -183,7 +183,8 @@ export default definePlugin({
                 // Path with 2026-04-badge-discovery OFF
                 {
                     match: /(?<=forceOpen:.{0,40}?ariaHidden:!0,)children:(?=.{0,50}?(\i)\.id)/,
-                    replace: "children:$1.component?$self.renderBadgeComponent({...$1}):"
+                    replace: "children:$1.component?$self.renderBadgeComponent({...$1}):",
+                    noWarn: true
                 },
                 // Path with 2026-04-badge-discovery ON
                 {
