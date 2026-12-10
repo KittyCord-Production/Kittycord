@@ -17,6 +17,7 @@ interface CustomStatusSettingValue {
     emojiId: string;
     emojiName: string;
     expiresAtMs: string;
+    createdAtMs: string;
 }
 
 const StatusSetting = getUserSettingLazy<StatusValue>("status", "status");
@@ -114,7 +115,7 @@ export async function applyMode(mode: Mode): Promise<{ restartNeeded: boolean; }
     if (mode.customStatus !== undefined && CustomStatusSetting) {
         const cs = mode.customStatus;
         await CustomStatusSetting.updateSetting(cs
-            ? { text: cs.text, emojiName: cs.emojiName ?? "", emojiId: "0", expiresAtMs: "0" }
+            ? { text: cs.text, emojiName: cs.emojiName ?? "", emojiId: "0", expiresAtMs: "0", createdAtMs: String(Date.now()) }
             : null);
     }
 
