@@ -144,7 +144,6 @@ function buildActivity(track: Track): Activity {
     const start = Date.now() - SpotifyStore.position;
     const artists = artistText(track);
     const trackUrl = track.isLocal ? undefined : spotifyUrl("track", track.id);
-    const album = track.album?.name;
     const buttons = settings.store.showGetKittycord ? [{ label: "Get Kittycord", url: "https://kittycord.dev" }] : [];
 
     return {
@@ -160,7 +159,6 @@ function buildActivity(track: Track): Activity {
         timestamps: { start, end: start + track.duration },
         assets: cover ? {
             large_image: cover,
-            large_text: album && album !== track.name ? album : undefined,
             large_url: spotifyUrl("album", track.album?.id)
         } : undefined,
         buttons: buttons.length ? buttons.map(b => b.label) : undefined,
