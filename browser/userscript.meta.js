@@ -5,7 +5,7 @@
 // @author          Kittycord (https://github.com/KittyCord-Production)
 // @namespace       https://github.com/KittyCord-Production/Kittycord
 // @supportURL      https://github.com/KittyCord-Production/Kittycord
-// @icon            https://raw.githubusercontent.com/KittyCord-Production/Kittycord/refs/heads/main/browser/icon.png
+// @icon            https://raw.githubusercontent.com/KittyCord-Production/Kittycord/refs/heads/main/browser/icons/icon-256.png
 // @license         GPL-3.0
 // @match           *://*.discord.com/*
 // @grant           GM_xmlhttpRequest

@@ -241,7 +241,7 @@ export default definePlugin({
             // Nameplate
             find: ".MINI_PREVIEW,[",
             replacement: {
-                match: /function \i\((\i)\)\{(?=let.{0,5}\{nameplate:\i,)/,
+                match: /function\((\i)\)\{(?=let\{nameplate:\i,[^}]*placement:\i\})/,
                 replace:
                     '$&if($1.placement!=="preview"&&$1.placement!=="mini_preview")return null;',
             },
@@ -307,7 +307,7 @@ export default definePlugin({
             find: "#{intl::L99HQm::raw}",
             replacement: [
                 {
-                    match: /(?<==)(?=(?:\i&&)?\(0,\i\.jsxs?\)\(\i,\{action:"PRESS_VIEW_BADGES")/,
+                    match: /(?<==)(?=(?:!?\i&&)?\(0,\i\.jsxs?\)\(\i,\{action:"PRESS_VIEW_BADGES")/,
                     replace: "false&&",
                     predicate: () => settings.store.removeAccountPopoutBadges,
                 },

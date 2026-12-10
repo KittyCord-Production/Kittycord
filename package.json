@@ -1,7 +1,7 @@
 {
     "name": "kittycord",
     "private": "true",
-    "version": "1.15.21.0",
+    "version": "1.15.22.1",
     "description": "Kittycord — a Discord client mod",
     "homepage": "https://kittycord.dev",
     "bugs": {
@@ -82,11 +82,10 @@
         "tsx": "catalog:",
         "type-fest": "catalog:",
         "typescript": "catalog:",
-        "typescript-transform-paths": "catalog:",
-        "zip-local": "catalog:"
+        "typescript-transform-paths": "catalog:"
     },
     "engines": {
         "node": ">=22"
     },
-    "packageManager": "pnpm@12.18.0"
+    "packageManager": "pnpm@12.28.0"
 }

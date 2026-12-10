@@ -63,7 +63,7 @@ export default definePlugin({
             ]
         },
         {
-            find: "isPreviewingMainProfileFallback:",
+            find: ",hasPendingChange:",
             replacement: [
                 // Get the decoration tile preview
                 {

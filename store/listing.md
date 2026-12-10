@@ -153,4 +153,4 @@ one feature that is hard to photograph anywhere else.
 - **Homepage:** https://kittycord.dev
 - **Support site / issue tracker:** https://github.com/KittyCord-Production/Kittycord/issues
 - **License:** GPL-3.0-or-later
-- **Icon:** `browser/icon.png` (square, transparent background, readable at 16px)
+- **Icon:** `browser/icons/icon-256.png` (square, transparent background, readable at 16px)
