@@ -1362,6 +1362,27 @@ impl Platform for Desktop {
             recovery::refresh_launcher();
          });
       }
+      if std::env::var_os("KITTYCORD_TEST_TOPBAR").is_some() {
+         std::thread::spawn(|| {
+            notices::show_when_ready_top(
+               notices::Notice {
+                  accent: Some(0xFFFF_7EB6),
+                  duration: None,
+                  actions: vec![notices::NoticeAction::new(
+                     "Restart",
+                     true,
+                     restart_after_update,
+                  )],
+                  ..notices::Notice::plain(
+                     "Kittycord",
+                     "Kittycord update available",
+                     Some("Kittycord 2026.12.11 (restart to update)"),
+                  )
+               },
+               std::time::Duration::from_secs(60),
+            );
+         });
+      }
       if !health::snapshot().critical_failures().is_empty() {
          recovery::start();
       } else if !config.onboarded {
@@ -1450,10 +1471,7 @@ impl Platform for Desktop {
                .as_deref()
                .is_some_and(|version| managed::kept(version).is_none());
             let actions = if restart {
-               vec![
-                  notices::NoticeAction::new("Restart now", true, restart_after_update),
-                  notices::NoticeAction::new("Later", false, || {}),
-               ]
+               vec![notices::NoticeAction::new("Restart", true, restart_after_update)]
             } else {
                Vec::new()
             };
@@ -1463,7 +1481,12 @@ impl Platform for Desktop {
                actions,
                ..notices::Notice::plain("Kittycord", "Kittycord update available", Some(&body))
             };
-            if notices::show_when_ready(notice, std::time::Duration::from_secs(60)).is_none() {
+            let shown = if restart {
+               notices::show_when_ready_top(notice, std::time::Duration::from_secs(60))
+            } else {
+               notices::show_when_ready(notice, std::time::Duration::from_secs(60))
+            };
+            if shown.is_none() {
                phoenix_ui_desktop::notify("Kittycord update available", Some(&body));
             }
          },

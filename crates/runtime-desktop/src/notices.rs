@@ -44,6 +44,8 @@ const WIDTH: f32 = 400.0;
 /// While a banner has three buttons, which don't fit in [`WIDTH`].
 const WIDE: f32 = 460.0;
 const MARGIN: f32 = 16.0;
+const TITLE_BAR: f32 = 36.0;
+const JUSTIFY_CENTER: u8 = 4;
 /// Whole-window redraws are expensive on builds without GPUI frame scheduling.
 const FALLBACK_TICK: Duration = Duration::from_millis(250);
 
@@ -130,6 +132,7 @@ struct Shown {
 
 static READY: AtomicBool = AtomicBool::new(false);
 static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+static TOP: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Wakes [`expire`] when a banner starts counting down.
 static WAKE: Condvar = Condvar::new();
 
@@ -159,6 +162,14 @@ pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
    show(notice)
 }
 
+pub fn show_when_ready_top(notice: Notice, wait: Duration) -> Option<u64> {
+   let until = Instant::now() + wait;
+   while !READY.load(Ordering::Acquire) && Instant::now() < until {
+      std::thread::sleep(Duration::from_millis(250));
+   }
+   show_top(notice)
+}
+
 /// Shows `notice` and returns its ID, or `None` when banners cannot be drawn
 /// on this build.
 pub fn show(notice: Notice) -> Option<u64> {
@@ -180,6 +191,17 @@ pub fn show(notice: Notice) -> Option<u64> {
    }
    crate::modal::refresh_overlays();
    Some(id)
+}
+
+pub fn show_top(notice: Notice) -> Option<u64> {
+   let id = show(notice)?;
+   TOP.lock().unwrap_or_else(PoisonError::into_inner).push(id);
+   crate::modal::refresh_overlays();
+   Some(id)
+}
+
+fn on_top(id: u64) -> bool {
+   TOP.lock().unwrap_or_else(PoisonError::into_inner).contains(&id)
 }
 
 /// Drops banners as they run out and redraws Discord, which nothing else does
@@ -226,6 +248,7 @@ fn expire(native_animation: bool) {
 
 pub fn dismiss(id: u64) {
    shown().retain(|shown| shown.id != id);
+   TOP.lock().unwrap_or_else(PoisonError::into_inner).retain(|top| *top != id);
    crate::modal::refresh_overlays();
 }
 
@@ -521,6 +544,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       }
       let up = shown[waiting..]
          .iter()
+         .filter(|shown| !on_top(shown.id))
          .map(|shown| {
             let left = shown
                .until
@@ -539,8 +563,9 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       }
       (up, waiting)
    };
+   let top = top_bar();
    if up.is_empty() {
-      return None;
+      return top;
    }
    let width = if up.iter().any(|(_, notice, _)| notice.actions.len() > 2) {
       WIDE
@@ -571,5 +596,63 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       // SAFETY: the render's live window and app, as supplied by the caller.
       unsafe { crate::modal::request_animation_frame(window, app) };
    }
-   Some(stack)
+   let Some(top) = top else {
+      return Some(stack);
+   };
+   let mut both = gpui::raw_div()?;
+   gpui::style_div(&mut both, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+   });
+   Some(gpui::push_div(gpui::push_div(both, top), stack))
+}
+
+fn top_bar() -> Option<RawDiv> {
+   let notice = {
+      let shown = shown();
+      shown
+         .iter()
+         .rev()
+         .find(|shown| on_top(shown.id))
+         .map(|shown| (shown.id, Arc::clone(&shown.notice)))
+   };
+   let (id, notice) = notice?;
+   let pal = crate::mana_theme::sunbird_palette();
+   let mut pill = gpui::h_row(16.0, false)?;
+   pill = gpui::push_div(
+      pill,
+      text(&notice.title, crate::mana_theme::color_to_argb(pal.text), 14.0)?,
+   );
+   for (index, action) in notice.actions.iter().enumerate().take(1 << ACTION_BITS) {
+      if let Some(button) = gpui::build_raw_button(
+         &format!("sunbird-topbar-action-{index}"),
+         &action.label,
+         BtnVariant::Secondary,
+         BtnSize::Small,
+         &raw const ACTION_VTBL,
+         (id << ACTION_BITS) | index as u64,
+      ) {
+         pill = gpui::push_raw_button(pill, button);
+      }
+   }
+   pill = push_close(pill, id)?;
+   gpui::style_div(&mut pill, |s| {
+      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(8.0));
+      s.length(s.at.padding[3], gpui_px(18.0));
+      s.length(s.at.padding[1], gpui_px(10.0));
+      s.lengths(&s.at.corner_radii, gpui_px(10.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, Some(0.4)));
+      s.solid_background(surface());
+   });
+   crate::modal::swallow_presses(&mut pill);
+   let mut row = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut row, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      s.length(s.at.inset[0], gpui_px(TITLE_BAR + 12.0));
+      s.length(s.at.inset[1], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+   });
+   Some(gpui::push_div(row, pill))
 }
