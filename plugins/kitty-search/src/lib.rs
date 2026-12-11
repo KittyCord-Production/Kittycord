@@ -10,6 +10,7 @@ use sunbird::plugin::{
       self,
       Kind,
       Spec,
+      Value,
    },
    stores::{
       Cell,
@@ -44,6 +45,8 @@ use sunbird::plugin::{
 };
 
 const SHOW_KEY: &str = "show";
+const SHORTCUT_KEY: &str = "shortcut";
+const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+K";
 const ROOT: u32 = 1;
 const FIELD: u32 = 2;
 const FIRST_ROW: u32 = 100;
@@ -319,6 +322,43 @@ fn go(tag: u32) {
    }
 }
 
+fn parse_shortcut(text: &str) -> Option<Shortcut> {
+   let mut shortcut = Shortcut {
+      key:   String::new(),
+      ctrl:  false,
+      shift: false,
+      alt:   false,
+   };
+   for part in text.split('+').map(str::trim).filter(|part| !part.is_empty()) {
+      match part.to_ascii_lowercase().as_str() {
+         "ctrl" | "control" | "strg" | "cmd" => shortcut.ctrl = true,
+         "shift" | "umschalt" => shortcut.shift = true,
+         "alt" => shortcut.alt = true,
+         _ if shortcut.key.is_empty() => shortcut.key = part.to_owned(),
+         _ => return None,
+      }
+   }
+   (!shortcut.key.is_empty() && (shortcut.ctrl || shortcut.alt)).then_some(shortcut)
+}
+
+fn bind(text: &str) {
+   HELD.with_borrow_mut(|state| state._shortcut = None);
+   if text.trim().is_empty() {
+      return;
+   }
+   let Some(shortcut) = parse_shortcut(text) else {
+      toast("That shortcut needs Ctrl or Alt and one key, like Ctrl+Shift+K.");
+      return;
+   };
+   match add_shortcut(0, &shortcut) {
+      Ok(held) => HELD.with_borrow_mut(|state| state._shortcut = Some(held)),
+      Err(err) => {
+         write(Level::Info, &format!("no shortcut: {}", err.name()));
+         toast("That key can't be used as a shortcut.");
+      },
+   }
+}
+
 struct KittySearch;
 
 #[sunbird_sdk::plugin(
@@ -330,23 +370,37 @@ struct KittySearch;
 )]
 impl Plugin for KittySearch {
    async fn init() -> Result<(), String> {
-      settings::define(&[Spec {
-         key:         SHOW_KEY.to_owned(),
-         title:       "Open Kitty Search".to_owned(),
-         description: Some("Also opens with Ctrl+Shift+K.".to_owned()),
-         kind:        Kind::Button(Some(Icon::Mana("MagnifyingGlass".to_owned()))),
-      }]);
-      let shortcut = Shortcut {
-         key:   "K".to_owned(),
-         ctrl:  true,
-         shift: true,
-         alt:   false,
+      settings::define(&[
+         Spec {
+            key:         SHOW_KEY.to_owned(),
+            title:       "Open Kitty Search".to_owned(),
+            description: None,
+            kind:        Kind::Button(Some(Icon::Mana("MagnifyingGlass".to_owned()))),
+         },
+         Spec {
+            key:         SHORTCUT_KEY.to_owned(),
+            title:       "Shortcut".to_owned(),
+            description: Some(
+               "Keys that open the search, like Ctrl+Shift+K or Alt+S. Needs Ctrl or Alt. Leave it                 empty to turn the shortcut off."
+                  .to_owned(),
+            ),
+            kind:        Kind::Text(DEFAULT_SHORTCUT.to_owned()),
+         },
+      ]);
+      let text = match settings::get(SHORTCUT_KEY) {
+         Value::Text(text) => text,
+         _ => DEFAULT_SHORTCUT.to_owned(),
       };
-      match add_shortcut(0, &shortcut) {
-         Ok(held) => HELD.with_borrow_mut(|state| state._shortcut = Some(held)),
-         Err(err) => write(Level::Info, &format!("no shortcut: {}", err.name())),
-      }
+      bind(&text);
       Ok(())
+   }
+
+   async fn setting_changed(key: String, value: Value) {
+      if key == SHORTCUT_KEY
+         && let Value::Text(text) = value
+      {
+         bind(&text);
+      }
    }
 
    async fn setting_pressed(key: String) {

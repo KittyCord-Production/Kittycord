@@ -100,7 +100,13 @@ fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<S
       return None;
    }
    let json = crate::rows::json(message)
-      .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
+      .map(|json| json.to_string())
+      .filter(|json| json.contains("\"author\""))
+      .or_else(|| {
+         let files = phoenix_runtime::state()?.files_dir();
+         phoenix_runtime::store::message(&files, message).map(|json| json.to_string())
+      })
+      .unwrap_or_else(|| format!("{{\"id\":\"{message}\"}}"));
    let item = match phoenix_runtime::wasm_double_tap(&json, Some(modifiers))? {
       Gesture::Reply => "reply",
       Gesture::Edit => "edit",
