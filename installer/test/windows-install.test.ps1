@@ -44,12 +44,14 @@ $workerAssign = $ast.FindAll({
 if (-not $workerAssign) { throw "Could not find the `$workerBody assignment in $guiPath" }
 $workerBody = [ScriptBlock]::Create($workerAssign.Right.Extent.Text.Trim().TrimStart("{").TrimEnd("}"))
 
-$discoverFn = $ast.FindAll({
-        param($n)
-        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Get-DiscordInstalls"
-    }, $true) | Select-Object -First 1
-if (-not $discoverFn) { throw "Could not find Get-DiscordInstalls in $guiPath" }
-. ([ScriptBlock]::Create($discoverFn.Extent.Text))
+foreach ($fnName in @("Get-DiscordInstalls", "Get-PhoenixInstall")) {
+    $fn = $ast.FindAll({
+            param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName
+        }, $true) | Select-Object -First 1
+    if (-not $fn) { throw "Could not find $fnName in $guiPath" }
+    . ([ScriptBlock]::Create($fn.Extent.Text))
+}
 
 $stubPackage = '{"name":"discord","main":"index.js","private":true}'
 
@@ -81,7 +83,7 @@ $logKeys = @("logDownloading", "noteDownload", "noteDownloadMb", "logDownloaded"
     "logChecksumNone", "logRetryCurl", "noteRetry", "logDownloadFailed", "noteFailed", "notePatching",
     "logPatching", "logPatched", "logErrPatch", "logRestarting", "noteDone", "logDoneInstall",
     "noteRemoving", "logReverted", "logErrRevert", "logDoneUninstall", "errChecksum", "errTooSmall",
-    "errNoFile")
+    "errNoFile", "logPhoenixDownloading")
 $L = @{}
 foreach ($k in $logKeys) { $L[$k] = $k }
 
@@ -181,6 +183,65 @@ Check "worker reports failure" $r.Ok $false
 Check "cached build untouched" ((Get-Item $AsarPath).Length) $before
 CheckNoFile "$AsarPath.download"
 $env:KC_ASAR_SOURCE = $srcAsar
+
+Write-Host ""
+Write-Host "== discord phoenix =="
+Check "no phoenix row without a phoenix build" (@(Get-PhoenixInstall).Count) 0
+$phoenixBuild = Join-Path $discordRoot "Discord\phoenix-2.0.101321"
+New-Item -ItemType Directory -Force -Path $phoenixBuild | Out-Null
+Set-Content -Path (Join-Path $phoenixBuild "Discord.exe") -Value "" -NoNewline
+$phoenixRow = @(Get-PhoenixInstall)
+Check "phoenix build found" $phoenixRow.Count 1
+Check "phoenix row points at the channel install" $phoenixRow[0].Root (Join-Path $discordRoot "Discord")
+Check "phoenix row starts not installed" $phoenixRow[0].StateKey "stNot"
+Check "classic discovery ignores phoenix builds" (@(Get-DiscordInstalls)[0].AllResources.Count) 2
+
+$stub = Join-Path $root "phoenix-stub.exe"
+Add-Type -OutputAssembly $stub -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+public static class Stub {
+    public static int Main(string[] args) {
+        string home = Path.Combine(Environment.GetEnvironmentVariable("KC_INSTALL_DIR"), "phoenix");
+        if (args.Length > 0 && args[0] == "--uninstall") {
+            if (Directory.Exists(home)) Directory.Delete(home, true);
+            return 0;
+        }
+        if (args.Length < 2 || args[0] != "--discord" || !Directory.Exists(args[1])) return 2;
+        Directory.CreateDirectory(home);
+        File.WriteAllText(Path.Combine(home, "discord.txt"), args[1]);
+        File.Copy(System.Reflection.Assembly.GetEntryAssembly().Location, Path.Combine(home, "kittycord-phoenix.exe"), true);
+        return 0;
+    }
+}
+'@
+$padded = Join-Path $root "phoenix-launcher.exe"
+$stubBytes = [System.IO.File]::ReadAllBytes($stub)
+[System.IO.File]::WriteAllBytes($padded, $stubBytes + (New-Object byte[] 200000))
+$env:KC_PHOENIX_SOURCE = $padded
+$PhoenixUrl = "https://example.invalid/kittycord-phoenix-windows-x86_64.exe"
+$asarBefore = (Get-Item $AsarPath).LastWriteTimeUtc
+$r = Invoke-Worker "install" $phoenixRow
+Check "phoenix install succeeds" $r.Ok $true
+CheckFile (Join-Path $installDir "phoenix\kittycord-phoenix.exe")
+Check "launcher got the channel install" ([System.IO.File]::ReadAllText((Join-Path $installDir "phoenix\discord.txt"))) (Join-Path $discordRoot "Discord")
+Check "phoenix-only install leaves the classic build alone" ((Get-Item $AsarPath).LastWriteTimeUtc) $asarBefore
+Check "classic shim untouched" ([System.IO.File]::ReadAllText((Join-Path $newRes "app\index.js"))) $expectedIdx
+Check "phoenix row now installed" (@(Get-PhoenixInstall)[0].StateKey) "stInstalled"
+
+$r = Invoke-Worker "uninstall" $phoenixRow
+Check "phoenix uninstall succeeds" $r.Ok $true
+CheckNoFile (Join-Path $installDir "phoenix")
+Check "classic shim survives a phoenix uninstall" ([System.IO.File]::ReadAllText((Join-Path $newRes "app\index.js"))) $expectedIdx
+
+Remove-Item $padded -Force
+$tinyLauncher = Join-Path $root "tiny-launcher.exe"
+[System.IO.File]::WriteAllBytes($tinyLauncher, (New-Object byte[] 10))
+$env:KC_PHOENIX_SOURCE = $tinyLauncher
+$r = Invoke-Worker "install" $phoenixRow
+Check "a broken launcher download reports failure" $r.Ok $false
+CheckNoFile (Join-Path $installDir "phoenix")
+Remove-Item Env:\KC_PHOENIX_SOURCE
 
 Write-Host ""
 Write-Host "== creator code and style seed =="

@@ -152,6 +152,7 @@ $DiscordRoot = if ($env:KC_DISCORD_ROOT) { $env:KC_DISCORD_ROOT } else { $env:LO
 $InstallDir  = if ($env:KC_INSTALL_DIR) { $env:KC_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Kittycord" }
 $AsarPath    = Join-Path $InstallDir "desktop.asar"
 $AsarForward = ($AsarPath -replace '\\', '/')
+$PhoenixUrl  = "https://github.com/$Repo/releases/download/phoenix-beta/kittycord-phoenix-windows-x86_64.exe"
 
 # ----- localization -----
 $script:LangCodes = @("en", "de", "es", "fr", "ru")
@@ -173,6 +174,7 @@ $script:Strings = @{
         ready            = "Ready. Select a Discord install and click Install."
         selectFirst      = "Select at least one Discord install first."
         logDownloading   = "Downloading latest Kittycord build..."
+        logPhoenixDownloading = "Downloading Kittycord for Discord Phoenix..."
         noteDownload     = "Downloading... {0}%  ({1} / {2} MB)"
         noteDownloadMb   = "Downloading... {0} MB"
         logDownloaded    = "Downloaded {0} MB."
@@ -224,6 +226,7 @@ $script:Strings = @{
         ready            = "Bereit. Wähle eine Discord-Installation und klicke auf Installieren."
         selectFirst      = "Wähle zuerst mindestens eine Discord-Installation aus."
         logDownloading   = "Lade den neuesten Kittycord-Build herunter..."
+        logPhoenixDownloading = "Lade Kittycord für Discord Phoenix herunter..."
         noteDownload     = "Lade herunter... {0}%  ({1} / {2} MB)"
         noteDownloadMb   = "Lade herunter... {0} MB"
         logDownloaded    = "{0} MB heruntergeladen."
@@ -275,6 +278,7 @@ $script:Strings = @{
         ready            = "Listo. Elige una instalación de Discord y pulsa Instalar."
         selectFirst      = "Selecciona primero al menos una instalación de Discord."
         logDownloading   = "Descargando la última versión de Kittycord..."
+        logPhoenixDownloading = "Descargando Kittycord para Discord Phoenix..."
         noteDownload     = "Descargando... {0}%  ({1} / {2} MB)"
         noteDownloadMb   = "Descargando... {0} MB"
         logDownloaded    = "{0} MB descargados."
@@ -326,6 +330,7 @@ $script:Strings = @{
         ready            = "Prêt. Choisissez une installation Discord et cliquez sur Installer."
         selectFirst      = "Sélectionnez d'abord au moins une installation Discord."
         logDownloading   = "Téléchargement de la dernière version de Kittycord..."
+        logPhoenixDownloading = "Téléchargement de Kittycord pour Discord Phoenix..."
         noteDownload     = "Téléchargement... {0}%  ({1} / {2} Mo)"
         noteDownloadMb   = "Téléchargement... {0} Mo"
         logDownloaded    = "{0} Mo téléchargés."
@@ -377,6 +382,7 @@ $script:Strings = @{
         ready            = "Готово. Выберите установку Discord и нажмите Установить."
         selectFirst      = "Сначала выберите хотя бы одну установку Discord."
         logDownloading   = "Скачивание последней сборки Kittycord..."
+        logPhoenixDownloading = "Загрузка Kittycord для Discord Phoenix..."
         noteDownload     = "Скачивание... {0}%  ({1} / {2} МБ)"
         noteDownloadMb   = "Скачивание... {0} МБ"
         logDownloaded    = "Скачано {0} МБ."
@@ -701,6 +707,24 @@ function Get-DiscordInstalls {
     return $found
 }
 
+function Get-PhoenixInstall {
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { return }
+    $stateKey = "stNot"
+    if (Test-Path (Join-Path $InstallDir "phoenix\kittycord-phoenix.exe")) { $stateKey = "stInstalled" }
+    foreach ($b in @(
+            @{ Dir = "Discord"; Exe = "Discord.exe" }
+            @{ Dir = "DiscordPhoenix"; Exe = "Discord.exe" }
+            @{ Dir = "DiscordCanary"; Exe = "DiscordCanary.exe" }
+            @{ Dir = "DiscordPTB"; Exe = "DiscordPTB.exe" })) {
+        $root = Join-Path $DiscordRoot $b.Dir
+        if (-not (Test-Path $root)) { continue }
+        $builds = @(Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Name -match '^phoenix-\d+(\.\d+)+$' -or $_.Name -eq "app") -and (Test-Path (Join-Path $_.FullName $b.Exe)) })
+        if ($builds.Count -eq 0) { continue }
+        return [pscustomobject]@{ Name = "Discord Phoenix (Beta)"; Kind = "phoenix"; Root = $root; StateKey = $stateKey }
+    }
+}
+
 # The Microsoft Store version of Discord is a packaged app under WindowsApps; its files are
 # read-only and can't be patched. Detect it so we can tell the user instead of "not found".
 function Test-MicrosoftStoreDiscord {
@@ -894,7 +918,7 @@ $badgePaint = {
     $tb.Dispose(); $sf.Dispose()
 }
 
-$installs = @(Get-DiscordInstalls)
+$installs = @(Get-DiscordInstalls) + @(Get-PhoenixInstall)
 $script:emptyLbl = $null
 $script:emptyKey = $null
 if ($installs.Count -eq 0) {
@@ -925,12 +949,16 @@ if ($installs.Count -eq 0) {
     $script:emptyLbl = $empty
 } else {
     $rowY = 268
+    $rowStep = 44
+    $rowH = 36
+    if ($installs.Count -gt 3) { $rowStep = 36; $rowH = 32 }
+    $rowPad = ($rowH - 18) / 2
     for ($idx = 0; $idx -lt $installs.Count; $idx++) {
         $i = $installs[$idx]
-        $script:rowState[$idx] = $true
+        $script:rowState[$idx] = $i.Kind -ne "phoenix"
 
         $row = New-Object System.Windows.Forms.Panel
-        $row.Size = New-Object System.Drawing.Size((S 440), (S 36))
+        $row.Size = New-Object System.Drawing.Size((S 440), (S $rowH))
         $row.Location = New-Object System.Drawing.Point((S 28), (S $rowY))
         $row.BackColor = [System.Drawing.Color]::Transparent
         $row.Tag = $idx
@@ -943,7 +971,7 @@ if ($installs.Count -eq 0) {
 
         $cb = New-Object System.Windows.Forms.Panel
         $cb.Size = New-Object System.Drawing.Size((S 18), (S 18))
-        $cb.Location = New-Object System.Drawing.Point((S 12), (S 9))
+        $cb.Location = New-Object System.Drawing.Point((S 12), (S $rowPad))
         $cb.BackColor = $cPanel
         $cb.Tag = $idx
         $cb.Cursor = "Hand"
@@ -986,7 +1014,7 @@ if ($installs.Count -eq 0) {
         $nameLbl.ForeColor = $cText
         $nameLbl.AutoSize = $true
         $nameLbl.BackColor = $cPanel
-        $nameLbl.Location = New-Object System.Drawing.Point((S 40), (S 9))
+        $nameLbl.Location = New-Object System.Drawing.Point((S 40), (S $rowPad))
         $nameLbl.Tag = $idx
         $nameLbl.Cursor = "Hand"
         $nameLbl.Add_Click($toggle)
@@ -1002,7 +1030,7 @@ if ($installs.Count -eq 0) {
 
         $badge = New-Object System.Windows.Forms.Panel
         $badge.Size = New-Object System.Drawing.Size((S 40), (S 20))
-        $badge.Location = New-Object System.Drawing.Point((S 380), (S 8))
+        $badge.Location = New-Object System.Drawing.Point((S 380), (S ($rowPad - 1)))
         $badge.BackColor = $cPanel
         $badge.Tag = $idx
         $badge.Cursor = "Hand"
@@ -1013,7 +1041,7 @@ if ($installs.Count -eq 0) {
         $row.Controls.Add($badge)
         $script:badgeCtl[$idx] = $badge
 
-        $rowY += 44
+        $rowY += $rowStep
     }
 }
 
@@ -1422,8 +1450,46 @@ $workerBody = {
         return $true
     }
 
-    try {
+    function Invoke-Phoenix($i) {
+        $phoenixHome = Join-Path $InstallDir "phoenix"
+        $exe = Join-Path $phoenixHome "kittycord-phoenix.exe"
         if ($mode -eq "install") {
+            Log $L.logPhoenixDownloading
+            $tmp = Join-Path $env:TEMP ("kittycord-phoenix-" + [guid]::NewGuid().ToString("N") + ".exe")
+            if ($env:KC_PHOENIX_SOURCE) {
+                Copy-Item -Path $env:KC_PHOENIX_SOURCE -Destination $tmp -Force
+            } else {
+                $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+                & $curl -L --fail --silent --show-error -A Kittycord-Installer -o $tmp $PhoenixUrl 2>$null
+            }
+            if (-not (Test-Path $tmp) -or (Get-Item $tmp).Length -le 100000) {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                throw $L.errNoFile
+            }
+            (Start-Process -FilePath $tmp -ArgumentList "--discord", ('"' + $i.Root + '"') -PassThru).WaitForExit()
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path $exe)) { throw $L.errNoFile }
+            Log ($L.logPatched -f $i.Name)
+        } elseif (Test-Path $exe) {
+            $tmp = Join-Path $env:TEMP ("kittycord-phoenix-" + [guid]::NewGuid().ToString("N") + ".exe")
+            Copy-Item -Path $exe -Destination $tmp -Force
+            (Start-Process -FilePath $tmp -ArgumentList "--uninstall" -PassThru).WaitForExit()
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            Log ($L.logReverted -f $i.Name)
+        }
+    }
+
+    $phoenix = @($sel | Where-Object { $_.Kind -eq "phoenix" })
+    $sel = @($sel | Where-Object { $_.Kind -ne "phoenix" })
+    try {
+        foreach ($i in $phoenix) {
+            try { Invoke-Phoenix $i }
+            catch { Log ($L.logErrPatch -f $i.Name, $_.Exception.Message); $st.Ok = $false }
+        }
+        if ($sel.Count -eq 0) {
+            $st.Pct = 100
+            $st.Note = $L.noteDone
+        } elseif ($mode -eq "install") {
             Log $L.logDownloading
             try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
             New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -1578,7 +1644,7 @@ function Start-Work($mode, $sel) {
             "logChecksumNone", "logRetryCurl", "noteRetry", "logDownloadFailed", "noteFailed", "notePatching",
             "logPatching", "logPatched", "logErrPatch", "logRestarting", "noteDone", "logDoneInstall",
             "noteRemoving", "logReverted", "logErrRevert", "logDoneUninstall", "errChecksum", "errTooSmall",
-            "errNoFile")) {
+            "errNoFile", "logPhoenixDownloading")) {
         $L[$k] = (T $k)
     }
     # CreateDefault() so the worker has the standard cmdlets (Invoke-WebRequest, Get-Process,
@@ -1592,6 +1658,7 @@ function Start-Work($mode, $sel) {
     $rs.SessionStateProxy.SetVariable("AsarPath", $AsarPath)
     $rs.SessionStateProxy.SetVariable("AsarForward", $AsarForward)
     $rs.SessionStateProxy.SetVariable("InstallDir", $InstallDir)
+    $rs.SessionStateProxy.SetVariable("PhoenixUrl", $PhoenixUrl)
     $rs.SessionStateProxy.SetVariable("q", $script:workQueue)
     $rs.SessionStateProxy.SetVariable("st", $script:work)
     $rs.SessionStateProxy.SetVariable("L", $L)
