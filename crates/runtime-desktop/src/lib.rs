@@ -1445,7 +1445,27 @@ impl Platform for Desktop {
             } else {
                parts.join(" · ")
             };
-            phoenix_ui_desktop::notify("Kittycord update available", Some(&body));
+            let restart = update
+               .loader
+               .as_deref()
+               .is_some_and(|version| managed::kept(version).is_none());
+            let actions = if restart {
+               vec![
+                  notices::NoticeAction::new("Restart now", true, restart_after_update),
+                  notices::NoticeAction::new("Later", false, || {}),
+               ]
+            } else {
+               Vec::new()
+            };
+            let notice = notices::Notice {
+               accent: Some(0xFFFF_7EB6),
+               duration: None,
+               actions,
+               ..notices::Notice::plain("Kittycord", "Kittycord update available", Some(&body))
+            };
+            if notices::show_when_ready(notice, std::time::Duration::from_secs(60)).is_none() {
+               phoenix_ui_desktop::notify("Kittycord update available", Some(&body));
+            }
          },
          Notice::PluginsUpdated(names) if !names.is_empty() => {
             let body = format!("Reloaded: {}", names.join(", "));
