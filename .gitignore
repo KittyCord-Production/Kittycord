@@ -107,3 +107,5 @@
 !web/plugins/platform-indicators/*.png
 !web/plugins/kittycord-badges/
 !web/plugins/kittycord-badges/*.png
+!web/plugins/voice-channel-info/
+!web/plugins/voice-channel-info/*.png
