@@ -94,6 +94,7 @@ enum Hook {
    Watch,
    Member,
    Guild,
+   List,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -259,34 +260,87 @@ async fn server(guild: u64) -> Option<Server> {
    Some(Server { owner, roles })
 }
 
-async fn tag_of(guild: u64, user: u64) -> Option<Option<Role>> {
+fn classify(server: &Server, guild: u64, user: u64, member: Option<&Value>) -> Option<Option<Role>> {
+   if server.owner == Some(user) {
+      return Some(Some(Role::Owner));
+   }
+   let mut permissions = server.roles.get(&guild).copied().unwrap_or(0);
+   permissions |= member?
+      .get("roles")
+      .filter(|roles| roles.kind() == Kind::Array)
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|role| server.roles.get(&role.unsigned()?))
+      .fold(0, |all, granted| all | granted);
+   Some(if permissions & ADMINISTRATOR != 0 {
+      Some(Role::Admin)
+   } else if permissions & MODERATOR != 0 {
+      Some(Role::Mod)
+   } else {
+      None
+   })
+}
+
+async fn load_server(guild: u64) -> Option<()> {
    if !STATE.with_borrow(|state| state.servers.contains_key(&guild)) {
       let loaded = server(guild).await?;
       STATE.with_borrow_mut(|state| state.servers.insert(guild, loaded));
    }
+   Some(())
+}
+
+async fn tag_of(guild: u64, user: u64) -> Option<Option<Role>> {
+   load_server(guild).await?;
    let member = row("members", format!("{}:{}", pad(guild), pad(user))).await;
-   STATE.with_borrow(|state| {
-      let server = state.servers.get(&guild)?;
-      if server.owner == Some(user) {
-         return Some(Some(Role::Owner));
+   STATE.with_borrow(|state| classify(state.servers.get(&guild)?, guild, user, member.as_ref()))
+}
+
+fn listed_members(json: &Value) -> Vec<Value> {
+   if let Some(members) = json.get("members").filter(|members| members.kind() == Kind::Array) {
+      return members.items();
+   }
+   json
+      .get("ops")
+      .filter(|ops| ops.kind() == Kind::Array)
+      .map(|ops| ops.items())
+      .unwrap_or_default()
+      .iter()
+      .flat_map(|op| {
+         op.get("items")
+            .filter(|items| items.kind() == Kind::Array)
+            .map(|items| items.items())
+            .unwrap_or_else(|| op.get("item").into_iter().collect())
+      })
+      .filter_map(|item| item.get("member"))
+      .collect()
+}
+
+async fn read_list(guild: u64, json: &Value) {
+   let members = listed_members(json);
+   if members.is_empty() || load_server(guild).await.is_none() {
+      return;
+   }
+   STATE.with_borrow_mut(|state| {
+      let Some(server) = state.servers.get(&guild) else {
+         return;
+      };
+      let found: Vec<(u64, Option<Role>)> = members
+         .iter()
+         .filter_map(|member| {
+            let user = member.get("user")?.get("id")?.unsigned()?;
+            Some((user, classify(server, guild, user, Some(member))?))
+         })
+         .collect();
+      if state.tags.len() + found.len() > MAX_MEMBERS {
+         state.tags.clear();
       }
-      let member = member?;
-      let mut permissions = server.roles.get(&guild).copied().unwrap_or(0);
-      if let Some(roles) = member.get("roles").filter(|roles| roles.kind() == Kind::Array) {
-         for role in roles.items() {
-            if let Some(granted) = role.unsigned().and_then(|id| server.roles.get(&id)) {
-               permissions |= granted;
-            }
+      for (user, role) in found {
+         if state.tags.insert((guild, user), role) != Some(role) && state.guild == Some(guild) {
+            state.invalidate(Some(user));
          }
       }
-      Some(if permissions & ADMINISTRATOR != 0 {
-         Some(Role::Admin)
-      } else if permissions & MODERATOR != 0 {
-         Some(Role::Mod)
-      } else {
-         None
-      })
-   })
+   });
 }
 
 async fn watch() {
@@ -329,17 +383,14 @@ impl Plugin for UserTags {
       };
       let mut hooks = Vec::new();
       for (hook, event) in [
-         (Hook::Member, Event::GuildMemberUpdate),
-         (Hook::Guild, Event::GuildCreate),
+         (Hook::Member, Event::GuildMemberUpdate.name()),
+         (Hook::Guild, Event::GuildCreate.name()),
+         (Hook::List, "GUILD_MEMBER_LIST_UPDATE"),
+         (Hook::List, "GUILD_MEMBERS_CHUNK"),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match subscribe(hook.into(), event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{} is not tracked: {err:?}", event.name()),
-               )
-            },
+            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
          }
       }
       let options = Options::load();
@@ -360,6 +411,10 @@ impl Plugin for UserTags {
       else {
          return;
       };
+      if tag == Hook::List {
+         read_list(guild, &json).await;
+         return;
+      }
       STATE.with_borrow_mut(|state| {
          if tag == Hook::Guild {
             state.servers.remove(&guild);

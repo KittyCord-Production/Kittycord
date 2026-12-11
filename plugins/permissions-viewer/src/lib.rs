@@ -10,6 +10,7 @@ use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    entities::Message,
    host::{
+      current_user,
       defer,
       now,
    },
@@ -34,6 +35,8 @@ use sunbird::plugin::{
       Choice,
       Component,
       Decorator,
+      MenuAction,
+      MenuTarget,
       MessageAction,
       Mounted,
       Node,
@@ -43,6 +46,7 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
+      add_menu_action,
       add_message_action,
       add_profile_section,
       copy,
@@ -160,9 +164,10 @@ struct Permissions {
 
 #[derive(Default, sunbird_sdk::FromJson)]
 struct Channel {
-   name:      Option<String>,
-   r#type:    Option<u32>,
-   parent_id: Option<u64>,
+   name:                  Option<String>,
+   r#type:                Option<u32>,
+   parent_id:             Option<u64>,
+   permission_overwrites: Option<Value>,
 }
 
 #[derive(Clone, Default)]
@@ -594,7 +599,7 @@ const SUMMARY_LIMIT: usize = 256;
 
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<sunbird::plugin::ui::Action>> = const { RefCell::new(None) };
+   static ACTIONS: RefCell<Vec<sunbird::plugin::ui::Action>> = const { RefCell::new(Vec::new()) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static SUMMARY: RefCell<HashMap<(u64, u64), (String, u64)>> = RefCell::new(HashMap::new());
    static PENDING: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
@@ -658,6 +663,41 @@ fn open(title: &str, sections: &[Section]) -> Result<(), String> {
    Ok(())
 }
 
+async fn show(channel_id: u64, author: Author) {
+   let (title, sections) = match load(channel_id, author.id, now()).await {
+      Ok(loaded) => {
+         let name = member_name(&loaded.member, &author);
+         build_sections(
+            loaded.channel.name.as_deref().unwrap_or("channel"),
+            &name,
+            &loaded.permissions,
+         )
+      },
+      Err(reason) => {
+         (format!("Permissions · {}", author_name(&author)), vec![Section {
+            title: String::new(),
+            text:  reason,
+         }])
+      },
+   };
+   if let Err(err) = open(&title, &sections) {
+      write(
+         Level::Warn,
+         &format!("permissions-viewer: open page failed: {err}"),
+      );
+   }
+}
+
+async fn cached_user(id: u64) -> Author {
+   let user = row_value("users", &pad(id)).await.ok().flatten();
+   let field = |key: &str| user.as_ref()?.get(key)?.text();
+   Author {
+      id,
+      username: field("username").unwrap_or_else(|| id.to_string()),
+      global_name: field("global_name").filter(|name| !name.is_empty()),
+   }
+}
+
 fn author_name(author: &Author) -> String {
    author
       .global_name
@@ -702,7 +742,7 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    }
    let channel_raw = parse_cell_text(&rows, "v").unwrap_or_default();
    let parsed = Channel::parse(&channel_raw).ok_or("channel is not JSON")?;
-   let channel_value = Channel {
+   let mut channel_value = Channel {
       parent_id: parsed.parent_id.filter(|parent| *parent != 0),
       ..parsed
    };
@@ -722,11 +762,13 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       channel_id
    };
 
-   let overwrites = row_value(
-      "channel_overwrites",
-      &format!("{}:{}", pad(guild_id), pad(source)),
-   )
-   .await?
+   let overwrites = if source == channel_id {
+      channel_value.permission_overwrites.take()
+   } else {
+      row_value("channels", &format!("{}:{}", pad(guild_id), pad(source)))
+         .await?
+         .and_then(|parent| parent.get("permission_overwrites"))
+   }
    .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
    .map(|value| value.items())
    .unwrap_or_default();
@@ -800,7 +842,7 @@ struct PermissionsViewer;
 )]
 impl Plugin for PermissionsViewer {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(u32::from(Hook::Page), &MessageAction {
+      let row = MessageAction {
          row:         Choice {
             label:  "View Permissions".to_owned(),
             icon:   Some(Icon::Mana("PaperLock".to_owned())),
@@ -809,9 +851,20 @@ impl Plugin for PermissionsViewer {
          priority:    0,
          conditional: false,
          children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      };
+      let mut actions =
+         vec![add_message_action(u32::from(Hook::Page), &row).map_err(|err| err.name())?];
+      for target in [MenuTarget::User, MenuTarget::Channel] {
+         let menu: &MenuAction = &MessageAction {
+            conditional: true,
+            ..row.clone()
+         };
+         match add_menu_action(u32::from(Hook::Page), target, menu) {
+            Ok(action) => actions.push(action),
+            Err(err) => write(Level::Warn, &format!("permissions-viewer: {}", err.name())),
+         }
+      }
+      ACTIONS.set(actions);
       let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
          .map_err(|err| err.name())?;
       SECTION.set(Some(section));
@@ -872,37 +925,23 @@ impl Plugin for PermissionsViewer {
          },
       };
 
-      match load(channel_id, author.id, now()).await {
-         Ok(loaded) => {
-            let name = member_name(&loaded.member, &author);
-            let title = format!("Permissions · {name}");
-            let sections = build_sections(
-               loaded.channel.name.as_deref().unwrap_or("channel"),
-               &name,
-               &loaded.permissions,
-            )
-            .1;
-            if let Err(err) = open(&title, &sections) {
-               write(
-                  Level::Warn,
-                  &format!("permissions-viewer: open page failed: {err}"),
-               );
-            }
-         },
-         Err(reason) => {
-            let title = format!("Permissions · {}", author_name(&author));
-            let sections = vec![Section {
-               title: String::new(),
-               text:  reason,
-            }];
-            if let Err(err) = open(&title, &sections) {
-               write(
-                  Level::Warn,
-                  &format!("permissions-viewer: open page failed: {err}"),
-               );
-            }
-         },
-      }
+      show(channel_id, author).await;
+   }
+
+   fn menu_action_visible(_tag: Hook, target: MenuTarget, _id: u64) -> bool {
+      target == MenuTarget::Channel || current_place().guild.is_some()
+   }
+
+   async fn menu_action(_tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
+      let (channel_id, user_id) = match target {
+         MenuTarget::Channel => (Some(id), current_user()),
+         _ => (current_place().channel, Some(id)),
+      };
+      let (Some(channel_id), Some(user_id)) = (channel_id, user_id) else {
+         toast("Open a server channel first.");
+         return;
+      };
+      show(channel_id, cached_user(user_id).await).await;
    }
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
