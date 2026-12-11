@@ -125,6 +125,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "copy-user-urls"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "ctrl-enter-send"
 version = "0.1.0"
 dependencies = [
@@ -202,6 +209,13 @@ dependencies = [
 [[package]]
 name = "font-changer"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "friend-invites"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -314,6 +328,13 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "keyword-notify"
+version = "1.0.1"
+dependencies = [
+ "sunbird-sdk",
+]
 
 [[package]]
 name = "kitty-search"
@@ -515,6 +536,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "permissions-viewer"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "platform-indicators"
 version = "1.0.1"
 dependencies = [
@@ -566,6 +594,13 @@ dependencies = [
 [[package]]
 name = "read-all"
 version = "1.1.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "relationship-notifier"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -665,6 +700,13 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "server-info"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
 ]
 
 [[package]]
@@ -788,6 +830,13 @@ dependencies = [
 [[package]]
 name = "text-replace"
 version = "0.3.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "timezones"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]

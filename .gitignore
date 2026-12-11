@@ -109,3 +109,6 @@
 !web/plugins/kittycord-badges/*.png
 !web/plugins/voice-channel-info/
 !web/plugins/voice-channel-info/*.png
+!web/plugins/timezones/
+!web/plugins/timezones/*.png
+!web/plugins/timezones/LICENSE-lucide.txt
