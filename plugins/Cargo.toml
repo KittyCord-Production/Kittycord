@@ -33,6 +33,7 @@ members  = [
   "hide-composer-buttons",
   "icon-export",
   "invite-friend",
+  "invite-leaderboard",
   "kitty-search",
   "kittycord-badges",
   "kittycord-studio",
