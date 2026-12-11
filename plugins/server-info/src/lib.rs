@@ -18,10 +18,12 @@ use sunbird::plugin::{
       Component,
       Dialog,
       DialogSize,
+      Image,
       MenuAction,
       MenuTarget,
       Mounted,
       Node,
+      Scroll,
       Space,
       Stack,
       Text,
@@ -36,6 +38,8 @@ use sunbird::plugin::{
 const ROOT: u32 = 1;
 const COPY: u32 = 2;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const CDN: &str = "https://cdn.discordapp.com";
+const BANNER_WIDTH: u32 = 600;
 const MONTHS: [&str; 12] = [
    "January",
    "February",
@@ -111,8 +115,7 @@ fn civil(days: i64) -> (i64, usize, i64) {
    (year, month as usize - 1, day)
 }
 
-fn created(id: u64) -> String {
-   let at = (id >> 22) + DISCORD_EPOCH_MS;
+fn date(at: u64) -> String {
    let seconds = (at / 1000) as i64 + i64::from(local_offset(at).unwrap_or(0));
    let (year, month, day) = civil(seconds.div_euclid(86_400));
    let clock = seconds.rem_euclid(86_400);
@@ -135,10 +138,6 @@ fn verification(level: u64) -> Option<&'static str> {
    })
 }
 
-fn plural(count: u64, one: &str) -> String {
-   format!("{count} {one}{}", if count == 1 { "" } else { "s" })
-}
-
 async fn count(query: &str, arg: String) -> Option<u64> {
    let rows = sql(query.to_owned(), vec![arg]).await.ok()?;
    match rows.rows.first()?.first()? {
@@ -153,49 +152,61 @@ async fn first_text(query: &str, arg: String) -> Option<String> {
 }
 
 async fn owner(id: u64) -> String {
-   let query = "SELECT COALESCE(NULLIF(json_extract(CAST(v AS TEXT), '$.global_name'), ''), \
-                json_extract(CAST(v AS TEXT), '$.username')) FROM users WHERE k = ?";
+   let query = "SELECT COALESCE(NULLIF(json_extract(CAST(v AS TEXT), '$.global_name'), ''),                 json_extract(CAST(v AS TEXT), '$.username')) FROM users WHERE k = ?";
    first_text(query, format!("{id:020}"))
       .await
       .unwrap_or_else(|| id.to_string())
 }
 
-async fn rows(id: u64) -> Option<Vec<(&'static str, String)>> {
+struct Info {
+   name:        String,
+   description: Option<String>,
+   icon:        Option<String>,
+   banner:      Option<String>,
+   cells:       Vec<(&'static str, String)>,
+}
+
+fn image_url(kind: &str, id: u64, hash: Option<String>, size: u32) -> Option<String> {
+   let hash = hash.filter(|hash| !hash.is_empty())?;
+   Some(format!("{CDN}/{kind}/{id}/{hash}.png?size={size}"))
+}
+
+async fn info(id: u64) -> Option<Info> {
    let key = format!("{id:020}");
    let raw = first_text("SELECT CAST(v AS TEXT) FROM guilds WHERE k = ?", key.clone()).await?;
    let guild = Value::parse(&raw)?;
-   let info = guild.get("properties")?;
-   let mut rows = Vec::new();
-   if let Some(name) = info.get("name").and_then(|name| name.text()) {
-      rows.push(("Name", name));
+   let props = guild.get("properties")?;
+   let field = |name: &str| props.get(name).and_then(|value| value.text());
+   let mut cells = Vec::new();
+   if let Some(owner_id) = props.get("owner_id").and_then(number) {
+      cells.push(("Server Owner", owner(owner_id).await));
    }
-   rows.push(("ID", id.to_string()));
-   rows.push(("Created", created(id)));
-   if let Some(owner_id) = info.get("owner_id").and_then(number) {
-      rows.push(("Owner", owner(owner_id).await));
+   cells.push(("Created At", date((id >> 22) + DISCORD_EPOCH_MS)));
+   if let Some(joined) = guild.get("joined_at_ms").and_then(number) {
+      cells.push(("Joined At", date(joined)));
    }
    if let Some(members) = guild.get("member_count").and_then(number) {
-      rows.push(("Members", members.to_string()));
+      cells.push(("Members", members.to_string()));
    }
-   if let Some(tier) = info.get("premium_tier").and_then(number) {
-      let boosts = info
+   if let Some(tier) = props.get("premium_tier").and_then(number) {
+      let boosts = props
          .get("premium_subscription_count")
          .and_then(number)
          .unwrap_or(0);
-      rows.push((
-         "Boost",
-         format!("Level {tier}, {}", plural(boosts, "boost")),
-      ));
+      cells.push(("Server Boosts", format!("{boosts} (Level {tier})")));
    }
-   if let Some(level) = info
+   if let Some(level) = props
       .get("verification_level")
       .and_then(number)
       .and_then(verification)
    {
-      rows.push(("Verification", level.to_owned()));
+      cells.push(("Verification Level", level.to_owned()));
    }
-   if let Some(roles) = guild.get("roles") {
-      rows.push(("Roles", roles.items().len().to_string()));
+   if let Some(code) = field("vanity_url_code").filter(|code| !code.is_empty()) {
+      cells.push(("Vanity Link", format!("discord.gg/{code}")));
+   }
+   if let Some(locale) = field("preferred_locale") {
+      cells.push(("Preferred Locale", locale));
    }
    if let Some(channels) = count(
       "SELECT count(*) FROM channels WHERE substr(k, 1, 20) = ?",
@@ -203,10 +214,13 @@ async fn rows(id: u64) -> Option<Vec<(&'static str, String)>> {
    )
    .await
    {
-      rows.push(("Channels", channels.to_string()));
+      cells.push(("Channels", channels.to_string()));
+   }
+   if let Some(roles) = guild.get("roles") {
+      cells.push(("Roles", roles.items().len().to_string()));
    }
    if let Some(emojis) = guild.get("emojis") {
-      rows.push(("Emojis", emojis.items().len().to_string()));
+      cells.push(("Emojis", emojis.items().len().to_string()));
    }
    if let Some(stickers) = first_text(
       "SELECT CAST(v AS TEXT) FROM guild_stickers WHERE k = ?",
@@ -215,58 +229,94 @@ async fn rows(id: u64) -> Option<Vec<(&'static str, String)>> {
    .await
    .and_then(|raw| Value::parse(&raw))
    {
-      rows.push(("Stickers", stickers.items().len().to_string()));
+      cells.push(("Stickers", stickers.items().len().to_string()));
    }
-   Some(rows)
+   Some(Info {
+      name: field("name").unwrap_or_else(|| id.to_string()),
+      description: field("description").filter(|text| !text.is_empty()),
+      icon: image_url("icons", id, field("icon"), 128),
+      banner: image_url("banners", id, field("banner"), 1024),
+      cells,
+   })
 }
 
-fn body(rows: &[(&'static str, String)]) -> Result<Node, String> {
-   let column = Node::create(0, &Component::Column(stack(Space::Md, Align::Stretch)))
-      .map_err(|err| err.name().to_owned())?;
-   for (label, value) in rows {
-      let line = Node::create(0, &Component::Row(stack(Space::Md, Align::Center)))
-         .map_err(|err| err.name().to_owned())?;
-      line.insert(&text(label, TextStyle::Muted)?, None);
-      line.insert(&text(value, TextStyle::Heading)?, None);
-      if *label == "ID" {
-         let copy = Node::create(
-            COPY,
-            &Component::Button(Button {
-               label:    "Copy".to_owned(),
-               icon:     None,
-               style:    ButtonStyle::Secondary,
-               active:   false,
-               disabled: false,
-            }),
-         )
-         .map_err(|err| err.name().to_owned())?;
-         line.insert(&copy, None);
-      }
-      column.insert(&line, None);
+fn node(tag: u32, component: &Component) -> Result<Node, String> {
+   Node::create(tag, component).map_err(|err| err.name().to_owned())
+}
+
+fn image(url: &str, width: u32, height: u32) -> Result<Node, String> {
+   node(
+      0,
+      &Component::Image(Image {
+         url: url.to_owned(),
+         width,
+         height,
+      }),
+   )
+}
+
+fn body(info: &Info) -> Result<Node, String> {
+   let root = node(ROOT, &Component::Column(stack(Space::Lg, Align::Stretch)))?;
+   let header = node(0, &Component::Row(stack(Space::Md, Align::Center)))?;
+   if let Some(icon) = &info.icon {
+      header.insert(&image(icon, 48, 48)?, None);
    }
-   Ok(column)
+   let title = node(0, &Component::Column(stack(Space::Xs, Align::Start)))?;
+   title.insert(&text(&info.name, TextStyle::Heading)?, None);
+   if let Some(description) = &info.description {
+      title.insert(&text(description, TextStyle::Muted)?, None);
+   }
+   header.insert(&title, None);
+   root.insert(&header, None);
+   if let Some(banner) = &info.banner {
+      root.insert(&image(banner, BANNER_WIDTH, BANNER_WIDTH * 9 / 16)?, None);
+   }
+   root.insert(&node(0, &Component::Divider)?, None);
+   let grid = node(
+      0,
+      &Component::Scroll(Scroll {
+         max_height: None,
+         columns:    3,
+      }),
+   )?;
+   for (label, value) in &info.cells {
+      let cell = node(0, &Component::Column(stack(Space::Xs, Align::Start)))?;
+      cell.insert(&text(label, TextStyle::Label)?, None);
+      cell.insert(&text(value, TextStyle::Body)?, None);
+      grid.insert(&cell, None);
+   }
+   root.insert(&grid, None);
+   Ok(root)
 }
 
 async fn show(id: u64) {
-   let Some(rows) = rows(id).await else {
+   let Some(info) = info(id).await else {
       toast("Couldn't load this server.");
       return;
    };
-   let Ok(content) = body(&rows) else {
+   let Ok(root) = body(&info) else {
       return;
    };
-   let Ok(root) = Node::create(ROOT, &Component::Column(stack(Space::Md, Align::Stretch))) else {
+   let Ok(footer) = node(
+      COPY,
+      &Component::Button(Button {
+         label:    "Copy ID".to_owned(),
+         icon:     None,
+         style:    ButtonStyle::Secondary,
+         active:   false,
+         disabled: false,
+      }),
+   ) else {
       return;
    };
-   root.insert(&content, None);
    let dialog = open_dialog(
       &Dialog {
          title:    "Server info".to_owned(),
          subtitle: None,
-         size:     DialogSize::Medium,
+         size:     DialogSize::Large,
       },
       &root,
-      None,
+      Some(&footer),
    );
    if let Ok(dialog) = dialog {
       OPEN.with_borrow_mut(|open| {
@@ -324,20 +374,11 @@ impl Plugin for ServerInfo {
 
 #[cfg(test)]
 mod tests {
-   use super::{
-      civil,
-      plural,
-   };
+   use super::civil;
 
    #[test]
    fn converts_days_to_dates() {
       assert_eq!(civil(0), (1970, 0, 1));
       assert_eq!(civil(19_723), (2024, 0, 1));
-   }
-
-   #[test]
-   fn counts_boosts() {
-      assert_eq!(plural(1, "boost"), "1 boost");
-      assert_eq!(plural(0, "boost"), "0 boosts");
    }
 }
