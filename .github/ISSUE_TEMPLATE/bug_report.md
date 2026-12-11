@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a problem with Sunbird or a bundled plugin.
+about: Report a problem with Kittycord Phoenix or one of its plugins.
 ---
 
 ## What happened?
@@ -15,7 +15,7 @@ about: Report a problem with Sunbird or a bundled plugin.
 
 - Operating system and version:
 - Device model or CPU architecture:
-- Sunbird version (shown in Settings):
+- Kittycord version (shown in Kittycord Settings):
 - Discord Phoenix version or build number:
 - Plugin name and version (if applicable):
 

@@ -46,7 +46,7 @@ jobs:
                       echo "changed=false" >> "$GITHUB_OUTPUT"
                       exit 0
                   fi
-                  git diff --binary "$old" "$new" -- . ':!.github' > "$RUNNER_TEMP/core.patch"
+                  git diff --binary "$old" "$new" -- . ':!.github' ':!README.md' ':!CONTRIBUTING.md' ':!AGENTS.md' > "$RUNNER_TEMP/core.patch"
                   if [ -s "$RUNNER_TEMP/core.patch" ] && ! git apply --3way "$RUNNER_TEMP/core.patch"; then
                       echo "conflict=true" >> "$GITHUB_OUTPUT"
                       exit 0
