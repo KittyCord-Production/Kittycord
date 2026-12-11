@@ -33,6 +33,8 @@ use sunbird::plugin::{
    types::Platform,
    ui::{
       Decorator,
+      Glyph,
+      GlyphArt,
       Piece,
       Rendered,
       current_place,
@@ -45,6 +47,9 @@ use sunbird_sdk::{
 };
 
 const MUTED: u32 = 0xFF94_9BA4;
+const MEMBER_VIEW: &str = "0 0 24 24";
+const HEADER_VIEW: &str = "-2.4 -1.152 28.8 28.8";
+const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
 const WATCH_MS: u32 = 1_000;
 const MAX_MEMBERS: usize = 20_000;
 
@@ -106,6 +111,30 @@ impl Role {
          Self::Mod => "Mod",
       }
    }
+
+   const fn paths(self) -> &'static [&'static str] {
+      match self {
+         Self::Owner => {
+            &[
+               "M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z",
+               "M5 21h14",
+            ]
+         },
+         Self::Admin => &[SHIELD],
+         Self::Mod => &[SHIELD, "M12 22V2"],
+      }
+   }
+
+   fn svg(self, view: &str) -> String {
+      let paths: String = self
+         .paths()
+         .iter()
+         .map(|path| format!(r#"<path d="{path}"/>"#))
+         .collect();
+      format!(
+         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view}" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{paths}</svg>"##
+      )
+   }
 }
 
 struct Server {
@@ -145,7 +174,7 @@ impl State {
       if !enabled {
          *slot = None;
       } else if slot.is_none() {
-         match decorate(place.into(), decoration.name(), 0) {
+         match decorate(place.into(), decoration.name(), -1) {
             Ok(decorator) => *slot = Some(decorator),
             Err(err) => {
                write(
@@ -285,7 +314,7 @@ struct UserTags;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [gateway],
-   description: "Shows Owner, Admin and Mod tags next to names in the server you have open",
+   description: "Shows a crown for the owner and a shield for admins and mods next to names in the server you have open",
    version: "0.1.0",
    author: "Kittycord",
    tags: Hook,
@@ -348,7 +377,7 @@ impl Plugin for UserTags {
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      let label = STATE.with_borrow_mut(|state| {
+      let role = STATE.with_borrow_mut(|state| {
          let guild = state.guild?;
          let Some(found) = state.tags.get(&(guild, id)) else {
             if state.loading.insert((guild, id)) {
@@ -357,13 +386,22 @@ impl Plugin for UserTags {
             return None;
          };
          let found = (*found)?;
-         (found == Role::Owner || state.staff).then(|| found.label())
+         (found == Role::Owner || state.staff).then_some(found)
       })?;
+      let view = if tag == Hook::MessageHeaders {
+         HEADER_VIEW
+      } else {
+         MEMBER_VIEW
+      };
       Some(Rendered {
          pieces: vec![Piece {
-            text:  label.to_owned(),
+            text:  role.label().to_owned(),
             color: Some(MUTED),
-            icons: Vec::new(),
+            icons: vec![Glyph {
+               art:   GlyphArt::Svg(role.svg(view)),
+               color: Some(MUTED),
+               uri:   None,
+            }],
          }],
          tint:   None,
       })
