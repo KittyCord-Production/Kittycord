@@ -41,6 +41,36 @@ pub fn themes_dir() -> PathBuf {
    )
 }
 
+const SEEDED_THEMES: [(&str, &str); 3] = [
+   (
+      "kittycord.theme.css",
+      include_str!("../../../themes/kittycord.theme.css"),
+   ),
+   (
+      "kittycord-light.theme.css",
+      include_str!("../../../themes/kittycord-light.theme.css"),
+   ),
+   (
+      "hello-kitty.theme.css",
+      include_str!("../../../themes/hello-kitty.theme.css"),
+   ),
+];
+
+pub fn seed_themes() {
+   let dir = themes_dir();
+   if let Err(err) = std::fs::create_dir_all(&dir) {
+      log::warn!("creating the themes folder: {err}");
+      return;
+   }
+   for (name, css) in SEEDED_THEMES {
+      let _ = std::fs::OpenOptions::new()
+         .write(true)
+         .create_new(true)
+         .open(dir.join(name))
+         .and_then(|mut file| std::io::Write::write_all(&mut file, css.as_bytes()));
+   }
+}
+
 /// Applies `file` from the themes folder and saves it for the next start.
 pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    if !mana_theme::is_supported() {
