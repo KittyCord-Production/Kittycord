@@ -193,6 +193,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "follow-majority"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "font-changer"
 version = "0.2.0"
 dependencies = [
@@ -202,6 +209,13 @@ dependencies = [
 [[package]]
 name = "game-activity-toggle"
 version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "ghost-typing"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -257,6 +271,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "icon-export"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "id-arena"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -275,6 +296,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "invite-friend"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -289,6 +317,13 @@ dependencies = [
 
 [[package]]
 name = "kittycord-badges"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "kittycord-studio"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
@@ -324,6 +359,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "mass-mover"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
 ]
 
 [[package]]
