@@ -747,6 +747,12 @@ pub trait Platform: Sync {
       FrontAccount::Untracked
    }
 
+   /// The OS and CPU plugins are matched against, as `std::env::consts`
+   /// names them.
+   fn host(&self) -> (&'static str, &'static str) {
+      (std::env::consts::OS, std::env::consts::ARCH)
+   }
+
    /// Keeps the platform's own JS state in `ctx`'s userdata.
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()>;
 

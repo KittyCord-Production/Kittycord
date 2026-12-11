@@ -4,7 +4,10 @@
 //! (`ReqwestTransport::send(&self, req) -> Pin<Box<dyn Future>>`), so hooking
 //! `send` and the boxed `SendFuture`'s `poll` sees each request and response.
 
-use std::collections::HashMap;
+use std::collections::{
+   HashMap,
+   HashSet,
+};
 
 use phoenix_hook::{
    arm64::{
@@ -36,6 +39,7 @@ use crate::{
       op,
    },
    locate::{
+      ARG,
       arg_offset,
       copies,
       regs_of,
@@ -794,7 +798,7 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
    let Some(slot) = ix.isa.slot() else {
       return Err("no result slot register".to_owned());
    };
-   let steps = seeded_steps(ix, steps, &[(slot, 0)]);
+   let steps = parked_slots(ix, seeded_steps(ix, steps, &[(slot, 0)]));
    let regs = regs_of(ix, &steps);
    let spills = result_spills(ix, &steps, &regs);
    let result_offset = |value: Val| {
@@ -845,6 +849,84 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
          ))
       },
    }
+}
+
+/// `steps` with each reload of a frame slot that a straight run above it
+/// stored the result slot into turned into the result slot itself. x86
+/// macOS's `poll` on 2.0.101321 parks it there across a call while it
+/// borrows its register, and stores other values in that slot elsewhere.
+fn parked_slots(ix: &Index<'_>, mut steps: Vec<Step>) -> Vec<Step> {
+   let sp = ix.isa.sp();
+   let targets = steps
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Branch(target) | Op::Jump(target) => Some(target),
+            _ => None,
+         }
+      })
+      .collect::<HashSet<_>>();
+   let regs = regs_of(ix, &steps);
+   let frame = |at: usize, base: Reg, offset: isize| {
+      match regs[at][usize::from(base)] {
+         value @ Val::Stack(slot) if arg_offset(value).is_none() => Some(slot + offset),
+         _ => None,
+      }
+   };
+   let mut reloads = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+      else {
+         continue;
+      };
+      let (Some(slot), Some(parked)) = (
+         frame(at, base, offset),
+         arg_offset(regs[at][usize::from(value)]),
+      ) else {
+         continue;
+      };
+      for (next, step) in steps.iter().enumerate().skip(at + 1) {
+         if targets.contains(&step.at)
+            || matches!(step.op, Op::Jump(_) | Op::Ret)
+            || flow::jumps_away(step)
+         {
+            break;
+         }
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if frame(next, base, offset) == Some(slot) => {
+               if let Val::Stack(top) = regs[next][usize::from(sp)] {
+                  reloads.push((next, reg, ARG + parked - top));
+               }
+            },
+            Op::Store {
+               base, offset, size, ..
+            } if frame(next, base, offset)
+               .is_some_and(|to| to < slot + 8 && slot < to + isize::from(size)) =>
+            {
+               break;
+            },
+            _ => {},
+         }
+      }
+   }
+   for (at, reg, offset) in reloads {
+      steps[at].op = Op::Offset {
+         reg,
+         base: sp,
+         offset,
+      };
+   }
+   steps
 }
 
 /// Every store, vector store and constant-length copy whose base `to`

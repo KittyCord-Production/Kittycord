@@ -4,9 +4,9 @@ use super::{
    Expr,
    Trace,
    current_view,
+   render_window,
    trace,
    unique,
-   composer_window,
 };
 use crate::{
    Found,
@@ -65,6 +65,10 @@ pub struct ComposerInput {
    pub active: usize,
    /// `fn(&Entity<RichTextState>, &mut App, &String)`.
    pub insert: usize,
+   /// The render drawing the message box when the button row's render no
+   /// longer does (2.0.101321), taking the same pane, channel, Window and
+   /// Context.
+   pub field:  Option<usize>,
 }
 
 /// The caret observes both focus within the editor and window activation.
@@ -482,14 +486,18 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
 /// the callback reads exactly its pointer and length for the mention edit.
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let (editor, update_entity, insert_text) = mention(ix)?;
+   let view = current_view(ix)?;
    // The pane's channel comes after it only while the Window is the fourth.
-   if composer_window(ix, current_view(ix)?)? != 3 {
-      return Err("the composer render no longer takes its channel second".into());
-   }
-   let render = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
-   if !draws_editor(ix, &render, editor) {
-      return Err("composer does not draw the mention action's editor".to_owned());
-   }
+   let draws = |render: &Func<'_>| {
+      render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
+         && draws_editor(ix, render, editor)
+   };
+   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
+   let field = if draws(&bar) {
+      None
+   } else {
+      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+   };
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
@@ -537,5 +545,6 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       editor,
       active: active_window(ix)?,
       insert: unique(wrappers, "borrowed composer insert")?,
+      field,
    })
 }

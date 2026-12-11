@@ -1166,7 +1166,12 @@ fn view_stack(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
 /// its render reaches the current view only through a callee taking the
 /// Window and the App, so either proves the slot.
 pub(super) fn composer_window(ix: &Index<'_>, current_view: usize) -> Found<usize> {
-   let render = ix.func(super::composer::composer_buttons(ix)?)?;
+   render_window(ix, super::composer::composer_buttons(ix)?, current_view)
+}
+
+/// [`composer_window`] for any render taking the composer's arguments.
+pub(super) fn render_window(ix: &Index<'_>, render: usize, current_view: usize) -> Found<usize> {
+   let render = ix.func(render)?;
    let receiver = ix.isa.arg(0).ok_or("composer window ABI")?;
    let second = ix.isa.arg(1).ok_or("composer window ABI")?;
    let steps = render.flat_steps();

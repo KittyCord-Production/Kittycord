@@ -595,7 +595,14 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "composer buttons",
       families: DESKTOP,
-      run:      |ix| composer::composer_buttons(ix).map(|func| format!("{func:#x}")),
+      run:      |ix| {
+         let bar = composer::composer_buttons(ix)?;
+         let emoji = composer::composer_emoji(ix, bar)?;
+         Ok(emoji.map_or_else(
+            || format!("{bar:#x}"),
+            |emoji| format!("{bar:#x}, emoji button {emoji:#x}"),
+         ))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

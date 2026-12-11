@@ -66,6 +66,7 @@ names! {
       MessageDeleteBulk = "MESSAGE_DELETE_BULK",
       GuildCreate = "GUILD_CREATE",
       GuildDelete = "GUILD_DELETE",
+      GuildMemberUpdate = "GUILD_MEMBER_UPDATE",
       GuildEmojisUpdate = "GUILD_EMOJIS_UPDATE",
       GuildStickersUpdate = "GUILD_STICKERS_UPDATE",
       ChannelCreate = "CHANNEL_CREATE",

@@ -238,7 +238,7 @@ pub struct MessageBody {
 pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
    const BLOCK: usize = 0x100;
-   const COLORS: Range<u64> = 0x100..0x400;
+   const COLORS: Range<u64> = 0x80..0x400;
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,

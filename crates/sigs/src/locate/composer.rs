@@ -5,6 +5,7 @@ use crate::{
    index::{
       Index,
       Isa,
+      LITERAL_REACH,
       Op,
       Step,
       Value,
@@ -30,6 +31,28 @@ pub fn composer_buttons(ix: &Index<'_>) -> Found<usize> {
    ix.literal(b"gift-button.wrap")
       .one("composer buttons")
       .map(|func| func.start)
+}
+
+/// The emoji button's render when it is its own component, as from build
+/// 101321, with the bar's signature. `None` while `bar` names the emoji
+/// button's wrapper itself.
+pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
+   let wrappers = ix.literal(b"emoji-tooltip");
+   if wrappers.iter().any(|func| func.start == bar) {
+      return Ok(None);
+   }
+   // Its tooltip key is pooled behind other text on macOS, so any load
+   // reaching the key counts, not only the closest literal start.
+   let labels = ix.funcs(
+      ix.text(b"CHAT_INPUT_BUTTON_INSERT_EMOJI")
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit.saturating_sub(LITERAL_REACH)..hit + 1))
+         .map(|(site, _)| site),
+   );
+   wrappers
+      .and(&labels)
+      .one("composer emoji button")
+      .map(|func| Some(func.start))
 }
 
 /// The branch that leaves the composer's Nitro gift button out, and the

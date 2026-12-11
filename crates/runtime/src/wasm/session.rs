@@ -557,7 +557,13 @@ pub(crate) struct Exec {
    ready:  Mutex<VecDeque<Arc<Session>>>,
    timers: Mutex<BTreeMap<(Instant, u64), Timer>>,
    thread: thread::Thread,
+   /// Whether the executor is between waking and parking.
+   busy:   AtomicBool,
 }
+
+/// Counts every executor pass and pool job, so [`settled`] can tell that
+/// nothing ran while it looked.
+static WORK: AtomicU64 = AtomicU64::new(0);
 
 static EXEC: OnceLock<Exec> = OnceLock::new();
 
@@ -584,6 +590,7 @@ pub(crate) fn start_exec() -> std::io::Result<()> {
       ready:  Mutex::new(VecDeque::new()),
       timers: Mutex::new(BTreeMap::new()),
       thread: spawned.thread().clone(),
+      busy:   AtomicBool::new(true),
    });
    spawned.thread().unpark();
    Ok(())
@@ -618,6 +625,8 @@ impl Exec {
    /// can't hold back sleeps and restarts.
    fn serve(&self) -> ! {
       loop {
+         self.busy.store(true, Ordering::Release);
+         WORK.fetch_add(1, Ordering::AcqRel);
          let now = Instant::now();
          let (due, next) = {
             let mut timers = lock(&self.timers);
@@ -641,11 +650,43 @@ impl Exec {
             }
             continue;
          }
+         self.busy.store(false, Ordering::Release);
          match next {
             Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
             None => thread::park(),
          }
       }
+   }
+}
+
+/// Whether no plugin work is running or queued: the executor is parked with
+/// nothing ready and the pool is idle. Tasks waiting on a timer still wait.
+fn settled() -> bool {
+   let Some(exec) = exec() else {
+      return true;
+   };
+   let before = WORK.load(Ordering::Acquire);
+   let quiet = lock(&exec.ready).is_empty() && !exec.busy.load(Ordering::Acquire) && {
+      let pool = lock(&POOL_STATE.work);
+      pool.queue.is_empty() && pool.starting == 0 && pool.idle == pool.threads
+   };
+   quiet && WORK.load(Ordering::Acquire) == before
+}
+
+/// Waits until every plugin has run as far as it can without new input, for
+/// drivers that feed plugins events and then read what they did. `false`
+/// when `limit` passed first.
+#[must_use]
+pub fn settle(limit: Duration) -> bool {
+   let deadline = Instant::now() + limit;
+   loop {
+      if settled() {
+         return true;
+      }
+      if Instant::now() >= deadline {
+         return false;
+      }
+      thread::sleep(Duration::from_micros(200));
    }
 }
 
@@ -777,6 +818,7 @@ fn submit(job: Work) {
 fn serve_pool() {
    let mut started = false;
    while let Some(job) = next_job(&mut started) {
+      WORK.fetch_add(1, Ordering::AcqRel);
       job();
    }
 }

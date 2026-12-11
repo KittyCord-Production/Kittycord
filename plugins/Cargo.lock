@@ -83,6 +83,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "canary"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "clear-urls"
 version = "0.4.0"
 dependencies = [
@@ -312,6 +319,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "message-logger"
+version = "0.4.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "more-quick-reactions"
 version = "0.1.0"
 dependencies = [
@@ -460,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "read-all"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -565,6 +579,13 @@ dependencies = [
 [[package]]
 name = "session-notifier"
 version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "show-me-your-name"
+version = "0.2.0"
 dependencies = [
  "sunbird-sdk",
 ]

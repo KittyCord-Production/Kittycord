@@ -708,6 +708,70 @@ fn entries(ix: &Index<'_>, name: &[u8]) -> Vec<usize> {
       .collect()
 }
 
+/// A snake case name of `len` bytes at the address in `slot`, as the command
+/// tables and serde's variant lists hold them.
+fn name_at<'a>(ix: &Index<'a>, slot: usize) -> Option<&'a str> {
+   let len = ix.image.read_usize(slot + 8)?;
+   if len == 0 || len > MAX_KEY {
+      return None;
+   }
+   let name = str::from_utf8(ix.image.read(ix.image.read_usize(slot)?, len)?).ok()?;
+   name
+      .bytes()
+      .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+      .then_some(name)
+}
+
+/// The name of every command the runner takes, sorted.
+///
+/// Each module's commands are `{name, len, fn}` rows in a table of its own,
+/// so every such row in the image's data counts, and other tables of that
+/// shape add names no command has. The session's own commands
+/// (`list_guilds`, `select_channel`) are an enum instead, whose variant list
+/// is the `{name, len}` run around `list_guilds`.
+pub fn names<'a>(ix: &Index<'a>) -> Found<Vec<&'a str>> {
+   let rows = ix
+      .image
+      .segments
+      .iter()
+      .filter(|segment| !segment.executable)
+      .flat_map(|segment| {
+         (segment.addr.next_multiple_of(8)..segment.addr + segment.bytes.len()).step_by(8)
+      })
+      .filter_map(|row| {
+         let name = name_at(ix, row)?;
+         let entry = ix.image.read_usize(row + 16)?;
+         ix.function(entry)
+            .is_some_and(|func| func.start == entry)
+            .then_some(name)
+      });
+
+   let session = "list_guilds";
+   let variants = ix
+      .image
+      .find_data(session.as_bytes())
+      .into_iter()
+      .flat_map(|at| ix.image.pointers_to(at))
+      .filter(|&slot| name_at(ix, slot) == Some(session))
+      .flat_map(|slot| {
+         let before = (1..)
+            .map_while(move |back| slot.checked_sub(back * 16))
+            .map_while(|slot| name_at(ix, slot));
+         let after = (0..).map_while(move |ahead| name_at(ix, slot + ahead * 16));
+         before.chain(after)
+      });
+
+   let mut names = rows.chain(variants).collect::<Vec<&str>>();
+   names.sort_unstable();
+   names.dedup();
+   for needed in [session, "get_pending_reply"] {
+      if !names.contains(&needed) {
+         return Err(format!("no command named {needed}"));
+      }
+   }
+   Ok(names)
+}
+
 /// The store function `entry`'s future calls with the client.
 fn store_call(ix: &Index<'_>, entry: usize) -> Option<usize> {
    let entry = ix.function(entry)?;

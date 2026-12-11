@@ -31,7 +31,6 @@ use crate::{
       self,
       RawDiv,
       RcFnVtbl,
-      W_FULL,
       gpui_px,
       gpui_rems,
       h_row,
@@ -59,6 +58,7 @@ static SEARCH_BAR: OnceLock<SearchBarFn> = OnceLock::new();
 /// The search bar's buttons sit this far apart and from the bar.
 const GAP_REMS: f32 = 0.75;
 const ALIGN_CENTER: u8 = 4;
+const POSITION_ABSOLUTE: u8 = 1;
 /// Wide enough for the longest provider name and the chevron.
 const SELECT_REMS: f32 = 10.0;
 
@@ -100,7 +100,11 @@ unsafe extern "C" fn row(out: *mut RawDiv, header: *mut RawDiv, child: *mut RawD
       .expect("the detour only runs once ROW_CHILD is set");
    if !child.is_null() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-         with_div(child, |div| cells().into_iter().fold(div, push_div));
+         with_div(child, |div| {
+            cells()
+               .into_iter()
+               .fold(div, |div, (cell, _)| push_div(div, cell))
+         });
       }));
    }
    // SAFETY: the call's own arguments.
@@ -191,26 +195,30 @@ unsafe extern "C" fn bar(
    out
 }
 
-/// Puts the bar in a row with the plugin buttons after it.
+/// Floats the plugin buttons over the bar's right end and pads the bar so its
+/// input stops short of them. The render adds the input to the bar after its
+/// builder returns, so a button pushed here as a child would come before it.
 fn join(slot: *mut RawDiv) {
    let cells = cells();
    if cells.is_empty() {
       return;
    }
-   let Some(mut row) = h_row(0.0, false) else {
+   let width = cells.iter().map(|&(_, rems)| rems).sum::<f32>() + GAP_REMS;
+   let Some(mut over) = h_row(0.0, false) else {
       return;
    };
-   style_div(&mut row, |s| {
-      s.length(s.at.size[0], W_FULL);
+   style_div(&mut over, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&[s.at.inset[0], s.at.inset[1], s.at.inset[2]], gpui_px(0.0));
+      s.length(s.at.padding[1], gpui_rems(GAP_REMS));
       s.set(s.at.align_items, ALIGN_CENTER);
    });
+   let over = cells
+      .into_iter()
+      .fold(over, |row, (cell, _)| push_div(row, cell));
    with_div(slot, |mut bar| {
-      style_div(&mut bar, |s| {
-         s.length(s.at.size[0], W_FULL);
-         s.length(s.at.min_size[0], gpui_px(0.0));
-         s.float(s.at.flex_shrink, 1.0);
-      });
-      cells.into_iter().fold(push_div(row, bar), push_div)
+      style_div(&mut bar, |s| s.length(s.at.padding[1], gpui_rems(width)));
+      push_div(bar, over)
    });
 }
 
@@ -231,9 +239,10 @@ fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
    unsafe { ptr::copy_nonoverlapping(div.as_ptr(), slot.cast::<u8>(), size) };
 }
 
-/// Each plugin button in a cell spaced from what it follows: Discord's own
-/// select over its rows, or a button like the chat bar's.
-fn cells() -> Vec<RawDiv> {
+/// Each plugin button in a cell spaced from what it follows, with the cell's
+/// width in rems: Discord's own select over its rows, or a button like the
+/// chat bar's.
+fn cells() -> Vec<(RawDiv, f32)> {
    let buttons = lock(&BUTTONS);
    buttons
       .iter()
@@ -255,7 +264,8 @@ fn cells() -> Vec<RawDiv> {
                s.length(s.at.size[0], gpui_rems(SELECT_REMS + GAP_REMS));
             }
          });
-         push_any(&mut cell, &mut element).then_some(cell)
+         let rems = GAP_REMS + if select { SELECT_REMS } else { buttons::ICON_REMS };
+         push_any(&mut cell, &mut element).then_some((cell, rems))
       })
       .collect()
 }

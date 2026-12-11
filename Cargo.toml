@@ -5,6 +5,7 @@ members  = [
   "crates/loader",
   "crates/patcher",
   "crates/patcher-web",
+  "crates/plugin-harness",
   "crates/plugin-pack",
   "crates/runtime",
   "crates/runtime-desktop",
@@ -61,6 +62,7 @@ regress                 = "0.12"
 rquickjs                = { features = [ "parallel" ], version = "0.14" }
 rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
 serde                   = { features = [ "derive" ], version = "1" }
+serde_ignored           = "0.1"
 serde_json              = { features = [ "raw_value" ], version = "1" }
 syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
 sunhook-sys             = { git = "https://github.com/sunbird-tools/sunhook" }

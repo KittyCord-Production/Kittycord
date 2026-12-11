@@ -11,7 +11,10 @@ use std::{
    },
 };
 
-use phoenix_sigs::locate::selectable::Selectable;
+use phoenix_sigs::locate::selectable::{
+   Handle,
+   Selectable,
+};
 
 use crate::gpui::{
    self,
@@ -23,8 +26,9 @@ use crate::gpui::{
 type TextIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8, usize) -> *mut RawAnyElement;
 /// Returns its two `Rc`s in the first two return registers, as Rust returns a
 /// pair.
-type HandleNewFn = unsafe extern "Rust" fn() -> (usize, usize);
-type RegionNewFn = unsafe extern "C" fn(*mut u8, *const [usize; 2], *mut u8) -> *mut u8;
+type PairNewFn = unsafe extern "Rust" fn() -> (usize, usize);
+type TripleNewFn = unsafe extern "C" fn(*mut [usize; 3]) -> *mut [usize; 3];
+type RegionNewFn = unsafe extern "C" fn(*mut u8, *const [usize; 3], *mut u8) -> *mut u8;
 type RegionIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
 
 /// Room for the text, scope and region values, which `sigs` measured.
@@ -33,8 +37,8 @@ type Room = [u64; ROOM / 8];
 
 static FOUND: OnceLock<Selectable> = OnceLock::new();
 
-/// The open page and its selection handle.
-static HANDLE: Mutex<Option<(u64, [usize; 2])>> = Mutex::new(None);
+/// The open page and its selection handle, [`Handle::words`] of it used.
+static HANDLE: Mutex<Option<(u64, [usize; 3])>> = Mutex::new(None);
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
    let found = crate::located::SELECTABLE.get(ix);
@@ -97,23 +101,36 @@ pub fn region(child: RawAnyElement, page: u64, key: u64) -> RawAnyElement {
    let handle = match *held {
       Some((open, handle)) if open == page => handle,
       _ => {
-         // ponytail: the last page's handle (two small `Rc`s) is leaked
-         // rather than dropped through Discord's `Rc` drop glue.
-         // SAFETY: `sigs` checked `handle_new` makes the pair and takes
-         // nothing; this runs on the UI thread that owns it.
-         let (selection, state) =
-            unsafe { std::mem::transmute::<usize, HandleNewFn>(found.handle_new)() };
-         *held = Some((page, [selection, state]));
-         [selection, state]
+         // ponytail: the last page's handle (two or three small `Rc`s) is
+         // leaked rather than dropped through Discord's `Rc` drop glue.
+         // SAFETY: `sigs` checked `handle_new` makes the handle in this shape;
+         // this runs on the UI thread that owns it.
+         let handle = unsafe {
+            match found.handle {
+               Handle::Pair => {
+                  let (selection, state) =
+                     std::mem::transmute::<usize, PairNewFn>(found.handle_new)();
+                  [selection, state, 0]
+               },
+               Handle::Triple => {
+                  let mut handle = [0; 3];
+                  std::mem::transmute::<usize, TripleNewFn>(found.handle_new)(&raw mut handle);
+                  handle
+               },
+            }
+         };
+         *held = Some((page, handle));
+         handle
       },
    };
+   let words = &handle[..found.handle.words()];
    drop(held);
    let mut scope: Room = [0; ROOM / 8];
    let mut region: Room = [0; ROOM / 8];
    let scope_base = scope.as_mut_ptr().cast::<u8>();
    let region_base = region.as_mut_ptr().cast::<u8>();
-   // SAFETY: the scope's child, handle and key fields lie in its decoded size
-   // within `room`; the scope keeps a counted reference to each `Rc`, as
+   // SAFETY: the scope's child, handle, key and tag fields lie in its decoded
+   // size within `room`; the scope keeps a counted reference to each `Rc`, as
    // Discord's own constructor takes, on the UI thread that owns them;
    // `region_new` moves the scope in and `region_into_any` the region out.
    unsafe {
@@ -121,15 +138,20 @@ pub fn region(child: RawAnyElement, page: u64, key: u64) -> RawAnyElement {
          .add(found.scope.child)
          .cast::<RawAnyElement>()
          .write_unaligned(child);
-      scope_base
-         .add(found.scope.handle)
-         .cast::<[usize; 2]>()
-         .write_unaligned(handle);
+      for (word, &rc) in words.iter().enumerate() {
+         scope_base
+            .add(found.scope.handle + 8 * word)
+            .cast::<usize>()
+            .write_unaligned(rc);
+      }
       scope_base
          .add(found.scope.key)
          .cast::<u64>()
          .write_unaligned(key);
-      for rc in handle {
+      if let Some(tag) = found.scope.tag {
+         scope_base.add(tag.at).cast::<u64>().write_unaligned(tag.value);
+      }
+      for &rc in words {
          let strong = std::ptr::with_exposed_provenance_mut::<usize>(rc);
          strong.write(strong.read() + 1);
       }

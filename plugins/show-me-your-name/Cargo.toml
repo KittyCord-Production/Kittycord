@@ -1,0 +1,11 @@
+[package]
+name              = "show-me-your-name"
+version           = "0.2.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+sunbird-sdk = { workspace = true }

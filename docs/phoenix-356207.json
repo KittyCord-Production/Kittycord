@@ -2242,6 +2242,7 @@
     "composer.expressions",
     "composer.gift",
     "expression.emoji:custom:",
+    "expression.search",
     "message.actions.",
     "message.actions.copy_id",
     "message.actions.copy_link",
@@ -2265,6 +2266,7 @@
     "search.entry",
     "send",
     "settings.row.logout",
-    "suggestions"
+    "suggestions",
+    "xp-tabs-control:segment:1"
   ]
 }

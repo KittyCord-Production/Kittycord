@@ -894,6 +894,29 @@ pub struct TargetMenu {
    /// step for all three menus and Linux one per menu, so the addresses
    /// repeat with the build.
    pub rows:  usize,
+   /// Which argument after the return slot holds the id.
+   pub id_arg: usize,
+   /// `None` when the menu is built from the message menu's `MenuItem`s.
+   pub items: Option<ItemMenu>,
+}
+
+/// The items 101056 rebuilt the server menu on. Each one carries a string id,
+/// and the menu asks `select` for a row's click handler by that id.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ItemMenu {
+   pub size:   usize,
+   /// `fn(&mut Vec<Item>, &Item)`.
+   pub push:   usize,
+   /// `fn(out, id: *const u8, len, label: &Text) -> out`.
+   pub new:    usize,
+   /// `fn(out: &mut Text, *const u8, len)`, the string type ids and labels
+   /// are kept as.
+   pub text:   usize,
+   /// `fn(out, handler, id: &Text) -> out`, writing `action_tag` then an
+   /// `Rc<dyn Fn>` to the click handler.
+   pub select: usize,
+   pub action_tag: u64,
 }
 
 /// The person, channel and server menus. Each is hooked on its own, since
@@ -1096,10 +1119,17 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
    }
    let menu = |what: &str, ids: &[&[u8]]| {
       let build = target_menu(ix, what, ids)?;
-      Ok(TargetMenu {
-         build,
-         rows: menu_rows(ix, build, item_size)?,
-      })
+      match menu_rows(ix, build, item_size) {
+         Ok(rows) => {
+            Ok(TargetMenu {
+               build,
+               rows,
+               id_arg: 0,
+               items: None,
+            })
+         },
+         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
+      }
    };
    let menus = TargetMenus {
       user:    menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
@@ -1118,6 +1148,196 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
       (Err(user), Err(channel), Err(guild)) => Err(format!("{user}; {channel}; {guild}")),
       _ => Ok(menus),
    }
+}
+
+/// The server menu since 101056: rows of another item type, pushed one call
+/// at a time and found by the ids Discord's own rows use.
+#[cfg(desktop_locators)]
+fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
+   let func = ix.func(build)?;
+   let mut counts = HashMap::<usize, usize>::new();
+   for callee in func.calls() {
+      *counts.entry(callee).or_default() += 1;
+   }
+   let push = counts
+      .iter()
+      .filter(|&(_, &count)| count >= 8)
+      .max_by_key(|&(_, &count)| count)
+      .map(|(&push, _)| push)
+      .ok_or("the server menu pushes no rows")?;
+   let size = ix
+      .func(push)?
+      .head(MENU_HEAD)
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::Imm { value, .. } => usize::try_from(value).ok(),
+            _ => None,
+         }
+         .filter(|size| (0x100..=layout::SCRATCH_CAP).contains(size))
+      })
+      .ok_or("the server menu's push copies no item size")?;
+   let rows = menu_rows(ix, build, size)?;
+   let new = item_new(ix, &func.flat_steps(), b"privacy")?;
+   let text = ix
+      .func(new)?
+      .head(16)
+      .iter()
+      .find_map(|step| match step.op {
+         Op::Call(target) => Some(target),
+         _ => None,
+      })
+      .ok_or("the server menu item constructor makes no id")?;
+   let id_arg = id_arg(ix, &func.head(MENU_HEAD))
+      .ok_or_else(|| format!("the server menu {build:#x} takes no id"))?;
+   let (select, action_tag) = item_select(ix, &func)?;
+   Ok(TargetMenu {
+      build,
+      rows,
+      id_arg,
+      items: Some(ItemMenu {
+         size,
+         push,
+         new,
+         text,
+         select,
+         action_tag,
+      }),
+   })
+}
+
+/// The constructor `steps` call with `id` and its length, the row id Discord
+/// gives its own row.
+#[cfg(desktop_locators)]
+fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
+   let (Some(ptr), Some(len)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+      return Err("ISA has no argument registers".to_owned());
+   };
+   let mut addr = None;
+   let mut size = None;
+   let mut found = Vec::new();
+   for step in steps {
+      match step.op {
+         Op::Addr { reg, target } if reg == ptr => addr = Some(target),
+         Op::Imm { reg, value } if reg == len => size = Some(value),
+         Op::Call(target) => {
+            let named = addr.and_then(|at| ix.image.read(at, id.len())) == Some(id);
+            if named && size == u64::try_from(id.len()).ok() {
+               found.push(target);
+            }
+            addr = None;
+            size = None;
+         },
+         _ => {
+            if step.writes & (1 << ptr) != 0 {
+               addr = None;
+            }
+            if step.writes & (1 << len) != 0 {
+               size = None;
+            }
+         },
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   only(found, "the server menu item constructor")
+}
+
+/// The argument the builder spills first, which is the id: the store
+/// lookups it runs take it from the stack, by reference on Linux and macOS
+/// and by value on Windows, while the context stays in a register.
+#[cfg(desktop_locators)]
+fn id_arg(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
+   let sp = ix.isa.sp();
+   let args = (0..3).map(|at| ix.isa.slot_arg(at)).collect::<Option<Vec<Reg>>>()?;
+   let mut live = args.clone();
+   let mut frames = HashSet::from([sp]);
+   let mut sized = false;
+   for step in head {
+      // Windows probes a large frame's stack with a call taking its size.
+      let probe = std::mem::replace(&mut sized, matches!(step.op, Op::Imm { reg: 0, .. }));
+      match step.op {
+         Op::Offset { reg, base, .. } if frames.contains(&base) => {
+            frames.insert(reg);
+         },
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            size: 8,
+            ..
+         } if frames.contains(&base) => {
+            if let Some(arg) = live.iter().position(|&reg| reg == value) {
+               return Some(arg);
+            }
+         },
+         Op::Call(_) if !probe => return None,
+         _ => {},
+      }
+      for (arg, reg) in live.iter_mut().zip(&args) {
+         if step.writes & (1 << *reg) != 0 {
+            *arg = Reg::MAX;
+         }
+      }
+   }
+   None
+}
+
+/// The click handler the menu asks for each row's action, from the vtables
+/// the builder's caller hands the menu: its `call` clears or tags the first
+/// word of its return slot and stores a vtable two words on.
+#[cfg(desktop_locators)]
+fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
+   let out = ix.isa.slot().ok_or("ISA has no return slot")?;
+   let mut found = Vec::new();
+   for caller in build.callers().iter() {
+      for step in caller.flat_steps() {
+         let Op::Addr { target, .. } = step.op else {
+            continue;
+         };
+         let words = (0..6)
+            .map(|slot| ix.image.read_usize(target + slot * 8))
+            .collect::<Option<Vec<usize>>>();
+         let Some([_, size, align, _, _, call]) = words.as_deref() else {
+            continue;
+         };
+         if *size > 0x100 || !align.is_power_of_two() || ix.func(*call).is_err() {
+            continue;
+         }
+         let Ok(handler) = ix.func(*call) else {
+            continue;
+         };
+         let mut tag = None;
+         let mut vtable = false;
+         flow::follow(ix.isa, &handler.head(MENU_HEAD), out, |step, holds| {
+            if let Some((base, 0, 8)) = clears(ix, step)
+               && holds(base)
+            {
+               tag = Some(0);
+            }
+            match step.op {
+               Op::Store {
+                  value: Value::Imm(value),
+                  base,
+                  offset: 0,
+                  size: 8,
+               } if holds(base) => tag = Some(value),
+               Op::Store {
+                  base,
+                  offset: 16,
+                  size: 8,
+                  ..
+               } if holds(base) => vtable = true,
+               _ => {},
+            }
+         });
+         if let Some(tag) = tag.filter(|_| vtable) {
+            found.push((*call, tag));
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   only(found, "the server menu's click handler")
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its

@@ -293,12 +293,56 @@ pub mod buttons {
       };
       let _ = ORIG.set(orig);
       log::info!("composer buttons: hooked the button row @ {func:#x}");
+      let emoji =
+         crate::located::get("composer::composer_emoji", || composer::composer_emoji(ix, func));
+      match emoji {
+         Ok(Some(emoji)) => install_emoji(image, emoji),
+         Ok(None) => {},
+         Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
+      }
       install_ids(image);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
-         super::input::install(ix);
+         super::input::install(image, ix);
       }
       install_tooltips(ix);
+   }
+
+   static ORIG_EMOJI: OnceLock<RenderFn> = OnceLock::new();
+
+   /// Hooks the emoji button's own render, where the bar names its wrapper
+   /// once the button is a component of its own.
+   fn install_emoji(image: &Image<'static>, func: usize) {
+      // SAFETY: runs from `prepare` before Discord's threads, and the emoji
+      // button's render has the bar's signature.
+      if let Some(orig) = unsafe {
+         crate::hook::<RenderFn>(
+            image,
+            func,
+            emoji_detour as *const () as usize,
+            "composer buttons: emoji button hook failed",
+         )
+      } {
+         let _ = ORIG_EMOJI.set(orig);
+         log::info!("composer buttons: hooked the emoji button @ {func:#x}");
+      }
+   }
+
+   unsafe extern "C" fn emoji_detour(
+      a0: usize,
+      a1: usize,
+      a2: usize,
+      a3: usize,
+      a4: usize,
+   ) -> RawAnyElement {
+      let orig = *ORIG_EMOJI
+         .get()
+         .expect("the detour only runs once ORIG_EMOJI is set");
+      let in_bar = IN_BAR.replace(true);
+      // SAFETY: forwards every argument to the render.
+      let out = unsafe { orig(a0, a1, a2, a3, a4) };
+      IN_BAR.set(in_bar);
+      out
    }
 
    type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
@@ -321,7 +365,7 @@ pub mod buttons {
    /// The chat bar's icons sit 2.5rem apart, so they follow Discord's zoom:
    /// 1.25rem boxes with 1.25rem between ours, and less before the emoji
    /// button, whose element is wider than its icon.
-   const ICON_REMS: f32 = 1.25;
+   pub const ICON_REMS: f32 = 1.25;
    const GAP_REMS: f32 = 1.25;
    const EMOJI_GAP_REMS: f32 = 0.875;
    /// The bar puts less before the emoji button's wrapper than between its
@@ -375,11 +419,13 @@ pub mod buttons {
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if in_bar && id == b"composer-field" {
+      let in_box = in_bar || super::input::in_field();
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      if in_box && id == b"composer-field" {
          super::input::FIELD_DRAWN.set(true);
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      if in_bar && id == b"autocomplete-listbox" {
+      if in_box && id == b"autocomplete-listbox" {
          super::input::LIST_DRAWN.set(true);
       }
       if in_bar && id == ANCHOR {
@@ -669,7 +715,7 @@ pub mod buttons {
       super::ACTIVE_VIEW.set(previous_view);
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if super::input::FIELD_DRAWN.replace(previous_field) {
+      if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
          // SAFETY: the render has released its child borrows. Its pane,
          // Window and Context stay live until this detour returns.
          unsafe { super::input::apply(a0, a1, a3, a4) };

@@ -268,7 +268,11 @@ fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg
          | Op::Offset { base, .. }
          | Op::CmpMem { base, .. }
          | Op::TestMem { base, .. }
-         | Op::Atomic { base, .. } => base == reg,
+         | Op::Atomic { base, .. }
+         | Op::VecLoad { base, .. }
+         | Op::VecStore { base, .. }
+         | Op::VecLoadPair { base, .. }
+         | Op::VecStorePair { base, .. } => base == reg,
          Op::LoadIndexed { base, index, .. } => base == reg || index == reg,
          Op::Store { value, base, .. } => base == reg || value == Value::Reg(reg),
          Op::StorePair { values, base, .. } => base == reg || values.contains(&reg),
@@ -288,6 +292,7 @@ fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg
          | Op::Jump(_)
          | Op::Addr { .. }
          | Op::Global { .. }
+         | Op::VecGlobal { .. }
          | Op::Imm { .. }
          | Op::Ret => false,
       };

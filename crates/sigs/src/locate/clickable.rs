@@ -73,9 +73,14 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
       .map(|func| func.start)
       .ok_or("Clickable is never named in code")?;
    let (new, size, tooltip) = toolbar_placement(ix).or_else(|err| {
-      element_placement(ix, &ix.func(into_any)?).map_err(|later| format!("{err}, and {later}"))
+      let into_any = ix.func(into_any)?;
+      element_placement(ix, &into_any, false)
+         .or_else(|plain| {
+            element_placement(ix, &into_any, true).map_err(|simd| format!("{plain}; {simd}"))
+         })
+         .map_err(|later| format!("{err}, and {later}"))
    })?;
-   let (inner, inner_size) = inner_copy(ix, &ix.func(new)?)
+   let (inner, inner_size) = inner_block(ix, &ix.func(new)?)
       .ok_or_else(|| format!("Clickable::new {new:#x} copies no inner Div"))?;
    Ok(Clickable {
       new,
@@ -100,7 +105,7 @@ fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    );
    let found = works
       .iter()
-      .filter_map(|func| placement(ix.isa, func).map(|(new, field, _)| (new, field)))
+      .filter_map(|func| placement(ix.isa, func, false).map(|(new, field, _)| (new, field)))
       .collect::<Vec<_>>();
    let (new, tooltip) = match found.as_slice() {
       [found] => *found,
@@ -119,7 +124,11 @@ fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
 /// `Clickable`s: `new` is the function building an inner `Div` that the most
 /// callers of `into_any` call, the placement is the byte `new` leaves `0xFF`
 /// that its callers set, and the size is what `into_any` moves the value in.
-fn element_placement(ix: &Index<'_>, into_any: &Func<'_>) -> Found<(usize, usize, usize)> {
+fn element_placement(
+   ix: &Index<'_>,
+   into_any: &Func<'_>,
+   simd: bool,
+) -> Found<(usize, usize, usize)> {
    let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.size;
    let mut built = BTreeMap::<usize, usize>::new();
    for caller in into_any.callers() {
@@ -130,63 +139,54 @@ fn element_placement(ix: &Index<'_>, into_any: &Func<'_>) -> Found<(usize, usize
          *built.entry(callee).or_default() += 1;
       }
    }
-   let new = built
+   // A plain `Div` builder copies one too, but sets no byte past it. With
+   // `simd`, 101321's arm64 copies made with SIMD stores count too, and the
+   // busiest builder whose callers place the tooltip wins.
+   let inner = |func: &Func<'_>| {
+      if simd {
+         inner_block(ix, func)
+      } else {
+         inner_copy(ix, func)
+      }
+   };
+   let mut candidates = built
       .into_iter()
       .filter_map(|(callee, count)| Some((ix.function(callee)?, count)))
-      // A plain `Div` builder copies one too, but sets no byte past it.
       .filter(|(func, _)| {
-         inner_copy(ix, func).is_some_and(|(inner, size)| {
+         inner(func).is_some_and(|(inner, size)| {
             size == div
-               && unset_bytes(ix.isa, func)
+               && unset_bytes(ix, func, simd)
                   .iter()
                   .any(|&byte| byte >= inner + size)
          })
       })
-      .max_by_key(|&(_, count)| count)
-      .map(|(func, _)| func)
-      .ok_or("no caller of Clickable::into_any builds one")?;
-   let unset = unset_bytes(ix.isa, &new);
-   // Each placement, and whether a caller stores a constant there.
-   let mut placements = BTreeMap::<usize, bool>::new();
-   // arm64 builds reach `new` through outlined stubs that end in a jump to it.
-   let stubs = new
-      .callers()
-      .iter()
-      .filter(|caller| {
-         ix.outlined(caller.start, 12)
-            .is_some_and(|steps| steps.last().map(|step| step.op) == Some(Op::Jump(new.start)))
-      })
-      .map(|stub| stub.start)
       .collect::<Vec<_>>();
-   for caller in new.flat_callers().iter() {
-      if let Some((_, tooltip, value)) =
-         placement(ix.isa, caller).filter(|&(called, tooltip, _)| {
-            (called == new.start || stubs.contains(&called)) && unset.contains(&tooltip)
-         })
-      {
-         *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
+   let (new, tooltip) = if simd {
+      candidates.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+      let mut first = None;
+      let mut found = None;
+      for (new, _) in &candidates {
+         match tooltip_of(ix, new, true) {
+            Ok(tooltip) => {
+               found = Some((new.start, tooltip));
+               break;
+            },
+            Err(err) => {
+               first.get_or_insert(err);
+            },
+         }
       }
-   }
-   // arm64 callers also set the byte before the placement this way, from a
-   // flag they computed. Only the placement is ever set to a constant side.
-   let constant = placements
-      .iter()
-      .filter_map(|(&tooltip, &constant)| constant.then_some(tooltip))
-      .collect::<Vec<_>>();
-   let tooltip = match (
-      placements.keys().collect::<Vec<_>>().as_slice(),
-      constant.as_slice(),
-   ) {
-      ([tooltip], _) => **tooltip,
-      (_, [tooltip]) => *tooltip,
-      _ => {
-         return Err(format!(
-            "Clickable::new {:#x} callers' tooltip placements: {placements:x?}",
-            new.start
-         ));
-      },
+      found.ok_or_else(|| {
+         first.unwrap_or_else(|| "no caller of Clickable::into_any builds one".to_owned())
+      })?
+   } else {
+      let new = candidates
+         .into_iter()
+         .max_by_key(|&(_, count)| count)
+         .map(|(func, _)| func)
+         .ok_or("no caller of Clickable::into_any builds one")?;
+      (new.start, tooltip_of(ix, &new, false)?)
    };
-   let new = new.start;
    let length = ix.isa.arg(2).ok_or("no third argument register")?;
    let copied = |steps: &[Step]| {
       steps.iter().enumerate().find_map(|(at, step)| {
@@ -214,9 +214,55 @@ fn element_placement(ix: &Index<'_>, into_any: &Func<'_>) -> Found<(usize, usize
    Ok((new, size, tooltip))
 }
 
+/// The byte `new` leaves `0xFF` that its callers set right after copying the
+/// value they built with it.
+fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
+   let unset = unset_bytes(ix, new, simd);
+   // Each placement, and whether a caller stores a constant there.
+   let mut placements = BTreeMap::<usize, bool>::new();
+   // arm64 builds reach `new` through outlined stubs that end in a jump to it.
+   let stubs = new
+      .callers()
+      .iter()
+      .filter(|caller| {
+         ix.outlined(caller.start, 12)
+            .is_some_and(|steps| steps.last().map(|step| step.op) == Some(Op::Jump(new.start)))
+      })
+      .map(|stub| stub.start)
+      .collect::<Vec<_>>();
+   for caller in new.flat_callers().iter() {
+      if let Some((_, tooltip, value)) =
+         placement(ix.isa, caller, simd).filter(|&(called, tooltip, _)| {
+            (called == new.start || stubs.contains(&called)) && unset.contains(&tooltip)
+         })
+      {
+         *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
+      }
+   }
+   // arm64 callers also set the byte before the placement this way, from a
+   // flag they computed. Only the placement is ever set to a constant side.
+   let constant = placements
+      .iter()
+      .filter_map(|(&tooltip, &constant)| constant.then_some(tooltip))
+      .collect::<Vec<_>>();
+   match (
+      placements.keys().collect::<Vec<_>>().as_slice(),
+      constant.as_slice(),
+   ) {
+      ([tooltip], _) => Ok(**tooltip),
+      (_, [tooltip]) => Ok(*tooltip),
+      _ => {
+         Err(format!(
+            "Clickable::new {:#x} callers' tooltip placements: {placements:x?}",
+            new.start
+         ))
+      },
+   }
+}
+
 /// `(new, field, value)`: a copy as long as a byte field's offset, the field
 /// stored right after, and the call building the value before them.
-fn placement(isa: Isa, func: &Func<'_>) -> Option<(usize, usize, Value)> {
+fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(usize, usize, Value)> {
    let (destination, length) = copy_regs(isa)?;
    let steps = func.steps();
    steps.iter().enumerate().find_map(|(at, step)| {
@@ -243,12 +289,29 @@ fn placement(isa: Isa, func: &Func<'_>) -> Option<(usize, usize, Value)> {
          _ => (None, 0),
       };
       let byte = start.checked_add(field)?;
+      // 101321's arm64 callers set the byte in the copy's source instead, and
+      // further on, after copying the rest back.
+      let (source, reach) = match isa {
+         Isa::Aarch64 if simd => {
+            let from = isa.arg(1)?;
+            let source = steps[..at].iter().rev().take(4).find_map(|step| {
+               match step.op {
+                  Op::Offset { reg, base, offset } if reg == from => {
+                     Some((base, offset.checked_add(field)?))
+                  },
+                  _ => None,
+               }
+            });
+            (source, 32)
+         },
+         _ => (None, 8),
+      };
       let (store, stored) =
          steps
             .iter()
             .enumerate()
             .skip(at + 1)
-            .take(8)
+            .take(reach)
             .find_map(|(index, step)| {
                match step.op {
                   Op::Store {
@@ -256,7 +319,11 @@ fn placement(isa: Isa, func: &Func<'_>) -> Option<(usize, usize, Value)> {
                      base: b,
                      offset,
                      size: 1,
-                  } if offset == byte && base.is_none_or(|base| base == b) => Some((index, value)),
+                  } if (offset == byte && base.is_none_or(|base| base == b))
+                     || source == Some((b, offset)) =>
+                  {
+                     Some((index, value))
+                  },
                   _ => None,
                }
             })?;
@@ -290,15 +357,58 @@ fn placement(isa: Isa, func: &Func<'_>) -> Option<(usize, usize, Value)> {
 
 /// The offsets `new` writes `0xFF` to, the `None` of a byte `Option` such as
 /// the tooltip placement.
-fn unset_bytes(isa: Isa, new: &Func<'_>) -> Vec<usize> {
+fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
+   let isa = ix.isa;
    let mut held = HashMap::new();
+   // 101321's arm64 `new` stores eight of them from a constant in a `d`
+   // register.
+   let mut vectors = HashMap::new();
    let mut moved = HashMap::new();
    let mut unset = Vec::new();
+   let mut set = |offset: isize, value: u64, size: u8| {
+      unset.extend((0..usize::from(size)).filter_map(|byte| {
+         let shifted = value.checked_shr(u32::try_from(byte * 8).ok()?)?;
+         (shifted & 0xFF == 0xFF).then(|| usize::try_from(offset).ok()?.checked_add(byte))?
+      }));
+   };
    for step in new.flat_steps() {
       match step.op {
          Op::Imm { reg, value } => {
             held.insert(reg, value);
          },
+         Op::VecGlobal { reg, target, size } => {
+            let value = ix
+               .image
+               .read(target, usize::from(size))
+               .and_then(|bytes| bytes.try_into().ok())
+               .map(u64::from_le_bytes);
+            match value {
+               Some(value) => vectors.insert(reg, value),
+               None => vectors.remove(&reg),
+            };
+         },
+         Op::VecLoad { reg, .. } => {
+            vectors.remove(&reg);
+         },
+         Op::VecLoadPair { regs, .. } => {
+            for reg in regs {
+               vectors.remove(&reg);
+            }
+         },
+         Op::VecStore {
+            value,
+            base,
+            offset,
+            size: 8,
+         } if simd => {
+            let Some(offset) = offset.checked_add(moved.get(&base).copied().unwrap_or(0)) else {
+               continue;
+            };
+            if let Some(&value) = vectors.get(&value) {
+               set(offset, value, 8);
+            }
+         },
+         Op::Other | Op::Call(_) => vectors.clear(),
          // arm64 reaches unaligned fields through `add x9, x19, #n`.
          Op::Offset { reg, base, offset } if base != isa.sp() => {
             moved.insert(reg, offset);
@@ -319,10 +429,7 @@ fn unset_bytes(isa: Isa, new: &Func<'_>) -> Vec<usize> {
             let Some(value) = value else {
                continue;
             };
-            unset.extend((0..usize::from(size)).filter_map(|byte| {
-               let shifted = value.checked_shr(u32::try_from(byte * 8).ok()?)?;
-               (shifted & 0xFF == 0xFF).then(|| usize::try_from(offset).ok()?.checked_add(byte))?
-            }));
+            set(offset, value, size);
          },
          _ => {},
       }
@@ -352,4 +459,129 @@ fn inner_copy(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
       Some((usize::try_from(offset).ok()?, size))
    });
    copies.max_by_key(|&(_, size)| size)
+}
+
+/// [`inner_copy`], or the block `new` moves with loads and stores.
+fn inner_block(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
+   inner_copy(ix, new).or_else(|| moved_block(ix.isa, &new.flat_steps()))
+}
+
+/// `(offset, bytes)` of the longest block moved by loads and stores at a
+/// fixed distance from one base to another outside the frame, the copy
+/// 101321's arm64 `new` makes with `ldur q` and `stp q` in place of `memcpy`.
+fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
+   let mut pieces = moved_pieces(isa, steps);
+   pieces.sort_unstable();
+   let mut best = None::<(isize, isize)>;
+   let mut run = None::<((Reg, Reg, isize), isize, isize)>;
+   for &(root, from, distance, offset, size) in &pieces {
+      let block = (root, from, distance);
+      let end = offset + isize::from(size);
+      run = match run {
+         Some((held, start, until)) if held == block && offset == until => {
+            Some((held, start, end))
+         },
+         _ => Some((block, offset, end)),
+      };
+      if let Some((_, start, until)) = run
+         && best.is_none_or(|(low, high)| until - start > high - low)
+      {
+         best = Some((start, until));
+      }
+   }
+   let (start, end) = best?;
+   Some((usize::try_from(start).ok()?, usize::try_from(end - start).ok()?))
+}
+
+/// Each store of a value loaded before it, as `(root, source base,
+/// distance, destination offset, bytes)`, for stores outside the frame.
+fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {
+   let sp = isa.sp();
+   // Where each register's value was loaded from, the SIMD ones apart.
+   let mut loaded = HashMap::<(bool, Reg), (Reg, isize, u8)>::new();
+   let mut derived = HashMap::<Reg, (Reg, isize)>::new();
+   let mut pieces = Vec::new();
+   for step in steps {
+      for reg in 0..31 {
+         if step.writes & 1 << reg != 0 {
+            loaded.remove(&(false, reg));
+            derived.remove(&reg);
+         }
+      }
+      let mut piece = |value: (bool, Reg), base: Reg, offset: isize, size: u8| {
+         let (root, by) = derived.get(&base).copied().unwrap_or((base, 0));
+         if let Some(&(from, at, bytes)) = loaded.get(&value)
+            && bytes == size
+            && root != sp
+            && let Some(offset) = offset.checked_add(by)
+         {
+            pieces.push((root, from, offset - at, offset, size));
+         }
+      };
+      match step.op {
+         Op::Move { dst, src } => {
+            derived.insert(dst, derived.get(&src).copied().unwrap_or((src, 0)));
+         },
+         Op::Offset { reg, base, offset } => {
+            match derived.get(&base).copied() {
+               Some((root, by)) => derived.insert(reg, (root, by + offset)),
+               None => derived.insert(reg, (base, offset)),
+            };
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } => {
+            loaded.insert((false, reg), (base, offset, 8));
+         },
+         Op::VecLoad {
+            reg,
+            base,
+            offset,
+            size,
+         } => {
+            loaded.insert((true, reg), (base, offset, size));
+         },
+         Op::VecLoadPair {
+            regs: [first, second],
+            base,
+            offset,
+            size,
+         } => {
+            loaded.insert((true, first), (base, offset, size));
+            loaded.insert((true, second), (base, offset + isize::from(size), size));
+         },
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size,
+         } => piece((false, value), base, offset, size),
+         Op::VecStore {
+            value,
+            base,
+            offset,
+            size,
+         } => piece((true, value), base, offset, size),
+         Op::VecStorePair {
+            values: [first, second],
+            base,
+            offset,
+            size,
+         } => {
+            piece((true, first), base, offset, size);
+            piece((true, second), base, offset + isize::from(size), size);
+         },
+         Op::Call(_) => {
+            let kept = |reg: Reg| isa.caller_saved() & 1 << reg == 0;
+            loaded.retain(|&(vector, reg), _| !vector && kept(reg));
+            derived.retain(|&reg, _| kept(reg));
+         },
+         Op::Other => loaded.retain(|&(vector, _), _| !vector),
+         _ => {},
+      }
+   }
+   pieces
 }

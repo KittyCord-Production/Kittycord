@@ -14,7 +14,11 @@ pub enum PluginPlatform {
 impl PluginPlatform {
    #[must_use]
    pub fn supported(&self) -> bool {
-      self.matches(std::env::consts::OS, std::env::consts::ARCH)
+      let (os, arch) = crate::platform().map_or(
+         (std::env::consts::OS, std::env::consts::ARCH),
+         <dyn crate::Platform>::host,
+      );
+      self.matches(os, arch)
    }
 
    fn matches(&self, os: &str, arch: &str) -> bool {

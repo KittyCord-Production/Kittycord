@@ -61,6 +61,12 @@ pub fn parse(input: &str) -> Result<Link, Error> {
 
    match host.to_ascii_lowercase().as_str() {
       "github.com" => {
+         if let [_, repo, "releases", "download", _tag, file] = segments.as_slice() {
+            return Ok(Link::File {
+               url:  format!("https://{address}"),
+               name: name_of(input, &[file], Some(repo))?,
+            });
+         }
          let [owner, repo, kind, _reference, file @ ..] = segments.as_slice() else {
             return Err(Error::PluginGitHubPage {
                url: input.to_owned(),
@@ -339,6 +345,18 @@ mod tests {
          Ok(Link::File { url, name }) => (url, name),
          other => panic!("{input}: {other:?}"),
       }
+   }
+
+   #[test]
+   fn takes_release_downloads_as_files() {
+      assert_eq!(
+         file("https://github.com/o/r/releases/download/phoenix-beta/read-all.wasm"),
+         (
+            "https://github.com/o/r/releases/download/phoenix-beta/read-all.wasm".to_owned(),
+            "read-all".to_owned()
+         )
+      );
+      assert!(parse("https://github.com/o/r/releases/download/phoenix-beta").is_err());
    }
 
    #[test]

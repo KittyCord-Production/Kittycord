@@ -9,7 +9,9 @@
 //!
 //! The menus on a person, a channel and a server reuse those item
 //! constructors: only their builders differ, and each takes its target's id
-//! by value in the first argument, so there is no input struct to read.
+//! by value, so there is no input struct to read. Since 101056 the server
+//! menu is built from items of another type, whose rows get their click
+//! handlers by string id ([`ItemMenu`]).
 
 use std::{
    collections::{
@@ -44,6 +46,7 @@ use phoenix_runtime::{
 use phoenix_sigs::{
    layout,
    locate::menu::{
+      ItemMenu,
       MenuLayout,
       SubmenuLayout,
       icon_names,
@@ -108,6 +111,24 @@ type MenuRowsFn = unsafe extern "C" fn(
    s3: u64,
 ) -> *mut c_void;
 
+/// [`ItemMenu`]'s string type, `smol_str`'s 24 bytes.
+type Text = [u64; 3];
+type ItemPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
+type ItemNewFn =
+   unsafe extern "C" fn(*mut RawMenuItem, *const u8, usize, *const Text) -> *mut RawMenuItem;
+type TextFn = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
+/// `fn(out, handler, id) -> out`, with room for every argument it reads.
+type ItemSelectFn = unsafe extern "C" fn(
+   out: *mut [usize; 3],
+   handler: *const c_void,
+   id: *const u8,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut [usize; 3];
+
 type PropsNewFn = unsafe extern "C" fn(*mut u8, *const SharedString, u8, u8) -> *mut u8;
 type WithIdFn =
    unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, *const u8, usize) -> *mut RawMenuItem;
@@ -151,6 +172,14 @@ static TARGET_ORIG: [OnceLock<BuildTargetFn>; 3] =
    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+/// Which argument after the return slot each builder takes its id in.
+static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+/// The item type each rows step walks, when it isn't the message menu's.
+static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
+/// The id prefix of the rows [`append_item_rows`] adds, short enough that
+/// `smol_str` keeps the whole id inline.
+const ITEM_ID: &str = "sb-";
 
 thread_local! {
    /// `(rows_slot, target)` of the menu currently being built. Only the
@@ -823,7 +852,20 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       rows_detour::<2> as *const () as usize,
    ];
    let mut hooked_rows = Vec::with_capacity(unique.len());
+   let items_of = |step: usize| {
+      menus
+         .iter()
+         .flatten()
+         .find(|(_, menu)| menu.rows == step)
+         .and_then(|(_, menu)| menu.items)
+   };
    for (slot, &step) in unique.iter().enumerate() {
+      if let Some(items) = items_of(step) {
+         if !hook_select(image, &items) {
+            continue;
+         }
+         let _ = ROWS_ITEMS[slot].set(items);
+      }
       // SAFETY: runs from `prepare` before Discord threads execute; the detour
       // matches the step's sret ABI and forwards every argument.
       if let Some(rows) = unsafe {
@@ -862,15 +904,36 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          )
       } {
          let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
+         let _ = TARGET_ID_ARG[kind_idx].set(menu.id_arg);
          let _ = TARGET_ORIG[kind_idx].set(build_fn);
          log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
       }
    }
 }
 
+/// Hooks the handler [`ItemMenu`] rows get their clicks from, once.
+fn hook_select(image: &Image<'static>, items: &ItemMenu) -> bool {
+   if SELECT_ORIG.get().is_some() {
+      return true;
+   }
+   // SAFETY: runs from `prepare` before Discord threads execute; the detour
+   // forwards every argument the handler reads.
+   let Some(select) = (unsafe {
+      crate::hook::<ItemSelectFn>(
+         image,
+         items.select,
+         select_detour as *const () as usize,
+         "desktop context menu: server menu click hook failed",
+      )
+   }) else {
+      return false;
+   };
+   SELECT_ORIG.set((select, items.action_tag)).is_ok()
+}
+
 unsafe extern "C" fn target_detour<const KIND: usize>(
    sret: *mut c_void,
-   id: u64,
+   a1: u64,
    a2: usize,
    a3: usize,
    s0: u64,
@@ -882,6 +945,11 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    else {
       return sret;
    };
+   let id = match TARGET_ID_ARG[KIND].get() {
+      Some(1) => a2 as u64,
+      Some(2) => a3 as u64,
+      _ => a1,
+   };
    let target = match KIND {
       0 => Target::User(id),
       1 => Target::Channel(id),
@@ -889,7 +957,7 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    };
    let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
    // SAFETY: forwards all arguments verbatim to the original builder.
-   let out = unsafe { build(sret, id, a2, a3, s0, s1, s2, s3) };
+   let out = unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
    BUILDING.set(held);
    out
 }
@@ -914,7 +982,11 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
       && expected == SLOT
    {
       BUILDING.set(None);
-      if let Some(menu) = MENU_SYMS.get() {
+      if let Some(layout) = ROWS_ITEMS[SLOT].get() {
+         let _ = std::panic::catch_unwind(|| {
+            append_item_rows(layout, items, target);
+         });
+      } else if let Some(menu) = MENU_SYMS.get() {
          let _ = std::panic::catch_unwind(|| {
             append_plugin_actions(menu, items, target);
          });
@@ -1061,7 +1133,9 @@ fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> boo
    answer
 }
 
-fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Target) {
+/// The actions registered for `target`'s menu, and the top-level ones it
+/// shows.
+fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
    let kind = target.kind();
    let actions: Vec<ActionMeta> = ACTIONS.read().map_or_else(
       |_| Vec::new(),
@@ -1074,10 +1148,10 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
       },
    );
    if actions.is_empty() {
-      return;
+      return (actions, Vec::new());
    }
 
-   let visible: Vec<&ActionMeta> = actions
+   let visible = actions
       .iter()
       .filter(|action| action.parent.is_none())
       .filter(|action| {
@@ -1108,7 +1182,13 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
             }),
          }
       })
+      .cloned()
       .collect();
+   (actions, visible)
+}
+
+fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Target) {
+   let (actions, visible) = menu_actions(target);
    if visible.is_empty() {
       return;
    }
@@ -1123,7 +1203,7 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
       unsafe { (syms.vec_push)(vec, &raw mut sep) };
    }
 
-   for action in visible {
+   for action in &visible {
       let mut children = actions
          .iter()
          .filter(|child| child.parent == Some(action.id))
@@ -1154,6 +1234,107 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
          }
       }
    }
+}
+
+/// Appends `target`'s plugin rows as [`ItemMenu`] items. Their ids carry a
+/// click token, which [`select_detour`] turns into the row's handler. These
+/// items have no submenus to copy, so children go flat.
+fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
+   let (actions, visible) = menu_actions(target);
+   // SAFETY: `sigs` found each as the function of this shape.
+   let (push, new, text) = unsafe {
+      (
+         std::mem::transmute::<usize, ItemPushFn>(layout.push),
+         std::mem::transmute::<usize, ItemNewFn>(layout.new),
+         std::mem::transmute::<usize, TextFn>(layout.text),
+      )
+   };
+   let mut rows = Vec::new();
+   for action in &visible {
+      let mut children = actions
+         .iter()
+         .filter(|child| child.parent == Some(action.id))
+         .cloned()
+         .collect::<Vec<_>>();
+      if children.is_empty() {
+         rows.push(action.clone());
+      } else {
+         relabel(&mut children, PendingSubmenu {
+            parent: action.id,
+            target,
+         });
+         rows.extend(children);
+      }
+   }
+   for action in rows {
+      let token = register_click(PendingClick {
+         action: action.id,
+         target,
+      });
+      let id = format!("{ITEM_ID}{token}");
+      let mut label: Text = [0; 3];
+      let mut item = RawMenuItem::zeroed();
+      // SAFETY: `text` fills the 24-byte `label` from the string; `new` builds
+      // a `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits, taking
+      // the label; `push` moves the item into the live `Vec` the rows step was
+      // handed.
+      unsafe {
+         text(&raw mut label, action.label.as_ptr(), action.label.len());
+         new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
+         push(vec, &raw mut item);
+      }
+   }
+}
+
+/// Answers a row [`append_item_rows`] added with its own click handler, and
+/// every other row with Discord's.
+unsafe extern "C" fn select_detour(
+   out: *mut [usize; 3],
+   handler: *const c_void,
+   id: *const u8,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut [usize; 3] {
+   let Some(&(select, tag)) = SELECT_ORIG.get() else {
+      return out;
+   };
+   // SAFETY: `id` points to the row's 24-byte id, whose first byte is its
+   // length when `smol_str` keeps it inline, as every id `append_item_rows`
+   // makes is.
+   let token = unsafe {
+      let len = usize::from(*id);
+      (len < size_of::<Text>())
+         .then(|| std::slice::from_raw_parts(id.add(1), len))
+         .and_then(|bytes| std::str::from_utf8(bytes).ok())
+         .and_then(|id| id.strip_prefix(ITEM_ID))
+         .and_then(|token| token.parse::<u64>().ok())
+   };
+   let ours = token.filter(|token| {
+      CLICKS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .map
+         .contains_key(token)
+   });
+   if let Some(token) = ours
+      && let Some(rc) = gpui::alloc_rc_u64(token)
+   {
+      // SAFETY: `out` is the handler's return slot, which holds the tag and an
+      // `Rc<dyn Fn>`.
+      unsafe {
+         out.write([
+            usize::try_from(tag).unwrap_or_default(),
+            rc as usize,
+            (&raw const MENU_ACTION_VTBL) as usize,
+         ]);
+      }
+      return out;
+   }
+   // SAFETY: forwards all arguments verbatim to Discord's handler.
+   unsafe { select(out, handler, id, a3, s0, s1, s2, s3) }
 }
 
 /// Fills in the props, id, icon and danger color of `item`, whose variant

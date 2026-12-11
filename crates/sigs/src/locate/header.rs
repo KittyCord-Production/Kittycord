@@ -739,6 +739,10 @@ fn reads(ix: &Index<'_>, step: &Step) -> u32 {
       | Op::CmpMem { base, .. }
       | Op::TestMem { base, .. }
       | Op::Atomic { base, .. }
+      | Op::VecLoad { base, .. }
+      | Op::VecStore { base, .. }
+      | Op::VecLoadPair { base, .. }
+      | Op::VecStorePair { base, .. }
       | Op::Store {
          value: Value::Imm(_),
          base,
@@ -757,7 +761,7 @@ fn reads(ix: &Index<'_>, step: &Step) -> u32 {
       Op::LoadIndexed { base, index, .. } => bit(base) | bit(index),
       Op::Cmp { reg, .. } => bit(reg),
       Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Addr { .. } | Op::Imm { .. } | Op::Ret => 0,
-      Op::Global { .. } | Op::Other => u32::MAX,
+      Op::Global { .. } | Op::VecGlobal { .. } | Op::Other => u32::MAX,
    }
 }
 

@@ -104,20 +104,36 @@ async fn is_muted(guild_id: &str) -> Result<bool, String> {
 }
 
 async fn read_all() -> Result<(), String> {
+   // `list_unread_channels` leaves out muted channels and servers, pinged or
+   // not, so it cannot say which servers to mark.
+   let raw = command("list_guilds".to_owned(), "{}".to_owned()).await?;
+   let servers = Value::parse(&raw)
+      .ok_or("servers are not JSON")?
+      .items()
+      .into_iter()
+      .filter(|server| {
+         let unread = server.get("unread").and_then(|unread| unread.boolean()) == Some(true);
+         unread
+            || server
+               .get("mentions")
+               .and_then(|mentions| mentions.unsigned())
+               .is_some_and(|mentions| mentions > 0)
+      })
+      .filter_map(|server| server.get("id")?.text())
+      .collect::<Vec<String>>();
+
    let raw = command("list_unread_channels".to_owned(), "{}".to_owned()).await?;
-   let value = Value::parse(&raw).ok_or("unread channels are not JSON")?;
-   let mut servers = Vec::<String>::new();
-   let mut dms = 0;
-   for entry in value.items() {
-      match entry.get("guild_id").and_then(|id| id.text()) {
-         Some(guild_id) if !guild_id.is_empty() => {
-            if !servers.contains(&guild_id) {
-               servers.push(guild_id);
-            }
-         },
-         _ => dms += 1,
-      }
-   }
+   let dms = Value::parse(&raw)
+      .ok_or("unread channels are not JSON")?
+      .items()
+      .iter()
+      .filter(|entry| {
+         entry
+            .get("guild_id")
+            .and_then(|id| id.text())
+            .is_none_or(|id| id.is_empty())
+      })
+      .count();
 
    let options = Options::load();
    let blacklist = options
@@ -190,7 +206,7 @@ struct ReadAll;
    grants: [discord_write],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {
