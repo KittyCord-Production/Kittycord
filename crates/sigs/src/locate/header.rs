@@ -195,7 +195,7 @@ fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
 
 /// The nearest call before `steps[at]` whose result `reg` holds there, as
 /// `(index, callee)`.
-fn feeder(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize)> {
+pub(crate) fn feeder(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize)> {
    (0..at)
       .rev()
       .filter(|&from| flow::calls(&steps[from]))

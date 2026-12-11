@@ -24,6 +24,8 @@ pub mod counts;
 #[cfg(desktop_locators)]
 pub mod dismiss_stack;
 #[cfg(desktop_locators)]
+pub mod dm_header;
+#[cfg(desktop_locators)]
 pub mod fields;
 #[cfg(desktop_locators)]
 pub mod favorite_media;
@@ -621,6 +623,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "message header",
       families: DESKTOP,
       run:      |ix| header::message_header(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "dm staff tag",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            dm_header::dm_staff_tag(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("not an x86-64 build".to_owned())
+         }
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

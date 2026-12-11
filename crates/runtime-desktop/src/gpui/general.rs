@@ -201,7 +201,9 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          action,
       ),
    );
-   card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
+   if crate::config::load().channel != Channel::Stable {
+      card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
+   }
    #[cfg(any(windows, target_os = "linux"))]
    {
       // A switch to prerelease shows its download under the switch.

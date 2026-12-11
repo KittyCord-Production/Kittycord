@@ -297,7 +297,7 @@ impl Presence {
 #[derive(Default)]
 struct State {
    presences: HashMap<u64, Presence>,
-   drawn:     HashSet<u64>,
+   bulk:      Option<Vec<u64>>,
    bots:      HashSet<u64>,
    self_id:   Option<u64>,
    members:   Option<sunbird::plugin::ui::Decorator>,
@@ -336,7 +336,12 @@ fn set_presence(user_id: u64, presence: Option<Presence>) {
          .get(&user_id)
          .map(Presence::key)
          .unwrap_or_default();
-      if after != before && state.drawn.contains(&user_id) {
+      if after == before {
+         return;
+      }
+      if let Some(changed) = state.bulk.as_mut() {
+         changed.push(user_id);
+      } else {
          if let Some(decorator) = state.members.as_ref() {
             decorator.invalidate(Some(user_id));
          }
@@ -408,12 +413,6 @@ fn shown(user_id: u64, bot: bool) -> Option<Presence> {
 
 fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
    move |user_id| {
-      STATE.with_borrow_mut(|state| {
-         if state.drawn.len() > 2_000 {
-            state.drawn.clear();
-         }
-         state.drawn.insert(user_id);
-      });
       let bot = STATE.with_borrow(|state| state.bots.contains(&user_id));
       let presence = shown(user_id, bot)?;
       let status = presence.status?;
@@ -478,6 +477,28 @@ fn sync(where_: Hook, enabled: bool) {
    });
 }
 
+fn in_bulk(read: impl FnOnce()) {
+   STATE.with_borrow_mut(|state| state.bulk = Some(Vec::new()));
+   read();
+   let changed = STATE
+      .with_borrow_mut(|state| state.bulk.take())
+      .unwrap_or_default();
+   match changed[..] {
+      [] => {},
+      [user_id] => {
+         STATE.with_borrow(|state| {
+            for decorator in [state.members.as_ref(), state.headers.as_ref()]
+               .into_iter()
+               .flatten()
+            {
+               decorator.invalidate(Some(user_id));
+            }
+         });
+      },
+      _ => update(),
+   }
+}
+
 fn update() {
    STATE.with_borrow(|state| {
       if let Some(decorator) = state.members.as_ref() {
@@ -503,6 +524,145 @@ fn to_hex(text: &str) -> String {
       out.push_str(&format!("{:02x}", ch as u32));
    }
    out
+}
+
+fn read_event(raw: &Json) {
+   if raw.kind() == sunbird::plugin::json::Kind::Array {
+      let sessions = raw.items();
+      if sessions
+         .iter()
+         .all(|session| session.get("session_id").is_some())
+      {
+         let self_id = STATE.with_borrow(|state| state.self_id);
+         if let Some(self_id) = self_id {
+            let mut platforms = HashMap::new();
+            let mut status = None;
+            for session in &sessions {
+               let Some(status_text) = session.get("status").and_then(|status| status.text())
+               else {
+                  continue;
+               };
+               let Some(status_value) = Status::from_str(&status_text) else {
+                  continue;
+               };
+               if session
+                  .get("session_id")
+                  .and_then(|id| id.text())
+                  .as_deref()
+                  == Some("all")
+               {
+                  status = Some(status_value);
+               } else if let Some(client) = session
+                  .get("client_info")
+                  .and_then(|client_info| client_info.get("client"))
+                  .and_then(|client| client.text())
+                  .and_then(|client| Platform::from_str(&client))
+               {
+                  platforms.entry(client).or_insert(status_value);
+               }
+            }
+            if let Some(status) = status {
+               set_presence(
+                  self_id,
+                  Some(Presence {
+                     status: Some(status),
+                     platforms,
+                  }),
+               );
+            }
+         }
+         return;
+      }
+      for presence in &sessions {
+         read_presence(presence, None);
+      }
+      return;
+   }
+   if raw.kind() != sunbird::plugin::json::Kind::Object {
+      return;
+   }
+   if let Some(presences) = raw
+      .get("presences")
+      .filter(|presences| presences.kind() == sunbird::plugin::json::Kind::Array)
+   {
+      for presence in presences.items() {
+         read_presence(&presence, None);
+      }
+      return;
+   }
+   if let Some(merged) = raw.get("merged_presences") {
+      if let Some(friends) = merged
+         .get("friends")
+         .filter(|friends| friends.kind() == sunbird::plugin::json::Kind::Array)
+      {
+         for presence in friends.items() {
+            read_presence(&presence, None);
+         }
+      }
+      if let Some(guilds) = merged
+         .get("guilds")
+         .filter(|guilds| guilds.kind() == sunbird::plugin::json::Kind::Array)
+      {
+         for guild in guilds.items() {
+            if guild.kind() != sunbird::plugin::json::Kind::Array {
+               continue;
+            }
+            for presence in guild.items() {
+               read_presence(&presence, None);
+            }
+         }
+      }
+      return;
+   }
+   if let Some(ops) = raw
+      .get("ops")
+      .filter(|ops| ops.kind() == sunbird::plugin::json::Kind::Array)
+   {
+      for op in ops.items() {
+         let items = op
+            .get("items")
+            .filter(|items| items.kind() == sunbird::plugin::json::Kind::Array)
+            .map(|items| items.items())
+            .unwrap_or_else(|| op.get("item").into_iter().collect());
+         for item in items {
+            let Some(member) = item.get("member") else {
+               continue;
+            };
+            let Some(user) = member.get("user") else {
+               continue;
+            };
+            let Some(id) = user
+               .get("id")
+               .and_then(|id| id.text())
+               .and_then(|id| id.parse::<u64>().ok())
+            else {
+               continue;
+            };
+            if user.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+               STATE.with_borrow_mut(|state| {
+                  state.bots.insert(id);
+               });
+            }
+            if let Some(presence) = member.get("presence") {
+               read_presence(&presence, Some(id));
+            }
+         }
+      }
+      return;
+   }
+   if let Some(author) = raw.get("author")
+      && author.get("bot").and_then(|bot| bot.boolean()) == Some(true)
+      && let Some(id) = author
+         .get("id")
+         .and_then(|id| id.text())
+         .and_then(|id| id.parse::<u64>().ok())
+   {
+      STATE.with_borrow_mut(|state| {
+         state.bots.insert(id);
+      });
+      return;
+   }
+   read_presence(raw, None);
 }
 
 struct PlatformIndicators;
@@ -553,143 +713,7 @@ impl Plugin for PlatformIndicators {
    }
 
    async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let raw = payload.json();
-      if raw.kind() == sunbird::plugin::json::Kind::Array {
-         let sessions = raw.items();
-         if sessions
-            .iter()
-            .all(|session| session.get("session_id").is_some())
-         {
-            let self_id = STATE.with_borrow(|state| state.self_id);
-            if let Some(self_id) = self_id {
-               let mut platforms = HashMap::new();
-               let mut status = None;
-               for session in &sessions {
-                  let Some(status_text) = session.get("status").and_then(|status| status.text())
-                  else {
-                     continue;
-                  };
-                  let Some(status_value) = Status::from_str(&status_text) else {
-                     continue;
-                  };
-                  if session
-                     .get("session_id")
-                     .and_then(|id| id.text())
-                     .as_deref()
-                     == Some("all")
-                  {
-                     status = Some(status_value);
-                  } else if let Some(client) = session
-                     .get("client_info")
-                     .and_then(|client_info| client_info.get("client"))
-                     .and_then(|client| client.text())
-                     .and_then(|client| Platform::from_str(&client))
-                  {
-                     platforms.entry(client).or_insert(status_value);
-                  }
-               }
-               if let Some(status) = status {
-                  set_presence(
-                     self_id,
-                     Some(Presence {
-                        status: Some(status),
-                        platforms,
-                     }),
-                  );
-               }
-            }
-            return;
-         }
-         for presence in &sessions {
-            read_presence(presence, None);
-         }
-         return;
-      }
-      if raw.kind() != sunbird::plugin::json::Kind::Object {
-         return;
-      }
-      if let Some(presences) = raw
-         .get("presences")
-         .filter(|presences| presences.kind() == sunbird::plugin::json::Kind::Array)
-      {
-         for presence in presences.items() {
-            read_presence(&presence, None);
-         }
-         return;
-      }
-      if let Some(merged) = raw.get("merged_presences") {
-         if let Some(friends) = merged
-            .get("friends")
-            .filter(|friends| friends.kind() == sunbird::plugin::json::Kind::Array)
-         {
-            for presence in friends.items() {
-               read_presence(&presence, None);
-            }
-         }
-         if let Some(guilds) = merged
-            .get("guilds")
-            .filter(|guilds| guilds.kind() == sunbird::plugin::json::Kind::Array)
-         {
-            for guild in guilds.items() {
-               if guild.kind() != sunbird::plugin::json::Kind::Array {
-                  continue;
-               }
-               for presence in guild.items() {
-                  read_presence(&presence, None);
-               }
-            }
-         }
-         return;
-      }
-      if let Some(ops) = raw
-         .get("ops")
-         .filter(|ops| ops.kind() == sunbird::plugin::json::Kind::Array)
-      {
-         for op in ops.items() {
-            let items = op
-               .get("items")
-               .filter(|items| items.kind() == sunbird::plugin::json::Kind::Array)
-               .map(|items| items.items())
-               .unwrap_or_else(|| op.get("item").into_iter().collect());
-            for item in items {
-               let Some(member) = item.get("member") else {
-                  continue;
-               };
-               let Some(user) = member.get("user") else {
-                  continue;
-               };
-               let Some(id) = user
-                  .get("id")
-                  .and_then(|id| id.text())
-                  .and_then(|id| id.parse::<u64>().ok())
-               else {
-                  continue;
-               };
-               if user.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
-                  STATE.with_borrow_mut(|state| {
-                     state.bots.insert(id);
-                  });
-               }
-               if let Some(presence) = member.get("presence") {
-                  read_presence(&presence, Some(id));
-               }
-            }
-         }
-         return;
-      }
-      if let Some(author) = raw.get("author")
-         && author.get("bot").and_then(|bot| bot.boolean()) == Some(true)
-         && let Some(id) = author
-            .get("id")
-            .and_then(|id| id.text())
-            .and_then(|id| id.parse::<u64>().ok())
-      {
-         STATE.with_borrow_mut(|state| {
-            state.bots.insert(id);
-         });
-         return;
-      }
-      read_presence(&raw, None);
+      in_bulk(|| read_event(&payload.json()));
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {

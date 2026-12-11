@@ -30,6 +30,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anti-move"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "anti-ping"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -99,6 +113,13 @@ dependencies = [
 [[package]]
 name = "collapse-channels"
 version = "0.2.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "command-studio"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -260,6 +281,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "kitty-search"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "kittycord-badges"
 version = "0.1.0"
 dependencies = [
@@ -326,7 +354,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "message-tags"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "more-quick-reactions"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "move-to-me"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
@@ -494,6 +536,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scheduled-messages"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -628,6 +677,13 @@ dependencies = [
 [[package]]
 name = "spotify-tweaks"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "status-watch"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]

@@ -230,6 +230,7 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   DmHeader,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show

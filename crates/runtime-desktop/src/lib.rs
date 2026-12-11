@@ -28,6 +28,8 @@ mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
+#[cfg(x86_desktop)]
+mod dm_tag;
 mod edge_scroll;
 mod double_click;
 mod emoji;
@@ -461,6 +463,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(windows)]
    feature("restart", || restart::install(&image));
    feature("staff", || staff::prepare(&ix));
+   #[cfg(x86_desktop)]
+   feature("dm_tag", || dm_tag::install(&image, &ix));
    #[cfg(windows)]
    modal::install_redraw(&ix);
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -1731,6 +1735,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::MessageText => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
+      Decoration::DmHeader => {
+         #[cfg(x86_desktop)]
+         dm_tag::redecorate();
+      },
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart

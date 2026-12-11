@@ -120,7 +120,7 @@ type SelectedFn = unsafe extern "C" fn(u8) -> u8;
 type NameFn = unsafe extern "C" fn(sret: *mut c_void, page: u8) -> *mut c_void;
 
 /// Discord's translate, see [`locate::SettingsTitle::translate`].
-type TranslateFn = unsafe extern "C" fn(
+pub type TranslateFn = unsafe extern "C" fn(
    sret: *mut c_void,
    key: *const u8,
    key_len: usize,
@@ -131,11 +131,11 @@ type TranslateFn = unsafe extern "C" fn(
 /// The English text translate falls back to when no translation has the
 /// key's hash, laid out as the page-name function builds it.
 #[repr(C)]
-struct Untranslated {
-   text: *const u8,
-   len:  usize,
-   one:  usize,
-   zero: usize,
+pub struct Untranslated {
+   pub text: *const u8,
+   pub len:  usize,
+   pub one:  usize,
+   pub zero: usize,
 }
 
 /// The settings header's render on arm64, or 2.0.100825's title helper, see

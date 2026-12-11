@@ -23,8 +23,17 @@ use sunbird::plugin::{
       write,
    },
    storage,
+   ui::{
+      Decorator,
+      Piece,
+      Rendered,
+      decorate,
+   },
 };
-use sunbird_sdk::Api;
+use sunbird_sdk::{
+   Api,
+   Decoration,
+};
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -35,6 +44,13 @@ struct Options {
       default = true
    )]
    custom_badges: bool,
+   #[setting(
+      key = "dmTag",
+      title = "Team tag in DMs",
+      description = "Show the Kittycord team role next to a team member's name at the top of a DM",
+      default = true
+   )]
+   dm_tag:        bool,
 }
 
 const API: &str = "https://kittycord-analytics.hell-bullet-hb.workers.dev";
@@ -54,6 +70,15 @@ const ROLES: [(&str, &str, &str); 6] = [
    ("kittycord-donor", "Kittycord Donor", "donor"),
    ("kittycord-contributor", "Kittycord Contributor", "contributor"),
    ("kittycord-bughunter", "Kittycord Bug Hunter", "bughunter"),
+];
+
+const DM_TAGS: [(&str, &str); 6] = [
+   ("kittycord-developer", "Kittycord Dev"),
+   ("kittycord-staff", "Kittycord Staff"),
+   ("kittycord-helper", "Kittycord Helper"),
+   ("kittycord-contributor", "Kittycord Contributor"),
+   ("kittycord-bughunter", "Kittycord Bug Hunter"),
+   ("kittycord-donor", "Kittycord Donor"),
 ];
 
 #[derive(Clone, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -139,6 +164,7 @@ struct State {
    lists:      Lists,
    refresh_at: u64,
    hooks:      Option<(Interceptor, Interceptor)>,
+   dm_tag:     Option<Decorator>,
 }
 
 type Interceptor = sunbird::plugin::discord::Interceptor;
@@ -148,6 +174,7 @@ thread_local! {
       lists:      Lists { team: Vec::new(), users: Vec::new(), badges: Vec::new() },
       refresh_at: 0,
       hooks:      None,
+      dm_tag:     None,
    }) };
 }
 
@@ -222,6 +249,43 @@ async fn refresh() {
       state.lists = lists;
       state.refresh_at = now() + TTL;
    });
+   STATE.with_borrow(|state| {
+      if let Some(decorator) = &state.dm_tag {
+         decorator.invalidate(None);
+      }
+   });
+}
+
+fn show_dm_tag(enabled: bool) {
+   STATE.with_borrow_mut(|state| {
+      if !enabled {
+         state.dm_tag = None;
+         return;
+      }
+      if state.dm_tag.is_some() {
+         return;
+      }
+      match decorate(0, Decoration::DmHeader.name(), 0) {
+         Ok(decorator) => state.dm_tag = Some(decorator),
+         Err(err) => write(Level::Warn, &format!("team tag in DMs is off: {err:?}")),
+      }
+   });
+}
+
+fn dm_tag_for(user_id: u64) -> Option<&'static str> {
+   let user_id = user_id.to_string();
+   STATE.with_borrow(|state| {
+      DM_TAGS
+         .iter()
+         .find(|(role, _)| {
+            state
+               .lists
+               .team
+               .iter()
+               .any(|member| member.id == user_id && member.role == *role)
+         })
+         .map(|&(_, label)| label)
+   })
 }
 
 fn badges_for(user_id: &str) -> Vec<Badge> {
@@ -353,7 +417,23 @@ impl Plugin for KittycordBadges {
          endpoint: Api::Badges.into(),
       });
       STATE.with_borrow_mut(|state| state.hooks = Some((profile, badges)));
+      show_dm_tag(Options::load().dm_tag);
       Ok(())
+   }
+
+   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+      Some(Rendered {
+         pieces: vec![Piece {
+            text:  dm_tag_for(id)?.to_owned(),
+            color: None,
+            icons: Vec::new(),
+         }],
+         tint:   None,
+      })
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      show_dm_tag(options.dm_tag);
    }
 
    async fn discord_rewrite_response(
