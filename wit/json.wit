@@ -1,0 +1,41 @@
+package sunbird:plugin@0.1.0;
+
+/// JSON the host parsed. Payloads, bodies and messages hand out their own `value`, and `parse`
+/// covers HTTP bodies, storage and store rows, so plugins read JSON without a parser of their own.
+interface json {
+   use types.{snowflake};
+
+   enum kind { null, boolean, number, text, array, object }
+
+   resource value {
+      parse: static func(text: string) -> option<value>;
+      kind: func() -> kind;
+      get: func(key: string) -> option<value>;
+      /// `get` for each of `keys`, in one call.
+      fields: func(keys: list<string>) -> list<option<value>>;
+      /// An array's items.
+      items: func() -> list<value>;
+      /// An object's keys and values, in order.
+      entries: func() -> list<tuple<string, value>>;
+      boolean: func() -> option<bool>;
+      number: func() -> option<f64>;
+      /// A whole number in range, or a string holding one, since Discord sends ids as strings.
+      integer: func() -> option<s64>;
+      unsigned: func() -> option<u64>;
+      text: func() -> option<string>;
+      /// The value as JSON text.
+      to-text: func() -> string;
+      /// The value as indented JSON text.
+      to-pretty-text: func() -> string;
+      /// Sets `key` of this object to the JSON in `json`. False when this is no object, `json`
+      /// does not parse, or the value is read-only: a payload outside the handler that may
+      /// change it. Values from `parse` are the plugin's own and always writable.
+      set: func(key: string, json: string) -> bool;
+      /// Removes `key` from this object. False when it had none or the value is read-only.
+      remove: func(key: string) -> bool;
+      /// Removes `keys` from this value and every object inside it, in one host walk. An
+      /// object belongs to its `user.id`, else its `id`, else the object holding it, and objects
+      /// that belong to `keep` keep their keys. True when anything was removed.
+      remove-deep: func(keys: list<string>, keep: option<snowflake>) -> bool;
+   }
+}

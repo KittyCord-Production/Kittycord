@@ -1,0 +1,66 @@
+package sunbird:plugin@0.1.0;
+
+interface settings {
+   use types.{icon};
+
+   record choice {
+      value: string,
+      label: string,
+   }
+
+   record select {
+      options: list<choice>,
+      default: string,
+   }
+
+   /// What a switch holds while it is on. The host lets it go when the switch goes off or the
+   /// plugin stops.
+   variant hold {
+      /// A switch by name, as `tweaks.take`.
+      tweak(string),
+      /// Views with this accessibility id, as `tweaks.hide`.
+      hide(string),
+   }
+
+   record switch-spec {
+      default: bool,
+      holds: option<hold>,
+   }
+
+   variant kind {
+      switch(switch-spec),
+      text(string),
+      multiline(string),
+      /// Masked on screen and scrubbed from the plugin's log lines.
+      secret(string),
+      select(select),
+      number(f64),
+      button(option<icon>),
+   }
+
+   record spec {
+      /// Where the value is saved, so renaming or reordering keeps it.
+      key: string,
+      title: string,
+      description: option<string>,
+      kind: kind,
+   }
+
+   variant value {
+      switch(bool),
+      text(string),
+      number(f64),
+      none,
+   }
+
+   /// Calling it again replaces the page.
+   define: func(specs: list<spec>);
+   get: func(key: string) -> value;
+}
+
+interface settings-handler {
+   use settings.{value};
+
+   on-change: async func(key: string, value: value);
+   on-press: async func(key: string);
+}

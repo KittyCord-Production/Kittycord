@@ -1,0 +1,16 @@
+/**
+ * @name Hello Kitty
+ * @description Warm dark surfaces with a Hello Kitty pink accent
+ * @author Kittycord
+ * @version 1.0.0
+ */
+:root {
+   --bg-tertiary: #120d11;
+   --bg-secondary: #181116;
+   --bg-primary: #1e161c;
+   --bg-elevated: #281d25;
+   --accent-color: #f06ba8;
+   --text-normal: #f8f1f4;
+   --text-muted: #b09ca8;
+   --ui-border-color: #34262f;
+}

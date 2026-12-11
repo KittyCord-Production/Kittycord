@@ -1,0 +1,19 @@
+package sunbird:plugin@0.1.0;
+
+/// Switches that stay on while any plugin holds them. Desktop has most of them, phones have
+/// `no-haptics` and `hide`.
+interface tweaks {
+   use ui.{ui-error};
+
+   /// Dropping it lets the switch go.
+   resource held;
+
+   /// Holds the switch named `tweak`, like `keep-dm-calls`, which the SDK's `Tweak` names. Names
+   /// stay strings so a new switch never changes this interface. A name this host doesn't know is
+   /// `not-found-in-this-build`.
+   take: func(tweak: string) -> result<held, ui-error>;
+   /// Hides the views with accessibility id `id`, like `composer.gift`. Desktop knows that one,
+   /// `dm.call` (which there takes the DM header's video call button with it), and the DM list's
+   /// `dm.nitro`, `dm.shop` and `dm.quests` rows.
+   hide: func(id: string) -> result<held, ui-error>;
+}

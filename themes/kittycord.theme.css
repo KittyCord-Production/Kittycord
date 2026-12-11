@@ -1,0 +1,16 @@
+/**
+ * @name Kittycord
+ * @description Dark pink accent on near-black surfaces
+ * @author Kittycord
+ * @version 1.0.0
+ */
+:root {
+   --bg-tertiary: #0d0b10;
+   --bg-secondary: #121016;
+   --bg-primary: #17141c;
+   --bg-elevated: #1e1a25;
+   --accent-color: #ff7eb6;
+   --text-normal: #f4f1f6;
+   --text-muted: #a39bad;
+   --ui-border-color: #2a2531;
+}

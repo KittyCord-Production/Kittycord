@@ -1,0 +1,36 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `http` grant.
+interface http {
+   use ui.{ui-error};
+
+   /// Keeps this grant in the component's imports when it only rewrites links or image URLs.
+   require-grant: func();
+
+   enum method { get, head, post, put, patch, delete }
+
+   record request {
+      method: method,
+      url: string,
+      headers: list<tuple<string, string>>,
+      body: option<list<u8>>,
+   }
+
+   record response {
+      status: u16,
+      headers: list<tuple<string, string>>,
+      body: list<u8>,
+   }
+
+   variant fetch-error {
+      bad-url,
+      timeout,
+      too-large,
+      network(string),
+   }
+
+   fetch: async func(request: request) -> result<response, fetch-error>;
+
+   /// Opens a web link in the system browser and retains the HTTP grant for link-only plugins.
+   open-url: func(url: string) -> result<_, ui-error>;
+}

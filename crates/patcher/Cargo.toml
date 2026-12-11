@@ -1,0 +1,25 @@
+[package]
+name = "patcher"
+description = "Patches Discord's split APKs to load phoenix inside Phoenix"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+base64       = { workspace = true }
+crc32fast    = { workspace = true }
+flate2       = { default-features = false, features = [ "zlib-rs" ], version = "1" }
+flub         = { workspace = true }
+libpokedex   = { default-features = false, version = "0.2" }
+memchr       = { workspace = true }
+misstep      = { workspace = true }
+object       = { workspace = true }
+phoenix-sigs = { features = [ "file" ], workspace = true }
+phoenix-wire = { workspace = true }
+rsa          = { default-features = false, features = [ "encoding", "pkcs1v15", "std" ], version = "0.10" }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+sha2         = { default-features = false, version = "0.11" }
+
+[lints]
+workspace = true

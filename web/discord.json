@@ -1,0 +1,112 @@
+{
+  "desktop": {
+    "linux": "2.0.100825",
+    "macos": "2.0.100825",
+    "windows": "2.0.100825"
+  },
+  "distros": {
+    "windows-x86_64": {
+      "version": "2.0.100825",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/x64/2.0.100825/full.distro",
+      "sha256": "ddce36b6ca80a8d71841552589835e4bccd0dcb2e5e96cc1a77e86c5dbfb512d",
+      "size": 230097030,
+      "previous": {
+        "version": "0.1.0.2498",
+        "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/x64/2.0.1/full.distro",
+        "sha256": "b059a27c8e245642946211e5d485df316e1b1e0dbb448ed145083e64baaab67a",
+        "size": 230508740
+      }
+    },
+    "windows-aarch64": {
+      "version": "2.0.100825",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/arm64/2.0.100825/full.distro",
+      "sha256": "5240b7d21fcf3e4874350a6605eb781d94fb932ec090fdc0f6121e113f7698de",
+      "size": 217690154,
+      "previous": {
+        "version": "0.1.0.2498",
+        "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/arm64/2.0.1/full.distro",
+        "sha256": "2978eda4d6492d249e2dc701496cd706f685f72862fac44b800d258f881857ac",
+        "size": 214619611
+      }
+    },
+    "macos-aarch64": {
+      "version": "2.0.100825",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/osx/arm64/2.0.100825/full.distro",
+      "sha256": "c162d1dbcb335e312137959e7adc26097743d1e3e0337803c893ee1bcd21a5ea",
+      "size": 312325623,
+      "previous": {
+        "version": "0.1.0.2498",
+        "url": "https://development.dl2.discordapp.net/distro/phoenix/development/osx/arm64/2.0.1/full.distro",
+        "sha256": "9eedabc4959cf41cc281524b5a906c52bee933d2159b320d5a0cd7a38591a982",
+        "size": 305177561
+      }
+    },
+    "macos-x86_64": {
+      "version": "2.0.100825",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/osx/x64/2.0.100825/full.distro",
+      "sha256": "bf2c26ee68b9a3305ed9b1d4d0209b2d22a75724920a94ceb05fb2deaadcb6bb",
+      "size": 338252242,
+      "previous": {
+        "version": "0.1.0.2498",
+        "url": "https://development.dl2.discordapp.net/distro/phoenix/development/osx/x64/2.0.1/full.distro",
+        "sha256": "242e19255d09481ffba82ea1ad6a69cddedbbed03d20f00e8ee74875769afb12",
+        "size": 334514986
+      }
+    },
+    "linux-x86_64": {
+      "version": "2.0.100825",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/2.0.100825/full.distro",
+      "sha256": "0d7c2f8b1e672ef96e0ed293e3a52b7ff204bc97ee136a5787fdfe57bdda5402",
+      "size": 346244916,
+      "previous": {
+        "version": "0.1.0.2498",
+        "url": "https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/2.0.1/full.distro",
+        "sha256": "1c12ce8e1bc7c5b6a90bcc2de2cf85f51de03947c76538f117e437ce8fa523d7",
+        "size": 349559900
+      }
+    },
+    "linux-aarch64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/linux/arm64/2.0.1/full.distro",
+      "sha256": "466a3781634ec3bce500a48c5858321433b55983c0076705751013c4d832cc74",
+      "size": 333262964
+    }
+  },
+  "loaders": {},
+  "android": {
+    "versionCode": 359204,
+    "versionName": "359.4 - Alpha",
+    "verifiedWith": "v0.8.0",
+    "url": "https://tracker.vendetta.rocks/tracker/download/359204/",
+    "splits": {
+      "base": {
+        "sha256": "d00c793cf808308e885b586526d4405e36e38d4f4838d0e774de6431ad105f5f",
+        "size": 71694382
+      },
+      "config.arm64_v8a": {
+        "sha256": "497b81b5cabbeb76aae9a17b63a4fcf19415045efded77c56171a0319e514334",
+        "size": 170409881
+      },
+      "config.armeabi_v7a": {
+        "sha256": "4c888f6f77f08f2932943cc01ec2e8dbfffaf6acdbd7455b8ea86145d0fb6cd4",
+        "size": 116871157
+      },
+      "config.x86_64": {
+        "sha256": "1d007358bb5f208719e5d30bd491d08e9645c254e69114d82d83b328294c9cac",
+        "size": 190930703
+      },
+      "config.hdpi": {
+        "sha256": "508e09b69fe076f6de38319018bb9cb2434db3b05626b970f12c4140fedc1f26",
+        "size": 4226984
+      },
+      "config.xxhdpi": {
+        "sha256": "94d4a88539bee1b15bb528694bb9862e7e517b1753a56257a48760afb9606a23",
+        "size": 6095950
+      },
+      "config.en": {
+        "sha256": "42f1df1ff63e52cefb35cc7844d0bfd17cd26727cd703eea5bc14ac4c8d8fe0a",
+        "size": 45465
+      }
+    }
+  }
+}

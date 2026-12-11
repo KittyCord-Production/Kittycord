@@ -1,0 +1,17 @@
+/**
+ * @name Kittycord Light
+ * @description Soft light surfaces with a pink accent
+ * @author Kittycord
+ * @version 1.0.0
+ * @mode light
+ */
+:root {
+   --bg-tertiary: #e9e5ec;
+   --bg-secondary: #f1eef4;
+   --bg-primary: #faf8fb;
+   --bg-elevated: #ffffff;
+   --accent-color: #f06ba8;
+   --text-normal: #1c1820;
+   --text-muted: #6b6374;
+   --ui-border-color: #d9d3de;
+}

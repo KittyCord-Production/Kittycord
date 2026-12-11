@@ -1,0 +1,13 @@
+[package]
+name = "phoenix-inject"
+description = "Starts Desktop Phoenix with phoenix.dll loaded"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+crc32fast = { workspace = true }
+misstep   = { workspace = true }
+
+[lints]
+workspace = true

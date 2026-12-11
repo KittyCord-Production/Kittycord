@@ -1,0 +1,478 @@
+package sunbird:plugin@0.1.0;
+
+/// Handlers name the node, list or decorator that fired by the `tag` it was created with.
+interface ui {
+   use types.{icon, rgb, snowflake, place};
+
+   enum space { none, xs, sm, md, lg, xl }
+   enum align { start, center, end, stretch }
+   enum text-style { body, muted, heading, label, code }
+   enum button-style { primary, secondary, ghost, pill, icon, danger }
+   enum input-style { plain, search }
+
+   record stack {
+      gap: space,
+      align: align,
+      wrap: bool,
+   }
+
+   record text {
+      value: string,
+      style: text-style,
+      color: option<rgb>,
+   }
+
+   record button {
+      label: string,
+      icon: option<icon>,
+      style: button-style,
+      active: bool,
+      disabled: bool,
+   }
+
+   /// The host owns the text, so `initial` only applies at creation and `node.set-input` overrides it.
+   record input {
+      initial: string,
+      placeholder: string,
+      style: input-style,
+      multiline: bool,
+   }
+
+   record scroll {
+      max-height: option<u32>,
+      columns: u8,
+   }
+
+   record image {
+      url: string,
+      width: u32,
+      height: u32,
+   }
+
+   record toggle {
+      label: string,
+      on: bool,
+   }
+
+   variant component {
+      row(stack),
+      column(stack),
+      text(text),
+      button(button),
+      input(input),
+      scroll(scroll),
+      image(image),
+      icon(icon),
+      toggle(toggle),
+      divider,
+   }
+
+   /// One entry of a `select`.
+   record select-entry {
+      /// What `input` reports when the user picks it.
+      value: string,
+      label: string,
+   }
+
+   /// Discord's dropdown, made with `node.create-select`. Picking an entry sends `input` with its
+   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. Phones
+   /// list the entries as rows with a check on the pick.
+   record select {
+      entries: list<select-entry>,
+      selected: option<string>,
+   }
+
+   /// Discord's progress bar, filled `value` of the way from 0 to 1. Screen readers read `label`.
+   record progress {
+      value: f32,
+      label: string,
+   }
+
+   /// A tick under a `slider`, at `value`, with `label` under it.
+   record slider-mark {
+      value: f32,
+      label: option<string>,
+   }
+
+   /// Discord's slider from `min` to `max`, moving `step` at a time, at `value`. Dragging it sends
+   /// `input` with the new value as a decimal, and the drag shows until the plugin sets `value`
+   /// again. `marks` are ticks under the track, like Discord's text size slider.
+   record slider {
+      min: f32,
+      max: f32,
+      step: f32,
+      value: f32,
+      marks: list<slider-mark>,
+   }
+
+   /// Discord's checkbox with `label` beside it. A click sends `toggled`.
+   record checkbox {
+      label: string,
+      checked: bool,
+   }
+
+   /// Discord's text badge, like a "New" tag. `color` fills it, else the theme's color does.
+   record badge {
+      text: string,
+      color: option<rgb>,
+   }
+
+   enum dialog-size { small, medium, large }
+
+   record dialog {
+      title: string,
+      /// Under the title, muted.
+      subtitle: option<string>,
+      size: dialog-size,
+   }
+
+   enum ui-error {
+      not-on-this-platform,
+      not-found-in-this-build,
+      /// A link or image host the plugin has no grant for.
+      refused,
+      /// `update` with a different kind of component than the node was made with.
+      wrong-kind,
+      /// The platform tried and the OS refused, for example a clipboard in use.
+      failed,
+      /// An argument the host can't use, like a shortcut without ctrl or alt.
+      invalid,
+   }
+
+   /// A letter or digit, or a GPUI key name on a supported build, held with Ctrl or Alt.
+   record shortcut {
+      key: string,
+      ctrl: bool,
+      shift: bool,
+      alt: bool,
+   }
+
+   /// What a double tap on a message starts.
+   enum gesture {
+      reply,
+      edit,
+   }
+
+   /// A node stays on screen while it is in a mounted tree, whether or not the plugin keeps its
+   /// handle. Changes made during one guest call reach the screen together when it returns.
+   resource node {
+      create: static func(tag: u32, component: component) -> result<node, ui-error>;
+      update: func(component: component) -> result<_, ui-error>;
+      insert: func(child: borrow<node>, before: option<borrow<node>>);
+      remove: func(child: borrow<node>);
+      set-input: func(text: string);
+      /// Toggle syntax highlighting on a code text node. Plain code still supports selection.
+      set-code-highlight: func(enabled: bool) -> result<_, ui-error>;
+      create-select: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-select`.
+      update-select: func(select: select) -> result<_, ui-error>;
+      /// Discord's segmented control over `select`'s entries, as wide as they are. A pick sends
+      /// `input` with its value. Desktop builds without Discord's control refuse it with
+      /// `not-found-in-this-build`, and phones with `not-on-this-platform`.
+      create-segmented: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-segmented`.
+      update-segmented: func(select: select) -> result<_, ui-error>;
+      /// Discord's progress bar. Refused like `create-segmented` where there is none.
+      create-progress: static func(tag: u32, progress: progress) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-progress`.
+      update-progress: func(progress: progress) -> result<_, ui-error>;
+      /// Discord's slider. `invalid` unless `min` is below `max` and `step` above 0, and refused
+      /// like `create-segmented` where there is none.
+      create-slider: static func(tag: u32, slider: slider) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-slider`.
+      update-slider: func(slider: slider) -> result<_, ui-error>;
+      /// Discord's radio group, one row per entry. A pick sends `input` with its value. Phones draw
+      /// the entries as settings rows with a check on the pick. Refused like `create-segmented`
+      /// on desktop builds without it.
+      create-radio: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-radio`.
+      update-radio: func(select: select) -> result<_, ui-error>;
+      /// Discord's checkbox. Phones draw a settings row with a check while it is checked. Refused
+      /// like `create-segmented` on desktop builds without it.
+      create-checkbox: static func(tag: u32, checkbox: checkbox) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-checkbox`.
+      update-checkbox: func(checkbox: checkbox) -> result<_, ui-error>;
+      /// Discord's text badge. Refused like `create-segmented` where there is none.
+      create-badge: static func(tag: u32, badge: badge) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-badge`.
+      update-badge: func(badge: badge) -> result<_, ui-error>;
+   }
+
+   /// 0xAARRGGBB.
+   type argb = u32;
+
+   record frames {
+      svgs: list<string>,
+      frame-ms: u32,
+   }
+
+   variant glyph-art {
+      svg(string),
+      /// Up to 60, looped. Desktop animates them in channel decorations and shows the frame due
+      /// elsewhere.
+      frames(frames),
+   }
+
+   /// An icon a decoration draws, its shape filled with `color`. Phones draw no SVG and show
+   /// `uri` (PNG, WebP or `data:`) as it is.
+   record glyph {
+      art: glyph-art,
+      color: option<argb>,
+      uri: option<string>,
+   }
+
+   /// One run of a decoration. `icons` show where the client draws icons (member, author and
+   /// channel decorations, server tooltips), and `text` elsewhere.
+   record piece {
+      text: string,
+      color: option<argb>,
+      icons: list<glyph>,
+   }
+
+   /// What a decorator draws for one item. Server tooltips draw the pieces side by side, and
+   /// other places join them into one run.
+   record rendered {
+      pieces: list<piece>,
+      /// Under a message's content, also the color of its author and text. At `message-text`,
+      /// mixed into the body text's own color with its alpha as the share.
+      tint: option<argb>,
+   }
+
+   /// Dropping it takes the UI down.
+   resource mounted;
+
+   /// Draws through `ui-handler.render` per item, kept until `invalidate`. Dropping it takes its
+   /// drawings down.
+   resource decorator {
+      /// Asks again for `id`, or for every item without one.
+      invalidate: func(id: option<snowflake>);
+   }
+
+   /// A row in a menu or a picker.
+   record choice {
+      label: string,
+      icon: option<icon>,
+      danger: bool,
+   }
+
+   /// A row in the message long-press menu, above Delete. The menu closes on press.
+   record message-action {
+      row: choice,
+      priority: s32,
+      /// Asks `ui-handler.action-visible` for each message the menu opens on.
+      conditional: bool,
+      /// Makes the row a submenu on Desktop. Phones show `row` alone and press it.
+      children: list<choice>,
+   }
+
+   /// What a context menu is on, for the menus that are about one thing rather than a
+   /// message. A build that cannot place a row in one of these refuses it with
+   /// `not-on-this-platform` rather than putting it in the message menu.
+   enum menu-target {
+      /// A person, wherever one is right clicked: the member list, a message's author, a voice
+      /// channel, a DM.
+      user,
+      /// A channel in the server's channel list.
+      channel,
+      /// A server in the server list.
+      guild,
+   }
+
+   /// A row in the context menu on something that is not a message, under Discord's own rows.
+   /// Uses the same shape as `message-action`, with callbacks on `menu-handler`.
+   type menu-action = message-action;
+
+   /// Dropping it takes the row down.
+   resource action;
+
+   /// A GIF in Discord's GIF picker.
+   record picked-gif {
+      /// What sending it posts, like a Tenor page.
+      url: string,
+      /// The animated picture the picker draws, when the host saw it drawn.
+      src: option<string>,
+      width: u32,
+      height: u32,
+   }
+
+   /// Dropping it takes the row down.
+   resource gif-action;
+
+   /// A row in the message box's `:` autocomplete.
+   record completion {
+      /// What the text after `:` matches by prefix, like `jolly`.
+      name: string,
+      /// What picking it puts in the message box, like `:jolly:`.
+      insert: string,
+   }
+
+   /// Dropping it takes the rows down.
+   resource completions;
+
+   /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end` under
+   /// its ends, like a song's elapsed and total time.
+   record panel-progress {
+      value: f32,
+      start: string,
+      end: string,
+   }
+
+   /// A button spread across a user panel, drawn as its icon, else its label. Its tag gets
+   /// `press`.
+   record panel-button {
+      tag: u32,
+      label: string,
+      icon: option<icon>,
+      /// Draws the icon in the accent color, like a toggle that is on.
+      active: bool,
+   }
+
+   /// `title` over `subtitle`, then `progress`, then `buttons`. Each text is one line unless
+   /// broken with `\n`, and text past the panel's width is cut, so wrap long text yourself.
+   record panel {
+      /// A URL drawn as a small square before the title and subtitle, like a song's cover art.
+      /// One the plugin has no grant for is left out.
+      image: option<string>,
+      title: string,
+      subtitle: string,
+      progress: option<panel-progress>,
+      buttons: list<panel-button>,
+   }
+
+   /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
+   resource user-panel {
+      /// Draws it anew, or hides it until the next `update` with `none`.
+      update: func(panel: option<panel>);
+   }
+
+   /// A tab of its own on profiles. Its tag gets `opened(user)` when a profile shows it, and the
+   /// plugin answers with `show`. Desktop has no profile tabs, so it adds a message action that
+   /// opens the tab for the message's author as a page.
+   resource profile-tab {
+      /// `root` and everything under it as the tab's page on `user`'s profile, redrawn as nodes
+      /// change.
+      show: func(user: snowflake, root: borrow<node>) -> result<mounted, ui-error>;
+   }
+
+   /// `root` in the place named `slot`, like `composer-actions`, which the SDK's `Slot` names.
+   /// Slot and decoration names stay strings so a new one never changes this interface. A name this
+   /// host doesn't know is `not-found-in-this-build`.
+   mount: func(slot: string, root: borrow<node>) -> result<mounted, ui-error>;
+   /// `root` and everything under it as a page of its own, redrawn as nodes change. The root's
+   /// tag gets `dismissed` when the user closes it.
+   open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
+   /// `root` as a Discord dialog, with the buttons in `footer` in its footer in place of Close.
+   /// Footer buttons send `press` to their tags and Enter presses the primary one. The root's tag
+   /// gets `dismissed` when the user closes the dialog. Phones show it as a page with the footer
+   /// under `root`.
+   open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
+   /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
+   /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
+   /// and markdown) drawn like a message in the message's server and channel, and phones show it
+   /// as plain text.
+   decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
+   add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   /// A row in the context menu on a person, a channel or a server. Desktop only.
+   add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
+   /// `gif-handler.on-gif-action`. Desktop only.
+   add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   /// Rows in the message box's `:` autocomplete, matched by name. Desktop only.
+   /// Up to 1024 rows per plugin, with nonempty names of at most 256 bytes and inserts
+   /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.
+   add-completions: func(rows: list<completion>) -> result<completions, ui-error>;
+   add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
+   /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
+   /// Desktop draws none.
+   add-profile-section: func(tag: u32, title: string, priority: s32) -> result<decorator, ui-error>;
+   /// Without `message`, a list of `options` like Discord's message menu. With it, a dialog
+   /// with the text and up to three buttons, the first the main one. The index picked, or
+   /// `none` when dismissed.
+   choose: async func(title: option<string>, message: option<string>, options: list<choice>) -> option<u32>;
+
+   /// The channel open on screen, which composer and header buttons act on.
+   current-place: func() -> place;
+   /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
+   /// on phones.
+   insert-composer: func(text: string) -> result<_, ui-error>;
+   /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
+   /// never sees. Desktop only.
+   add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   /// Asks `ui-handler.double-tapped` on each double tap on a message (double click on Desktop).
+   add-double-tap: func(tag: u32) -> result<mounted, ui-error>;
+   enum tap-modifier { ctrl, shift }
+   /// Requires this key on desktop (Ctrl means Command on macOS). Touch gestures ignore it.
+   add-double-tap-with-modifier: func(tag: u32, modifier: option<tap-modifier>) -> result<mounted, ui-error>;
+   /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
+   /// only.
+   add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
+   /// Draws the `http` or `https` picture at `url` in place of a server folder's grid of server
+   /// icons while the folder is collapsed, until the result is dropped. `folder` is the folder's
+   /// id from the user's `guild_folders` settings. The latest picture set for a folder shows, and
+   /// until it loads the folder keeps what it drew last. Desktop only.
+   set-folder-icon: func(folder: u64, url: string) -> result<mounted, ui-error>;
+   toast: func(text: string);
+   /// A banner inside Discord naming the plugin, or a system notification where Discord shows
+   /// none. It closes after a few seconds unless `sticky`.
+   notify: func(title: string, body: option<string>, sticky: bool);
+   /// How a banner's picture is cut.
+   enum picture-shape { circle, square }
+   /// `notify` with the `https` picture at `url` on the banner's left, like an avatar or a server
+   /// icon, when the plugin may load images from its host. Phones show the banner without it.
+   notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
+   copy: func(text: string);
+   open-url: func(url: string) -> result<_, ui-error>;
+}
+
+interface gif-handler {
+   use ui.{picked-gif};
+
+   on-gif-action: async func(tag: u32, gif: picked-gif);
+}
+
+interface ui-handler {
+   use types.{snowflake, place};
+   use ui.{rendered, gesture};
+   use entities.{message};
+
+   variant event {
+      press,
+      input(string),
+      submit(string),
+      toggled(bool),
+      dismissed,
+      /// A profile tab opened on the user's profile.
+      opened(snowflake),
+   }
+
+   on-event: async func(tag: u32, event: event, place: place);
+   /// Runs off Discord's UI threads but blocks a drawing worker, so it answers from what the plugin
+   /// already knows and calls `decorator.invalidate` once it learns more.
+   render: func(tag: u32, id: snowflake) -> option<rendered>;
+   /// Whether `conditional` action `tag` shows for `message`, asked as its menu opens.
+   action-visible: func(tag: u32, message: borrow<message>) -> bool;
+   /// `child` is the index of the submenu row pressed, if one was.
+   on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
+   /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
+   double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+/// The handlers for rows in the menus that are about one thing rather than a message, apart from
+/// `ui-handler` so a plugin built before they existed still loads: the host takes an interface a
+/// component does not export as one it never implemented.
+interface menu-handler {
+   use types.{snowflake};
+   use ui.{choice, menu-target};
+
+   /// Whether `conditional` menu row `tag` shows for the person, channel or server the menu is
+   /// on, asked as it opens.
+   menu-action-visible: func(tag: u32, target: menu-target, id: snowflake) -> bool;
+   /// The rows of `tag`'s submenu, asked as the submenu opens, so a row can say what pressing it
+   /// will do for the thing this menu is on ("Unfavorite" rather than "Favorite"). The rows
+   /// registered with `add-menu-action` are kept when this answers an empty list, or a list of
+   /// another length.
+   menu-children: func(tag: u32, target: menu-target, id: snowflake) -> list<choice>;
+   /// A press on a menu row added with `add-menu-action`, on the thing the menu is on. `child` is
+   /// the index of the submenu row pressed, if one was.
+   on-menu-action: async func(tag: u32, child: option<u32>, target: menu-target, id: snowflake);
+}

@@ -1,0 +1,4 @@
+[env]
+# The bundled SQLite (iOS and desktop) only reads Phoenix's cache tables, so
+# full-text search, R*Tree, dbstat, and extension loading are dead weight.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0"

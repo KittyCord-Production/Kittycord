@@ -1,0 +1,77 @@
+name: Kittycord Phoenix core update
+
+on:
+    schedule:
+        - cron: "30 5 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+    issues: write
+    actions: write
+
+concurrency:
+    group: kittycord-phoenix-core
+    cancel-in-progress: false
+
+defaults:
+    run:
+        shell: bash
+
+env:
+    CORE: https://github.com/sunbird-tools/sunbird.git
+    PIN: .github/kittycord-core
+
+jobs:
+    update:
+        name: Apply core changes
+        runs-on: ubuntu-24.04
+        env:
+            GH_TOKEN: ${{ github.token }}
+            GH_REPO: ${{ github.repository }}
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: phoenix
+
+            - name: Apply
+              id: apply
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  old=$(cat "$PIN")
+                  git fetch --no-tags "$CORE" "$old" main
+                  new=$(git rev-parse FETCH_HEAD)
+                  if [ "$old" = "$new" ]; then
+                      echo "changed=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  git diff --binary "$old" "$new" -- . ':!.github' > "$RUNNER_TEMP/core.patch"
+                  if [ -s "$RUNNER_TEMP/core.patch" ] && ! git apply --3way "$RUNNER_TEMP/core.patch"; then
+                      echo "conflict=true" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  echo "$new" > "$PIN"
+                  git add -f "$PIN"
+                  git commit -q -m "Phoenix core update $(date -u +%Y-%m-%d)"
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+
+            - name: Report conflict
+              if: steps.apply.outputs.conflict == 'true'
+              run: |
+                  title="Phoenix core update needs a manual merge"
+                  if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+                      gh issue create --title "$title" --body "The daily core update on the phoenix branch hit a conflict on $(date -u +%Y-%m-%d). Nothing was pushed."
+                  fi
+                  exit 1
+
+            - name: Check brand text
+              if: steps.apply.outputs.changed == 'true'
+              run: |
+                  ! git grep -n -E 'sunbird\.tools|sunbird-tools/|HuJbSbZctZ|qbgpUg4ZFj' -- crates web/tools ':!*/testdata/*'
+
+            - name: Push
+              if: steps.apply.outputs.changed == 'true'
+              run: |
+                  git push origin HEAD:phoenix
+                  gh workflow run kittycord-phoenix.yml --ref phoenix

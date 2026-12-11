@@ -1,0 +1,86 @@
+[workspace]
+members  = [
+  "always-expand-roles",
+  "always-super",
+  "anonymise-file-names",
+  "bigger-stream-preview",
+  "block-keywords",
+  "blur-nsfw",
+  "bookmarks",
+  "call-timer",
+  "clear-urls",
+  "collapse-channels",
+  "ctrl-enter-send",
+  "dearrow",
+  "desktop-themes",
+  "disable-call-idle",
+  "emoji-spam",
+  "example",
+  "favorite-anything",
+  "fix-embeds",
+  "font-changer",
+  "game-activity-toggle",
+  "gif-names",
+  "gif-paste",
+  "gif-shuffle",
+  "global-badges",
+  "hide-composer-buttons",
+  "kittycord-badges",
+  "member-count",
+  "message-latency",
+  "more-quick-reactions",
+  "native-titlebar",
+  "new-guild-settings",
+  "no-accidental-calls",
+  "no-ads",
+  "no-animations",
+  "no-blocked-messages",
+  "no-f1",
+  "no-haptics",
+  "no-pending-count",
+  "no-telemetry",
+  "no-profile-themes",
+  "no-reply-mention",
+  "notification-volume",
+  "platform-indicators",
+  "questify",
+  "quick-delete",
+  "read-all",
+  "reminders",
+  "reverse-image-search",
+  "scroll-speed-fix",
+  "send-and-forget",
+  "send-timestamps",
+  "server-list-indicators",
+  "session-notifier",
+  "show-timeout-duration",
+  "signature",
+  "silent-message-toggle",
+  "silent-typing",
+  "spoiler-mode",
+  "spotify-tweaks",
+  "taptap",
+  "text-replace",
+  "translate",
+  "typing-indicator",
+  "unsuppress-embeds",
+  "valid-user",
+  "view-icons",
+  "view-raw",
+  "voice-indicator",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+sunbird-sdk = { path = "../crates/sdk" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = "z"
+panic         = "abort"
+strip         = true

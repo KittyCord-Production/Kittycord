@@ -1,0 +1,29 @@
+[package]
+name              = "phoenix-runtime-desktop"
+description       = "phoenix on Desktop Phoenix: GPUI settings and accessories, the HTTP transport hooks and the tray"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+crc32fast          = { workspace = true }
+log                = { workspace = true }
+phoenix-hook       = { workspace = true }
+phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
+phoenix-sigs       = { workspace = true }
+phoenix-themes     = { workspace = true }
+phoenix-ui-desktop = { workspace = true }
+rquickjs           = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+brotli-decompressor = "5"
+sha2                = { default-features = false, version = "0.11" }
+tar                 = { default-features = false, version = "0.4" }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `messages` grant.
+interface messages {
+   resource send-hook;
+
+   /// Dropping it gives the picker back to Discord.
+   resource pick-hook;
+
+   hook-send: func(tag: u32) -> send-hook;
+   /// Presses on custom emojis in the picker under the message box ask `on-emoji-pick`, and
+   /// emojis that need Nitro unlock there. Desktop has no presses to ask about, and its picker
+   /// inserts them like any other.
+   hook-emoji-picks: func(tag: u32) -> pick-hook;
+   /// Sticker sends from the picker ask `on-sticker-pick` first, and stickers that need Nitro
+   /// reach it in place of the Nitro ad.
+   hook-sticker-picks: func(tag: u32) -> pick-hook;
+}
+
+interface messages-handler {
+   use types.{place, snowflake};
+
+   variant verdict {
+      keep,
+      drop,
+      replace(string),
+   }
+
+   /// A `replace` gets the same link checks as any rewrite.
+   on-send: func(tag: u32, text: string, place: place) -> verdict;
+   /// Text added to the message box in place of Discord's own pick, or none to let Discord
+   /// handle it.
+   on-emoji-pick: func(tag: u32, emoji: snowflake, place: place) -> option<string>;
+   /// True takes the pick, and Discord sends nothing.
+   on-sticker-pick: func(tag: u32, sticker: snowflake, place: place) -> bool;
+}

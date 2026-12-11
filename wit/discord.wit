@@ -1,0 +1,140 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `discord-read` grant. Requests go out as the user, through the client's own session.
+interface discord {
+   use types.{snowflake};
+
+   enum method { get, post, put, patch, delete }
+
+   /// A path the typed endpoints miss: it starts with `prefix` and, when set, ends with `suffix`,
+   /// both before any query.
+   record pattern {
+      prefix: string,
+      suffix: option<string>,
+   }
+
+   /// What a route matches. Endpoint names stay strings so a new one never changes this interface.
+   variant endpoint {
+      /// An endpoint the host knows by name, which the SDK's `Api` names, like `messages` for
+      /// `/channels/{channel}/messages`. The host matches its paths and parses their ids. A name
+      /// this host doesn't know matches nothing.
+      named(string),
+      /// Any other path. Requests to it carry no parsed ids.
+      path(pattern),
+   }
+
+   record request {
+      method: method,
+      /// Relative to the API base, with its query, like `/channels/1/messages?limit=50`.
+      path: string,
+      /// The name of the endpoint the path is, as in `endpoint.named`.
+      endpoint: option<string>,
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      message: option<snowflake>,
+      /// `@me` is the signed-in user's id.
+      user: option<snowflake>,
+      /// Decoded query pairs, in order.
+      query: list<tuple<string, string>>,
+   }
+
+   record response {
+      status: u16,
+      body: string,
+   }
+
+   enum request-error {
+      no-session-yet,
+      /// Not a path under the API base.
+      bad-path,
+      network,
+   }
+
+   record route {
+      method: option<method>,
+      endpoint: endpoint,
+   }
+
+   /// Dropping it stops the calls. No interceptor sees `/auth/*` or `/oauth2/*`, whose bodies carry
+   /// passwords, MFA codes and tokens.
+   resource interceptor;
+
+   get: async func(path: string) -> result<response, request-error>;
+
+   /// A GIF in the signed-in account's favorites.
+   record favorite-gif {
+      /// What a message sends to show it.
+      url: string,
+      /// The media file the picker plays.
+      src: string,
+      width: u32,
+      height: u32,
+   }
+
+   enum favorites-error {
+      no-session-yet,
+      network,
+      /// Discord's settings answered without favorites that decode.
+      unreadable,
+   }
+
+   /// The signed-in account's favorite GIFs, in the order its GIF picker shows them.
+   favorite-gifs: async func() -> result<list<favorite-gif>, favorites-error>;
+
+   /// Sees the client's own requests and their responses without changing them.
+   observe: func(tag: u32, route: route) -> interceptor;
+}
+
+interface discord-handler {
+   use discord.{request};
+   use entities.{body};
+
+   on-response: async func(tag: u32, request: request, status: u16, body: borrow<body>);
+}
+
+/// Needs the `discord-write` grant.
+interface discord-write {
+   use types.{snowflake};
+   use discord.{interceptor, request-error, response, route};
+
+   enum write-method { post, put, patch, delete }
+
+   record write {
+      method: write-method,
+      path: string,
+      /// JSON, sent as `application/json`.
+      body: option<string>,
+   }
+
+   send: async func(request: write) -> result<response, request-error>;
+   /// Runs one of the client's own named commands, like `list_guilds`, with a JSON object of
+   /// arguments, and returns its JSON result. Desktop only. Many act as the account.
+   command: async func(name: string, args: string) -> result<string, string>;
+   /// Opens Discord's own authorize screen for OAuth2 application `client-id` and returns the
+   /// redirect URL (`redirect-uri?code=...`) once the user approves, within 10 minutes. The URL
+   /// holds a credential.
+   authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
+   intercept-requests: func(tag: u32, route: route) -> interceptor;
+   intercept-responses: func(tag: u32, route: route) -> interceptor;
+}
+
+interface discord-write-handler {
+   use discord.{request, response};
+   use entities.{body};
+
+   /// `keep` sends the body with the handler's edits.
+   variant request-verdict {
+      keep,
+      drop,
+      replace(string),
+   }
+
+   on-request: func(tag: u32, request: request, body: borrow<body>) -> request-verdict;
+   /// None hands the client the response with the handler's edits to `body`.
+   on-response: async func(
+      tag: u32,
+      request: request,
+      status: u16,
+      body: borrow<body>,
+   ) -> option<response>;
+}

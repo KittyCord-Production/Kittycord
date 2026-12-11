@@ -1,0 +1,12 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `native` grant. The user accepts it in a warning dialog first: until then `load`
+/// fails, and accepting reloads the plugin.
+interface native {
+   /// Downloads the library at `url` (https) unless a copy is saved, checks its SHA-256 against
+   /// `sha256`, loads it and runs its `sunbird_native_init`. Returns the library's id. See
+   /// `crates/runtime/src/native.rs` for what a library exports and receives.
+   load: async func(url: string, sha256: string) -> result<u32, string>;
+   /// Runs export `name` of library `library` with `arg`, and returns what it replied.
+   call: func(library: u32, name: string, arg: list<u8>) -> result<option<list<u8>>, string>;
+}

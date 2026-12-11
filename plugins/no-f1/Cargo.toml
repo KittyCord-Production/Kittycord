@@ -1,0 +1,11 @@
+[package]
+name              = "no-f1"
+version           = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+sunbird-sdk = { workspace = true }

@@ -1,0 +1,77 @@
+//! macOS-only patch sites: the webview stacking hCaptcha needs and the
+//! updater's relaunch script.
+
+use phoenix_hook::arm64::Insn;
+
+use crate::{
+   Found,
+   index::{
+      Index,
+      Native,
+      Op,
+   },
+   one,
+};
+
+/// The shell script Discord's updater runs to start Discord again once it has
+/// quit: it waits for the old pid, opens the app bundle and removes the old
+/// build.
+pub const RELAUNCH_SCRIPT: &[u8] =
+   br#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$1"; rm -rf "$2""#;
+
+pub fn relaunch_script(ix: &Index<'_>) -> Found<usize> {
+   one("relaunch script", &ix.text(RELAUNCH_SCRIPT))
+}
+
+/// `discord_desktop_platform::webview::pages_under_frame`.
+///
+/// Release builds ignore `LIBDISCORD_MAC_PAGES_OVER_FRAME`, so callers of the
+/// helper that logs `"webview: ordered under the window's frame"` gate it with
+/// `bl pages_under_frame; tbz w0, #0, ...`.
+pub fn pages_under_frame(ix: &Index<'_>) -> Found<usize> {
+   const LOOKBACK: usize = 8;
+
+   let helper = ix
+      .literal(b"webview: ordered under the window's frame")
+      .one("webview under-frame helper")?;
+   let mut found = Vec::new();
+   for site in ix.call_sites(helper.start) {
+      let Some(steps) = ix.function(site).map(|caller| caller.steps()) else {
+         continue;
+      };
+      let Some(call) = steps
+         .iter()
+         .position(|step| step.at == site && step.op == Op::Call(helper.start))
+      else {
+         continue;
+      };
+      let gate = steps[call.saturating_sub(LOOKBACK)..call]
+         .windows(2)
+         .rev()
+         .find_map(|pair| {
+            let Op::Call(target) = pair[0].op else {
+               return None;
+            };
+            let on_false = matches!(
+               pair[1].native,
+               Native::Arm64(
+                  Insn::Tbz {
+                     rt: 0,
+                     bit: 0,
+                     nonzero: false,
+                     ..
+                  } | Insn::Cbz {
+                     rt: 0,
+                     nonzero: false,
+                     ..
+                  }
+               )
+            );
+            (on_false && ix.func(target).is_ok()).then_some(target)
+         });
+      found.extend(gate);
+   }
+   found.sort_unstable();
+   found.dedup();
+   one("pages_under_frame", &found)
+}

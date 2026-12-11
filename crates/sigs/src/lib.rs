@@ -1,0 +1,197 @@
+//! Where Phoenix's gateway handlers live and how they are called.
+//!
+//! The event set is never compiled in.
+//! [`GatewayRegistry`](registry::GatewayRegistry) walks the target's registry
+//! at load time by event name, so a new Discord build brings its own events and
+//! needs no table entry. `cargo run -p sigscan -- libapp.so`
+//! dumps what it finds.
+
+use std::ffi::c_void;
+
+#[cfg(feature = "file")] pub mod file;
+pub mod index;
+#[cfg(desktop_locators)]
+pub mod layout;
+pub mod ios;
+pub mod locate;
+pub mod registry;
+
+/// What a locator found, or why this build does not match it.
+pub type Found<T> = Result<T, String>;
+
+/// A hash of the locators' and decoders' sources, so what a locator found on
+/// a build is only reused by the code that found it.
+pub const SOURCE: &str = env!("PHOENIX_SIGS_SOURCE");
+
+/// The only match, or how many there were.
+fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
+   match found {
+      [only] => Ok(*only),
+      _ => Err(format!("{what} matched {} times", found.len())),
+   }
+}
+
+/// The one distinct value in `found`, or how many there were.
+#[cfg(desktop_locators)]
+fn only<T: Copy + Ord>(mut found: Vec<T>, what: &str) -> Found<T> {
+   found.sort_unstable();
+   found.dedup();
+   one(what, &found)
+}
+
+/// `flag_override: Option<_>` in the store state, as the byte offsets of its
+/// tag and value.
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct StaffField {
+   pub tag:   usize,
+   pub value: usize,
+}
+
+/// Libraries that carry the gateway registry, Phoenix's and the stand-in's,
+/// in order of preference.
+///
+/// From 358207 Android's guest lives in `libapp.so`, which the still-loaded
+/// `liblibdiscord_wasm_host.so` opens.
+#[cfg(not(any(
+   target_os = "windows",
+   target_os = "ios",
+   target_os = "macos",
+   target_os = "linux"
+)))]
+pub const LIBRARIES: &[&str] = &["libapp.so", "liblibdiscord_wasm_host.so", "libstand_in.so"];
+#[cfg(target_os = "linux")]
+pub const LIBRARIES: &[&str] = &["discord-phoenix", "DiscordDevelopment", "libstand_in.so"];
+#[cfg(target_os = "ios")]
+pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
+#[cfg(target_os = "macos")]
+pub const LIBRARIES: &[&str] = &["Discord", "Discord Development", "libstand_in.dylib"];
+#[cfg(target_os = "windows")]
+pub const LIBRARIES: &[&str] = &["Discord.exe", "DiscordDevelopment.exe", "stand_in.dll"];
+
+/// Desktop Phoenix's executable names. Package 2.0.2 renamed build 2498's
+/// to the "Discord Development" ones.
+#[cfg(target_os = "linux")]
+pub const CLIENTS: &[&str] = &["discord-phoenix", "DiscordDevelopment"];
+#[cfg(target_os = "macos")]
+pub const CLIENTS: &[&str] = &["Discord", "Discord Development"];
+
+/// What macOS Phoenix sets when it re-execs itself to apply its malloc
+/// settings.
+///
+/// The re-exec keeps the pid, and the loader starts only in the image that has
+/// this, since the first one is replaced. `sigscan check` reports a build
+/// without it, where the loader would never start.
+pub const MACOS_REEXEC: &str = "DISCORD_DESKTOP_MALLOC_REEXEC";
+
+/// One of the malloc settings macOS Phoenix re-execs itself to apply.
+///
+/// Launch Services sets them all from its Info.plist's `LSEnvironment`, so an
+/// app started through `open` never re-execs or sets [`MACOS_REEXEC`].
+pub const MACOS_MALLOC: &str = "MallocNanoZone";
+
+/// Name of the plugin bundle the patcher stores next to the loader in the APK's
+/// native library directory, a JSON object of plugin name to source.
+///
+/// Wasm plugins sit under their name plus [`WASM_SUFFIX`], as base64.
+pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+
+pub const WASM_SUFFIX: &str = ".wasm";
+
+/// Offset of the handler pointer in a gateway registry entry `{name ptr, name
+/// len, handler}`.
+pub const GATEWAY_HANDLER_FIELD: usize = 2 * size_of::<usize>();
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RawStr {
+   pub ptr: *const u8,
+   pub len: usize,
+}
+
+/// Host fields after `name` and `data` that a handler reads and a synthetic
+/// event must carry. The arm32 handler reads only `name` and `data`.
+#[cfg(not(target_arch = "arm"))]
+pub const REST_WORDS: usize = 4;
+#[cfg(target_arch = "arm")]
+pub const REST_WORDS: usize = 0;
+
+/// Phoenix's gateway event, `name` and `data` are borrowed UTF-8 with `data`
+/// holding the raw dispatch JSON. `rest` is opaque and copied through
+/// unchanged.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GatewayEvent {
+   pub name: RawStr,
+   pub data: RawStr,
+   pub rest: [u64; REST_WORDS],
+}
+
+/// The Rust `Result` a handler returns through a hidden pointer.
+///
+/// It is 96 bytes on Desktop Phoenix (`Discord.exe`, Linux `discord-phoenix`,
+/// macOS `Discord`), 32 on mobile 64-bit and 16 on armeabi-v7a. Its first word
+/// is the `Ok` niche [`GatewayRegistry::ok_word`](registry::GatewayRegistry::ok_word)
+/// reads, which moves between builds.
+#[cfg(any(
+   target_os = "windows",
+   target_os = "macos",
+   target_os = "linux"
+))]
+pub const RESULT_WORDS: usize = 12;
+#[cfg(not(any(
+   target_os = "windows",
+   target_os = "macos",
+   target_os = "linux"
+)))]
+pub const RESULT_WORDS: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HandlerResult(pub [usize; RESULT_WORDS]);
+
+impl HandlerResult {
+   /// A success whose first word is `ok`.
+   #[must_use]
+   pub const fn ok(ok: usize) -> Self {
+      let mut words = [0; RESULT_WORDS];
+      words[0] = ok;
+      Self(words)
+   }
+
+   #[must_use]
+   pub const fn is(&self, ok: usize) -> bool {
+      self.0[0] == ok
+   }
+}
+
+/// A gateway registry handler, `handler(store, event, ctx)`.
+pub type GatewayHandler =
+   unsafe extern "C" fn(*mut c_void, *const GatewayEvent, *mut c_void) -> HandlerResult;
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn handler_result_abi_matches_target() {
+      #[cfg(any(
+         target_os = "windows",
+         target_os = "macos",
+         target_os = "linux"
+      ))]
+      assert_eq!(size_of::<HandlerResult>(), 96);
+      #[cfg(all(
+         target_pointer_width = "64",
+         not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+         ))
+      ))]
+      assert_eq!(size_of::<HandlerResult>(), 32);
+      #[cfg(target_arch = "arm")]
+      assert_eq!(size_of::<HandlerResult>(), 16);
+   }
+}

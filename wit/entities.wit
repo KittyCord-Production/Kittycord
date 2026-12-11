@@ -1,0 +1,159 @@
+package sunbird:plugin@0.1.0;
+
+/// Discord's objects inside a payload the host parsed once. Getters read the host's copy, setters
+/// change it, and every field a plugin never names passes through as Discord sent it.
+///
+/// Setters work while the handler that got the object runs, on a payload that can still change: a
+/// rewrite, an intercepted request, or an intercepted response. Elsewhere they return `read-only`.
+interface entities {
+   use types.{snowflake};
+   use json.{value};
+
+   enum edit-error {
+      read-only,
+      /// The handler that got the object has returned.
+      too-late,
+   }
+
+   /// Discord's message flags, resources/message#message-flags. Setting them keeps the bits
+   /// Discord added that have no name here.
+   flags message-flags {
+      crossposted,
+      is-crosspost,
+      suppress-embeds,
+      source-message-deleted,
+      urgent,
+      has-thread,
+      ephemeral,
+      loading,
+      failed-to-mention-some-roles-in-thread,
+      guild-feed-hidden,
+      should-show-link-not-discord-warning,
+      suppress-notifications,
+      is-voice-message,
+      has-snapshot,
+      is-components-v2,
+      sent-by-social-layer-integration,
+      hidden-suspended-user,
+      is-first-booster,
+      is-guild-official,
+   }
+
+   /// Discord's attachment flags, resources/message#attachment-flags.
+   flags attachment-flags {
+      is-clip,
+      is-thumbnail,
+      is-remix,
+      is-spoiler,
+      contains-explicit-media,
+      is-animated,
+      contains-gore-content,
+      contains-self-harm-content,
+   }
+
+   resource user {
+      id: func() -> option<snowflake>;
+      username: func() -> option<string>;
+      bot: func() -> bool;
+   }
+
+   resource channel {
+      id: func() -> option<snowflake>;
+      nsfw: func() -> bool;
+   }
+
+   /// An embed's image, video or thumbnail.
+   resource media {
+      url: func() -> option<string>;
+      proxy-url: func() -> option<string>;
+   }
+
+   resource embed {
+      /// Discord's `type`, like `rich`, `image`, `video`, `gifv` or `article`.
+      kind: func() -> option<string>;
+      url: func() -> option<string>;
+      title: func() -> option<string>;
+      set-title: func(title: string) -> result<_, edit-error>;
+      image: func() -> option<media>;
+      video: func() -> option<media>;
+      thumbnail: func() -> option<media>;
+      /// Points the existing thumbnail's `url` and `proxy-url` at `url`. False when the embed has
+      /// no thumbnail.
+      set-thumbnail: func(url: string) -> result<bool, edit-error>;
+   }
+
+   resource attachment {
+      id: func() -> option<snowflake>;
+      filename: func() -> option<string>;
+      set-filename: func(name: string) -> result<_, edit-error>;
+      /// The name the upload was stored under, on an attachment a sent message refers to.
+      uploaded-filename: func() -> option<string>;
+      title: func() -> option<string>;
+      clear-title: func() -> result<_, edit-error>;
+      content-type: func() -> option<string>;
+      url: func() -> option<string>;
+      proxy-url: func() -> option<string>;
+      %flags: func() -> attachment-flags;
+      set-flags: func(value: attachment-flags) -> result<_, edit-error>;
+   }
+
+   enum sticker-format {
+      png,
+      apng,
+      lottie,
+      gif,
+   }
+
+   record sticker-item {
+      id: snowflake,
+      name: string,
+      format: sticker-format,
+   }
+
+   resource message {
+      id: func() -> option<snowflake>;
+      channel: func() -> option<snowflake>;
+      guild: func() -> option<snowflake>;
+      author: func() -> option<user>;
+      content: func() -> option<string>;
+      set-content: func(text: string) -> result<_, edit-error>;
+      %flags: func() -> message-flags;
+      set-flags: func(value: message-flags) -> result<_, edit-error>;
+      /// Discord's number for `value`, keeping the bits this message has that `message-flags`
+      /// doesn't name, since an edit request must send every flag the message already has.
+      encode-flags: func(value: message-flags) -> u64;
+      nonce: func() -> option<string>;
+      embeds: func() -> list<embed>;
+      /// Drops the embeds at `indices` of `embeds`.
+      remove-embeds: func(indices: list<u32>) -> result<_, edit-error>;
+      sticker-items: func() -> list<sticker-item>;
+      set-sticker-items: func(items: list<sticker-item>) -> result<_, edit-error>;
+      attachments: func() -> list<attachment>;
+      /// The message this one replies to, as Discord embeds it.
+      referenced: func() -> option<message>;
+      /// Forwarded messages.
+      snapshots: func() -> list<message>;
+      /// The id of the message this one replies to, from `message_reference`.
+      reply-to: func() -> option<snowflake>;
+      /// `allowed_mentions.replied_user`, which Discord takes as true when unset.
+      reply-ping: func() -> bool;
+      set-reply-ping: func(ping: bool) -> result<_, edit-error>;
+      /// A writable copy of this message that outlives the handler, for `rewrite.enqueue-update`.
+      detach: func() -> result<message, edit-error>;
+      /// The message as Discord's JSON, for fields the typed views miss.
+      json: func() -> value;
+   }
+
+   /// A request or response body.
+   resource body {
+      /// The message the body is, or each message in a list, in search results' nested lists
+      /// (each tab's, for `search/tabs`), or in pins' `items`.
+      messages: func() -> list<message>;
+      /// The files of an upload request, `POST /channels/{id}/attachments`.
+      uploads: func() -> list<attachment>;
+      /// The body as sent, for shapes the typed views miss. None when it is not UTF-8.
+      text: func() -> option<string>;
+      /// None when the body is not JSON.
+      json: func() -> option<value>;
+   }
+}

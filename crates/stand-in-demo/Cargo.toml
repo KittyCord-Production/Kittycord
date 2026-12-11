@@ -1,0 +1,15 @@
+[package]
+name = "stand-in-demo"
+description = "End-to-end check: load the stand-in, inject the loader, dispatch gateway frames"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+misstep = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

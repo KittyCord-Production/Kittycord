@@ -1,0 +1,65 @@
+package sunbird:plugin@0.1.0;
+
+interface types {
+   type snowflake = u64;
+   /// 0xRRGGBB.
+   type rgb = u32;
+
+   variant icon {
+      /// A Mana icon by its name in the running build, like `PanelOpen`.
+      mana(string),
+      svg(string),
+      url(string),
+   }
+
+   record place {
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+   }
+
+   enum platform { android, ios, windows, linux, macos }
+}
+
+interface host {
+   use types.{platform, snowflake};
+
+   running-on: func() -> platform;
+   sunbird-version: func() -> string;
+   current-user: func() -> option<snowflake>;
+   /// Milliseconds since the Unix epoch.
+   now: func() -> u64;
+   /// Seconds east of UTC that the device's local time is at `at`, in
+   /// milliseconds since the Unix epoch, so daylight saving time is counted.
+   local-offset: func(at: u64) -> option<s32>;
+   /// At most an hour.
+   sleep: async func(ms: u32);
+   /// Calls the plugin's `lifecycle.deferred(tag, id)` once the current call
+   /// returns, so a sync handler like `render` can start async work.
+   defer: func(tag: u32, id: snowflake);
+}
+
+/// Exported by a plugin that follows account switches.
+interface account-handler {
+   use types.{snowflake};
+
+   /// Another signed-in account came to the front, `user`. Desktop keeps every signed-in account
+   /// connected and a switch only changes which one is shown, so no READY marks it. By now
+   /// `host.current-user` names `user` and Discord requests go out as it. Only Desktop tells.
+   switched: async func(user: snowflake);
+}
+
+interface log {
+   enum level { debug, info, warn, error }
+
+   write: func(level: level, text: string);
+}
+
+/// Values are JSON text, the same file the plugin's JS version kept.
+interface storage {
+   enum storage-error { bad-json, disk }
+
+   get: func(key: string) -> option<string>;
+   set: func(key: string, json: string) -> result<_, storage-error>;
+   delete: func(key: string);
+   keys: func() -> list<string>;
+}

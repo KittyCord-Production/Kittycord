@@ -1,0 +1,226 @@
+package sunbird:plugin@0.1.0;
+
+interface commands {
+   use types.{icon, snowflake};
+
+   enum command-error { not-on-this-platform, taken }
+
+   /// Why `declare` refused a command.
+   variant declare-error {
+      not-on-this-platform,
+      taken,
+      /// A parameter Discord would refuse, and why.
+      invalid-parameter(string),
+   }
+
+   enum parameter-kind { text, integer, number, boolean, user, channel, role }
+
+   /// One value a command takes. Desktop lists it as an option in Discord's command UI; mobile
+   /// reads it from the words typed after `/name`, the last `text` parameter taking the rest.
+   record parameter {
+      /// Lowercase, without spaces, at most 32 characters.
+      name: string,
+      description: string,
+      kind: parameter-kind,
+      /// Required parameters come before optional ones.
+      required: bool,
+   }
+
+   variant value {
+      text(string),
+      integer(s64),
+      number(f64),
+      boolean(bool),
+      user(snowflake),
+      channel(snowflake),
+      role(snowflake),
+   }
+
+   /// A parameter's value, in declared order. Optional parameters left out are missing.
+   record argument {
+      name: string,
+      value: value,
+   }
+
+   variant outcome {
+      none,
+      /// Shown only to the user.
+      reply(string),
+      /// Sent as the user, with the same link checks as any rewrite.
+      send(string),
+   }
+
+   /// One value `suggestions-handler.suggest` offers for a parameter.
+   record suggestion {
+      /// What the list shows.
+      label: string,
+      /// What the parameter takes when it is picked.
+      value: string,
+   }
+
+   resource command {
+      /// Has Discord ask `suggestions-handler.suggest` for values of the text parameter
+      /// `parameter` while it is typed. Desktop lists them over the chat bar; mobile has no
+      /// list and runs the command with what was typed. Call it right after `declare`, before
+      /// Discord fetches its command list.
+      suggest: func(parameter: string) -> result<_, string>;
+   }
+
+   /// A command taking no parameters, run through `commands-handler.run` with whatever was typed
+   /// after `/name`. Dropping the handle unregisters it.
+   register: func(tag: u32, name: string, description: string, icon: option<icon>) -> result<command, command-error>;
+   /// A command taking `parameters`, run through `arguments-handler.run` with their values when
+   /// the plugin exports it, else through `invocations-handler.run`, else through
+   /// `commands-handler.run` with the values as one line. Dropping the handle unregisters it.
+   declare: func(tag: u32, name: string, description: string, icon: option<icon>, parameters: list<parameter>) -> result<command, declare-error>;
+
+   /// What a `command-option` takes: `parameter-kind`, and users or roles and files.
+   enum option-kind { text, integer, number, boolean, user, channel, role, mentionable, attachment }
+
+   variant choice-value {
+      text(string),
+      integer(s64),
+      /// Also what an `integer` choice gives a `number` option.
+      number(f64),
+   }
+
+   /// A fixed value an option offers, listed by `name`.
+   record choice {
+      name: string,
+      value: choice-value,
+   }
+
+   /// One value a command takes, as `parameter` with everything Discord's options have. Desktop
+   /// lists it in Discord's command UI; mobile reads it from the words typed after the command,
+   /// a choice by its name or value.
+   record command-option {
+      /// Lowercase, without spaces, at most 32 characters.
+      name: string,
+      description: string,
+      kind: option-kind,
+      /// Required options come before optional ones.
+      required: bool,
+      /// The only values a text, integer or number option takes, at most 25.
+      choices: list<choice>,
+      /// Bounds on an integer or number option.
+      min-value: option<f64>,
+      max-value: option<f64>,
+      /// Bounds on a text option's length, in characters.
+      min-length: option<u32>,
+      max-length: option<u32>,
+      /// The channel types a channel option takes, any when empty, as Discord numbers them
+      /// (0 text, 2 voice, 4 category, 5 announcement, ...).
+      channel-types: list<u16>,
+      /// Asks `option-suggestions-handler.suggest` for values while it is typed, which desktop
+      /// lists as its choices. Only text options without choices take it.
+      autocomplete: bool,
+   }
+
+   /// A subcommand, run by its name typed or picked after the command's (and its group's).
+   record subcommand {
+      name: string,
+      description: string,
+      options: list<command-option>,
+   }
+
+   /// Subcommands under one name, like `/notes config show`. Groups hold no groups.
+   record subcommand-group {
+      name: string,
+      description: string,
+      subcommands: list<subcommand>,
+   }
+
+   variant branch {
+      subcommand(subcommand),
+      group(subcommand-group),
+   }
+
+   /// What a command declared with `declare-command` takes.
+   variant command-shape {
+      options(list<command-option>),
+      /// 1 to 25 subcommands and groups, in the order Discord lists them.
+      subcommands(list<branch>),
+   }
+
+   /// A file an option was given. Desktop asks for it with a file picker once the command runs,
+   /// and nothing is uploaded.
+   record file {
+      filename: string,
+      content-type: string,
+      bytes: list<u8>,
+   }
+
+   variant option-value {
+      text(string),
+      integer(s64),
+      number(f64),
+      boolean(bool),
+      user(snowflake),
+      channel(snowflake),
+      role(snowflake),
+      /// A user's or a role's id.
+      mentionable(snowflake),
+      attachment(file),
+   }
+
+   /// An option's value. Optional options left out are missing.
+   record option-argument {
+      name: string,
+      value: option-value,
+   }
+
+   /// How a command declared with `declare-command` was run.
+   record invocation {
+      /// The subcommand's name after its group's, empty for a command without subcommands.
+      path: list<string>,
+      /// The options' values, in declared order.
+      arguments: list<option-argument>,
+   }
+
+   /// A command taking `shape`, run through `invocations-handler.run` when the plugin exports
+   /// it. Without it a command without subcommands runs through `arguments-handler.run`,
+   /// mentionables as users and files as their names, and else, like a command with
+   /// subcommands, through `commands-handler.run` with the path and values as one line.
+   /// Dropping the handle unregisters it.
+   declare-command: func(tag: u32, name: string, description: string, icon: option<icon>, shape: command-shape) -> result<command, declare-error>;
+}
+
+interface commands-handler {
+   use types.{place};
+   use commands.{outcome};
+
+   run: async func(tag: u32, args: string, place: place) -> outcome;
+}
+
+interface arguments-handler {
+   use types.{place};
+   use commands.{argument, outcome};
+
+   run: async func(tag: u32, arguments: list<argument>, place: place) -> outcome;
+}
+
+interface suggestions-handler {
+   use types.{place};
+   use commands.{argument, suggestion};
+
+   /// Values for `parameter` of the command `tag` names, while `typed` is in it and the other
+   /// parameters hold `arguments`. Discord lists the first 25.
+   suggest: async func(tag: u32, parameter: string, typed: string, arguments: list<argument>, place: place) -> list<suggestion>;
+}
+
+interface invocations-handler {
+   use types.{place};
+   use commands.{invocation, outcome};
+
+   run: async func(tag: u32, invocation: invocation, place: place) -> outcome;
+}
+
+interface option-suggestions-handler {
+   use types.{place};
+   use commands.{invocation, suggestion};
+
+   /// Values for the option `option-name` of the command `tag` names, marked `autocomplete`, while
+   /// `typed` is in it. `invocation` holds the subcommand's path and the other options' values.
+   /// Discord lists the first 25.
+   suggest: async func(tag: u32, invocation: invocation, option-name: string, typed: string, place: place) -> list<suggestion>;
+}

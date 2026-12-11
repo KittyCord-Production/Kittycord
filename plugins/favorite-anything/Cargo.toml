@@ -1,0 +1,11 @@
+[package]
+name              = "favorite-anything"
+version           = "0.4.2"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+sunbird-sdk = { workspace = true }

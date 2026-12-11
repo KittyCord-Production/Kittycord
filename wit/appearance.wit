@@ -1,0 +1,44 @@
+package sunbird:plugin@0.1.0;
+
+/// Discord's colors and fonts. Desktop has themes and fonts, phones replace the default face.
+interface appearance {
+   variant look-error {
+      not-on-this-platform,
+      failed(string),
+   }
+
+   /// A `.theme.css` or `.theme.json` file in the themes folder.
+   record theme {
+      /// What `apply-theme` takes.
+      file: string,
+      name: string,
+      description: option<string>,
+      author: option<string>,
+   }
+
+   /// What a phone draws in place of gg sans.
+   enum face {
+      discord,
+      system,
+      imported,
+   }
+
+   /// Colors or fonts a plugin set. Dropping it brings Discord's back, unless something newer
+   /// replaced them first.
+   resource look;
+
+   themes: func() -> result<list<theme>, look-error>;
+   /// Saved, so it comes back when Discord starts.
+   apply-theme: func(file: string) -> result<look, look-error>;
+   theme-css: func(css: string) -> result<look, look-error>;
+   open-themes-folder: func() -> result<_, look-error>;
+   /// Installed font families.
+   fonts: func() -> result<list<string>, look-error>;
+   /// An empty name keeps Discord's font for that slot.
+   set-fonts: func(main: string, mono: string) -> result<look, look-error>;
+   /// Asks the user for a TTF or OTF file. False when they cancel.
+   import-font: async func() -> result<bool, look-error>;
+   /// Text already on screen keeps its face until Discord restarts.
+   set-face: async func(face: face) -> result<_, look-error>;
+   restart: func() -> result<_, look-error>;
+}

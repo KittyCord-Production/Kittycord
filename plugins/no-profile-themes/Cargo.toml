@@ -1,0 +1,11 @@
+[package]
+name              = "no-profile-themes"
+version           = "0.3.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+sunbird-sdk = { workspace = true }

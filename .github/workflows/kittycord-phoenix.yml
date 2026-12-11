@@ -1,0 +1,108 @@
+name: Kittycord Phoenix
+
+on:
+    push:
+        branches: [phoenix]
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: kittycord-phoenix
+    cancel-in-progress: false
+
+defaults:
+    run:
+        shell: bash
+
+env:
+    TAG: phoenix-beta
+    RUST: 1.100.1
+    BINARYEN_VERSION: 134.a
+    BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+    windows:
+        name: Build Windows loader and launcher
+        runs-on: windows-2025
+        env:
+            RUSTFLAGS: -C target-feature=+crt-static
+        steps:
+            - uses: actions/checkout@v4
+
+            - run: rustup toolchain install "$RUST-x86_64-pc-windows-msvc" --profile minimal
+
+            - run: cargo "+$RUST-x86_64-pc-windows-msvc" build --locked --release -p phoenix-loader -p phoenix-inject
+
+            - run: |
+                  mkdir out
+                  cp target/release/phoenix.dll out/phoenix-windows-x86_64.dll
+                  cp target/release/phoenix-inject.exe out/kittycord-phoenix-windows-x86_64.exe
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: native
+                  path: out
+                  if-no-files-found: error
+
+    publish:
+        name: Bundle plugins and publish
+        needs: windows
+        runs-on: ubuntu-24.04
+        env:
+            GH_TOKEN: ${{ github.token }}
+            GH_REPO: ${{ github.repository }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: native
+                  path: web/plugins
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+
+            - run: npm install --no-save --no-package-lock esbuild@0.25.12
+
+            - run: |
+                  tarball="binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz"
+                  curl -fsSLo "$RUNNER_TEMP/$tarball" "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/$tarball"
+                  echo "$BINARYEN_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c --strict
+                  mkdir "$RUNNER_TEMP/binaryen"
+                  tar xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+                  echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+
+            - run: rustup toolchain install "$RUST" --profile minimal && (cd plugins && rustup toolchain install)
+
+            - run: echo '[]' > web/external.json
+
+            - name: Bundle plugins
+              env:
+                  ESBUILD: node_modules/.bin/esbuild
+                  RUSTUP_TOOLCHAIN: ${{ env.RUST }}
+              run: node web/tools/bundle-plugins.ts
+
+            - name: Assemble release files
+              run: |
+                  test -f web/version.json
+                  mkdir dist
+                  cp web/plugins/phoenix-windows-x86_64.dll web/plugins/kittycord-phoenix-windows-x86_64.exe dist/
+                  cp themes/*.theme.css dist/
+                  jq 'del(.android)' web/discord.json > dist/discord.json
+                  jq 'map(select(.name != "global-badges"))' web/plugins/index.json > dist/index.json
+                  jq 'del(.plugins["global-badges"], .wasm_plugins["global-badges"])' web/version.json > dist/version.json
+                  jq -r '.[] | "\(.name).\(.format // "js")"' dist/index.json | while IFS= read -r f; do cp "web/plugins/$f" dist/; done
+                  loader=$(jq -r .loader dist/version.json)
+                  grep -qaF "phoenix-version:$loader;" dist/phoenix-windows-x86_64.dll
+                  test ! -e dist/global-badges.wasm
+                  ! grep -laE 'sunbird\.tools|sunbird-tools/|HuJbSbZctZ|badges\.equicord' dist/*
+
+            - name: Publish
+              run: |
+                  gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "Kittycord Phoenix (Beta)" --notes "Kittycord for the new Discord desktop app. Early beta." --prerelease --latest=false --target "$GITHUB_SHA"
+                  gh release upload "$TAG" --clobber dist/*
+                  gh release edit "$TAG" --prerelease --latest=false

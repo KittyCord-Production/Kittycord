@@ -1,0 +1,9 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = [ "-Cpanic=immediate-abort", "-Zunstable-options" ]
+
+[unstable]
+build-std = [ "panic_abort", "std" ]
+build-std-features = [ "optimize_for_size" ]

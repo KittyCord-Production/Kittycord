@@ -1,0 +1,12 @@
+[package]
+name              = "voice-indicator"
+version           = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+base64      = { version = "0.23", default-features = false, features = [ "alloc" ] }
+sunbird-sdk = { workspace = true }

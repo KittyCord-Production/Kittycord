@@ -1,0 +1,17 @@
+[package]
+name              = "plugin-pack"
+description       = "Builds a Rust plugin crate into the wasm component Sunbird loads"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+misstep       = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+wasmparser    = { workspace = true }
+wit-component = { workspace = true }
+wit-parser    = { workspace = true }
+
+[lints]
+workspace = true

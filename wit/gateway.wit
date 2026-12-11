@@ -1,0 +1,132 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `gateway` grant.
+interface gateway {
+   use types.{snowflake};
+   use entities.{channel, message};
+   use json.{value};
+
+   record filter {
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      author: option<snowflake>,
+   }
+
+   enum gateway-error {
+      not-in-this-build,
+      bad-json,
+      too-late,
+      /// It would point Discord at a host the plugin has no grant for.
+      refused,
+   }
+
+   /// Parsed once by the host and shared by every plugin it reaches.
+   resource payload {
+      /// The event's dispatch name, like `MESSAGE_CREATE`.
+      event: func() -> string;
+      id: func() -> option<snowflake>;
+      channel: func() -> option<snowflake>;
+      guild: func() -> option<snowflake>;
+      author: func() -> option<snowflake>;
+      content: func() -> option<string>;
+      /// The message a message event carries.
+      message: func() -> option<message>;
+      /// The channels the event carries: a channel event's own, a guild's, and READY's guilds' and
+      /// private channels.
+      channels: func() -> list<channel>;
+      json: func() -> value;
+   }
+
+   resource subscription;
+
+   /// Runs after Discord's handler. `event` is a dispatch name, like `MESSAGE_CREATE`, which the
+   /// SDK's `Event` names. Names stay strings so a new one never changes this interface, and a
+   /// name the running build's registry lacks is `not-in-this-build`.
+   subscribe: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
+}
+
+/// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.
+interface stores {
+   use types.{snowflake};
+   use entities.{message};
+
+   variant cell {
+      null,
+      integer(s64),
+      real(f64),
+      text(string),
+      blob(list<u8>),
+   }
+
+   record rows {
+      columns: list<string>,
+      /// Each row's cells, in `columns` order.
+      rows: list<list<cell>>,
+   }
+
+   /// `args` bind to `?` as text.
+   sql: async func(query: string, args: list<string>) -> result<rows, string>;
+   /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
+   /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
+   find-message: async func(id: snowflake) -> option<message>;
+}
+
+interface gateway-handler {
+   use gateway.{payload};
+
+   on-event: async func(tag: u32, payload: borrow<payload>);
+}
+
+/// Needs the `rewrite` grant.
+interface rewrite {
+   use gateway.{filter, gateway-error, payload, subscription};
+   use entities.{message};
+
+   /// Runs before Discord's handler, for `event` by dispatch name as in `gateway.subscribe`.
+   intercept: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
+   /// Only during `rewrite-handler.on-event`, else `too-late`.
+   set-content: func(payload: borrow<payload>, text: string) -> result<_, gateway-error>;
+   set-raw-json: func(payload: borrow<payload>, json: string) -> result<_, gateway-error>;
+   /// Feeds Discord's handler a payload no plugin sees, before its next event.
+   enqueue: func(event: string, json: string) -> result<_, gateway-error>;
+   /// Feeds Discord's handler a MESSAGE_UPDATE carrying `message` as it is now, edits included.
+   enqueue-update: func(message: borrow<message>) -> result<_, gateway-error>;
+}
+
+interface rewrite-handler {
+   use gateway.{payload};
+
+   enum verdict { keep, drop }
+
+   on-event: func(tag: u32, payload: borrow<payload>) -> verdict;
+}
+
+/// Needs the `gateway-send` grant. Only Desktop runs these hooks; on phones `intercept` succeeds
+/// and the handler is never called.
+interface gateway-send {
+   enum send-error {
+      /// Identify (2) and Resume (6) carry the session's credentials and are never hooked.
+      refused,
+   }
+
+   /// Unhooks when dropped.
+   resource send-hook;
+
+   /// Hands each frame the client sends with opcode `op` to `gateway-send-handler.on-send`
+   /// before it goes out, after the `phoenix.gateway.onSend` hooks of JS plugins. A plugin whose
+   /// store stays busy for 20 ms, that runs past 100 ms of CPU, or that traps, lets the frame go
+   /// out as the hooks before it left it.
+   intercept: func(tag: u32, op: u32) -> result<send-hook, send-error>;
+}
+
+interface gateway-send-handler {
+   variant verdict {
+      keep,
+      /// The frame's new `d`, as JSON. A value that is not JSON keeps the frame.
+      replace(string),
+      drop,
+   }
+
+   /// `d` is the frame's `d` as JSON, as the hooks before this one left it.
+   on-send: func(tag: u32, op: u32, d: string) -> verdict;
+}

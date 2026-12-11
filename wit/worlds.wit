@@ -1,0 +1,90 @@
+package sunbird:plugin@0.1.0;
+
+interface lifecycle {
+   use types.{snowflake};
+
+   init: async func() -> result<_, string>;
+   /// What `host.defer` asked for.
+   deferred: async func(tag: u32, id: snowflake);
+}
+
+/// Every plugin. A plugin adds a grant by including its world, so its imports are its grants.
+world base {
+   import host;
+   import log;
+   import storage;
+   import settings;
+   import ui;
+   import tweaks;
+   import appearance;
+   import commands;
+   import regex;
+   import json;
+   export lifecycle;
+}
+
+world with-gateway {
+   import gateway;
+   import stores;
+}
+
+world with-rewrite {
+   include with-gateway;
+   import rewrite;
+}
+
+world with-discord-read {
+   import discord;
+   // The `discord-handler` export takes an `entities.body`, so a plugin without the gateway
+   // grant still needs entities to build.
+   import entities;
+}
+
+world with-discord-write {
+   include with-discord-read;
+   import discord-write;
+}
+
+world with-http {
+   import http;
+}
+
+world with-messages {
+   import messages;
+}
+
+world with-native {
+   import native;
+}
+
+world with-gateway-send {
+   import gateway-send;
+}
+
+/// Everything a plugin can import or export. A plugin's own world exports only the handlers it
+/// implements; the host takes each one but `lifecycle` as optional.
+world plugin {
+   include base;
+   include with-rewrite;
+   include with-discord-write;
+   include with-http;
+   include with-messages;
+   include with-native;
+   include with-gateway-send;
+   export settings-handler;
+   export ui-handler;
+   export menu-handler;
+   export commands-handler;
+   export arguments-handler;
+   export suggestions-handler;
+   export invocations-handler;
+   export option-suggestions-handler;
+   export gateway-handler;
+   export rewrite-handler;
+   export discord-handler;
+   export discord-write-handler;
+   export messages-handler;
+   export gif-handler;
+   export account-handler;
+   export gateway-send-handler;
+}

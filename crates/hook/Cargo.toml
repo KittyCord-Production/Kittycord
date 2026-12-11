@@ -1,0 +1,22 @@
+[package]
+name              = "phoenix-hook"
+description       = "Inline hooks plus a byte-pattern scanner over loaded images"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+flub   = { workspace = true }
+memchr = { workspace = true }
+
+[target.'cfg(any(target_arch = "x86_64", target_os = "macos", all(any(target_os = "linux", windows), target_arch = "aarch64")))'.dependencies]
+iced-x86 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(any(all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm")), all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos", windows)), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", windows))))'.dependencies]
+sunhook-sys = { workspace = true }
+
+[lints]
+workspace = true
