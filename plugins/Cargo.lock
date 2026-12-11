@@ -180,6 +180,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fake-nitro"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "fake-voice"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "favorite-anything"
 version = "0.4.2"
 dependencies = [
@@ -864,6 +878,13 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "unsuppress-embeds"
 version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "user-tags"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
