@@ -6,6 +6,7 @@ use std::{
    },
 };
 
+use exports::sunbird::plugin::rewrite_handler::Verdict;
 use sunbird::plugin::{
    gateway::{
       Filter,
@@ -26,6 +27,7 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   rewrite::intercept,
    stores::{
       Cell,
       sql,
@@ -234,6 +236,42 @@ async fn guild_of(channel: u64) -> Option<u64> {
       .ok()
 }
 
+fn cell_id(cell: Option<&Cell>) -> Option<u64> {
+   match cell? {
+      Cell::Integer(value) => u64::try_from(*value).ok(),
+      Cell::Text(text) => text.parse().ok(),
+      _ => None,
+   }
+}
+
+async fn all_servers() -> HashMap<u64, Server> {
+   let mut servers = HashMap::new();
+   let Ok(rows) = sql(
+      "SELECT g.k, json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'),        json_extract(r.value, '$.id'), json_extract(r.value, '$.permissions') FROM guilds g,        json_each(CAST(g.v AS TEXT), '$.roles') r"
+         .to_owned(),
+      Vec::new(),
+   )
+   .await
+   else {
+      return servers;
+   };
+   for row in &rows.rows {
+      let Some(guild) = cell_id(row.first()) else {
+         continue;
+      };
+      let server = servers.entry(guild).or_insert_with(|| {
+         Server {
+            owner: cell_id(row.get(1)),
+            roles: HashMap::new(),
+         }
+      });
+      if let (Some(role), Some(permissions)) = (cell_id(row.get(2)), cell_id(row.get(3))) {
+         server.roles.insert(role, permissions);
+      }
+   }
+   servers
+}
+
 async fn server(guild: u64) -> Option<Server> {
    let json = row("guilds", pad(guild)).await?;
    let owner = json
@@ -316,12 +354,21 @@ fn listed_members(json: &Value) -> Vec<Value> {
       .collect()
 }
 
-async fn read_list(guild: u64, json: &Value) {
+fn read_list(guild: u64, json: &Value) {
    let members = listed_members(json);
-   if members.is_empty() || load_server(guild).await.is_none() {
-      return;
-   }
+   let synced = json
+      .get("ops")
+      .filter(|ops| ops.kind() == Kind::Array)
+      .is_some_and(|ops| {
+         ops.items()
+            .iter()
+            .any(|op| op.get("op").and_then(|op| op.text()).as_deref() == Some("SYNC"))
+      });
    STATE.with_borrow_mut(|state| {
+      if synced && state.guild != Some(guild) {
+         state.guild = Some(guild);
+         state.invalidate(None);
+      }
       let Some(server) = state.servers.get(&guild) else {
          return;
       };
@@ -336,7 +383,12 @@ async fn read_list(guild: u64, json: &Value) {
          state.tags.clear();
       }
       for (user, role) in found {
-         if state.tags.insert((guild, user), role) != Some(role) && state.guild == Some(guild) {
+         if state
+            .tags
+            .insert((guild, user), role)
+            .is_some_and(|old| old != role)
+            && state.guild == Some(guild)
+         {
             state.invalidate(Some(user));
          }
       }
@@ -367,7 +419,7 @@ struct UserTags;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
+   grants: [gateway, rewrite],
    description: "Shows a crown for the owner and a shield for admins and mods next to names in the server you have open",
    version: "0.1.0",
    author: "Kittycord",
@@ -385,17 +437,23 @@ impl Plugin for UserTags {
       for (hook, event) in [
          (Hook::Member, Event::GuildMemberUpdate.name()),
          (Hook::Guild, Event::GuildCreate.name()),
-         (Hook::List, "GUILD_MEMBER_LIST_UPDATE"),
-         (Hook::List, "GUILD_MEMBERS_CHUNK"),
       ] {
          match subscribe(hook.into(), event, all) {
             Ok(subscription) => hooks.push(subscription),
             Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
          }
       }
+      for event in ["GUILD_MEMBER_LIST_UPDATE", "GUILD_MEMBERS_CHUNK"] {
+         match intercept(Hook::List.into(), event, all) {
+            Ok(subscription) => hooks.push(subscription),
+            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
+         }
+      }
+      let servers = all_servers().await;
       let options = Options::load();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
+         state.servers = servers;
          state.apply(&options);
       });
       defer(Hook::Watch.into(), 0);
@@ -411,16 +469,17 @@ impl Plugin for UserTags {
       else {
          return;
       };
-      if tag == Hook::List {
-         read_list(guild, &json).await;
+      if tag == Hook::Guild {
+         STATE.with_borrow_mut(|state| {
+            state.servers.remove(&guild);
+            state.tags.retain(|(server, _), _| *server != guild);
+         });
+         load_server(guild).await;
+         STATE.with_borrow(|state| state.invalidate(None));
          return;
       }
       STATE.with_borrow_mut(|state| {
-         if tag == Hook::Guild {
-            state.servers.remove(&guild);
-            state.tags.retain(|(server, _), _| *server != guild);
-            state.invalidate(None);
-         } else if let Some(user) = json
+         if let Some(user) = json
             .get("user")
             .and_then(|user| user.get("id"))
             .and_then(|id| id.unsigned())
@@ -429,6 +488,14 @@ impl Plugin for UserTags {
             state.invalidate(Some(user));
          }
       });
+   }
+
+   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+      let json = payload.json();
+      if let Some(guild) = json.get("guild_id").and_then(|id| id.unsigned()) {
+         read_list(guild, &json);
+      }
+      Verdict::Keep
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {

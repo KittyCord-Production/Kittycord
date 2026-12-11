@@ -8,11 +8,12 @@ use std::{
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
+   discord::get,
    entities::Message,
    host::{
-      current_user,
       defer,
       now,
+      sleep,
    },
    json::Value,
    log::{
@@ -30,11 +31,11 @@ use sunbird::plugin::{
    },
    ui::{
       Align,
-      Button,
-      ButtonStyle,
       Choice,
       Component,
       Decorator,
+      Dialog,
+      DialogSize,
       MenuAction,
       MenuTarget,
       MessageAction,
@@ -42,6 +43,9 @@ use sunbird::plugin::{
       Node,
       Piece,
       Rendered,
+      Scroll,
+      Select,
+      SelectEntry,
       Space,
       Stack,
       Text,
@@ -49,9 +53,8 @@ use sunbird::plugin::{
       add_menu_action,
       add_message_action,
       add_profile_section,
-      copy,
       current_place,
-      open_page,
+      open_dialog,
       toast,
    },
 };
@@ -59,15 +62,16 @@ use sunbird::plugin::{
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Page,
-   Copy,
    Section,
+   Entry,
+   Dialog,
+   Watch,
 }
 
 const EVERYONE: &str = "@everyone";
 const ADMINISTRATOR: u32 = 3;
 const VIEW_CHANNEL: u32 = 10;
 const READ_MESSAGE_HISTORY: u32 = 16;
-const THREADS: [u32; 3] = [10, 11, 12];
 
 const GROUPS: [(&str, &[(u32, &str)]); 3] = [
    ("General", &[
@@ -130,14 +134,6 @@ const GROUPS: [(&str, &[(u32, &str)]); 3] = [
    ]),
 ];
 
-fn name_of(bit: u32) -> Option<&'static str> {
-   GROUPS
-      .iter()
-      .flat_map(|(_, perms)| perms.iter())
-      .find(|(key, _)| *key == bit)
-      .map(|(_, name)| *name)
-}
-
 #[derive(Clone, Default)]
 struct Role {
    id:          u64,
@@ -150,31 +146,20 @@ struct Role {
 struct Granted {
    value:  u64,
    source: HashMap<u32, String>,
-   denied: HashMap<u32, String>,
 }
 
-#[derive(Default)]
 struct Permissions {
-   roles:     Vec<Role>,
-   all:       Option<String>,
-   server:    Granted,
-   channel:   Option<Granted>,
-   timed_out: bool,
+   roles:  Vec<Role>,
+   all:    Option<String>,
+   server: Granted,
 }
 
-#[derive(Default, sunbird_sdk::FromJson)]
-struct Channel {
-   name:                  Option<String>,
-   r#type:                Option<u32>,
-   parent_id:             Option<u64>,
-   permission_overwrites: Option<Value>,
-}
-
-#[derive(Clone, Default)]
-struct Author {
-   id:          u64,
-   username:    String,
-   global_name: Option<String>,
+fn name_of(bit: u32) -> Option<&'static str> {
+   GROUPS
+      .iter()
+      .flat_map(|(_, perms)| perms.iter())
+      .find(|(key, _)| *key == bit)
+      .map(|(_, name)| *name)
 }
 
 fn bits_of(value: u64) -> Vec<u32> {
@@ -273,14 +258,7 @@ fn unix_days(year: i64, month: i64, day: i64) -> Option<i64> {
    Some(julian - 2_440_588)
 }
 
-fn compute(
-   guild_id: u64,
-   user_id: u64,
-   guild: &Value,
-   member: &Value,
-   overwrites: Option<&[Value]>,
-   now_ms: u64,
-) -> Permissions {
+fn roles_of(guild: &Value) -> Vec<Role> {
    let list = match guild.get("roles") {
       Some(value) if value.kind() == sunbird::plugin::json::Kind::Array => value.items(),
       Some(value) if value.kind() == sunbird::plugin::json::Kind::Object => {
@@ -292,7 +270,7 @@ fn compute(
       },
       _ => Vec::new(),
    };
-   let all_roles: Vec<Role> = list
+   list
       .iter()
       .filter_map(|item| {
          let id = big(&item.get("id")?);
@@ -312,7 +290,17 @@ fn compute(
             permissions,
          })
       })
-      .collect();
+      .collect()
+}
+
+fn compute(
+   guild_id: u64,
+   user_id: u64,
+   guild: &Value,
+   member: &Value,
+   now_ms: u64,
+) -> Permissions {
+   let all_roles = roles_of(guild);
 
    let everyone = all_roles.iter().find(|role| role.id == guild_id).cloned();
 
@@ -368,120 +356,10 @@ fn compute(
       .and_then(|until| iso_millis(&until))
       .is_some_and(|until| until > now_ms);
 
-   if let Some(all) = all {
-      return Permissions {
-         roles,
-         all: Some(all),
-         server,
-         channel: None,
-         timed_out: false,
-      };
-   }
-
-   let mut channel = overwrites.map(|overwrites| {
-      let mut out = Granted {
-         value:  server.value,
-         source: server.source.clone(),
-         denied: HashMap::new(),
-      };
-      let step = |out: &mut Granted, allow: u64, deny: u64, label: &dyn Fn(u32) -> String| {
-         let before = out.value;
-         let after = (before & !deny) | allow;
-         for bit in bits_of(before & !after) {
-            out.denied.insert(bit, label(bit));
-            out.source.remove(&bit);
-         }
-         for bit in bits_of(after & !before) {
-            out.source.insert(bit, label(bit));
-            out.denied.remove(&bit);
-         }
-         out.value = after;
-      };
-
-      if let Some(everyone) = overwrites
-         .iter()
-         .find(|o| big_optional(o.get("id")) == guild_id)
-      {
-         let allow = big_optional(everyone.get("allow"));
-         let deny = big_optional(everyone.get("deny"));
-         step(&mut out, allow, deny, &|_| {
-            format!("overwrite for {EVERYONE}")
-         });
-      }
-
-      let mut allow = 0;
-      let mut deny = 0;
-      let mut allowed_by = HashMap::new();
-      let mut denied_by = HashMap::new();
-      for role in &roles {
-         if let Some(o) = overwrites.iter().find(|o| {
-            o.get("type").and_then(|ty| ty.unsigned()) == Some(0)
-               && big_optional(o.get("id")) == role.id
-         }) {
-            let role_allow = big_optional(o.get("allow"));
-            let role_deny = big_optional(o.get("deny"));
-            for bit in bits_of(role_allow) {
-               allowed_by.entry(bit).or_insert_with(|| role.name.clone());
-            }
-            for bit in bits_of(role_deny) {
-               denied_by.entry(bit).or_insert_with(|| role.name.clone());
-            }
-            allow |= role_allow;
-            deny |= role_deny;
-         }
-      }
-      step(&mut out, allow, deny, &|bit| {
-         format!(
-            "overwrite for {}",
-            allowed_by
-               .get(&bit)
-               .cloned()
-               .or_else(|| denied_by.get(&bit).cloned())
-               .unwrap_or_else(|| EVERYONE.to_owned())
-         )
-      });
-
-      if let Some(member_overwrite) = overwrites.iter().find(|o| {
-         o.get("type").and_then(|ty| ty.unsigned()) == Some(1)
-            && big_optional(o.get("id")) == user_id
-      }) {
-         step(
-            &mut out,
-            big_optional(member_overwrite.get("allow")),
-            big_optional(member_overwrite.get("deny")),
-            &|_| "overwrite for this member".to_owned(),
-         );
-      }
-
-      if out.value & (1 << VIEW_CHANNEL) == 0 {
-         return Granted {
-            value:  0,
-            source: HashMap::new(),
-            denied: HashMap::from([(
-               VIEW_CHANNEL,
-               out.denied
-                  .get(&VIEW_CHANNEL)
-                  .cloned()
-                  .unwrap_or_else(|| "not granted".to_owned()),
-            )]),
-         };
-      }
-      out
-   });
-
-   if timed_out {
+   if all.is_none() && timed_out {
       timeout(&mut server);
-      if let Some(channel) = channel.as_mut() {
-         timeout(channel);
-      }
    }
-   Permissions {
-      roles,
-      all,
-      server,
-      channel,
-      timed_out,
-   }
+   Permissions { roles, all, server }
 }
 
 fn timeout(granted: &mut Granted) {
@@ -491,121 +369,34 @@ fn timeout(granted: &mut Granted) {
       .retain(|bit, _| granted.value & (1 << bit) != 0);
 }
 
-struct Section {
-   title: String,
-   text:  String,
+struct Entry {
+   label: String,
+   allow: u64,
+   deny:  Option<u64>,
 }
 
-fn grouped(prefix: &str, granted: &Granted) -> Vec<Section> {
-   let mut sections = Vec::new();
-   for (group, perms) in GROUPS {
-      let lines: Vec<String> = perms
-         .iter()
-         .filter(|(bit, _)| granted.value & (1 << bit) != 0)
-         .map(|(bit, name)| {
-            match granted.source.get(bit) {
-               Some(source) if source != EVERYONE => format!("✅ {name} ({source})"),
-               _ => format!("✅ {name}"),
-            }
-         })
-         .collect();
-      if !lines.is_empty() {
-         sections.push(Section {
-            title: format!("{prefix} · {group} ({})", lines.len()),
-            text:  lines.join("\n"),
-         });
-      }
-   }
-   if sections.is_empty() {
-      sections.push(Section {
-         title: prefix.to_owned(),
-         text:  "No permissions".to_owned(),
-      });
-   }
-   sections
-}
-
-fn build_sections(
-   channel_name: &str,
-   name: &str,
-   permissions: &Permissions,
-) -> (String, Vec<Section>) {
-   let title = format!("Permissions · {name}");
-   let channel_name = format!("#{channel_name}");
-   let here = format!("In {channel_name}");
-   let mut sections = Vec::new();
-   sections.push(Section {
-      title: format!("Roles ({})", permissions.roles.len() + 1),
-      text:  std::iter::once(EVERYONE)
-         .chain(permissions.roles.iter().map(|role| role.name.as_str()))
-         .collect::<Vec<_>>()
-         .join(" · "),
-   });
-   if let Some(all) = &permissions.all {
-      sections.push(Section {
-         title: "Permissions".to_owned(),
-         text:  format!("{all}, has every permission"),
-      });
-   } else {
-      sections.extend(grouped("Server", &permissions.server));
-      if let Some(channel) = &permissions.channel {
-         sections.extend(grouped(&here, channel));
-         let denied: Vec<String> = channel
-            .denied
-            .iter()
-            .filter_map(|(bit, why)| name_of(*bit).map(|name| format!("❌ {name} ({why})")))
-            .collect();
-         if !denied.is_empty() {
-            sections.push(Section {
-               title: format!("Denied in {channel_name} ({})", denied.len()),
-               text:  denied.join("\n"),
-            });
-         }
-      }
-      if permissions.timed_out {
-         sections.push(Section {
-            title: String::new(),
-            text:  "Timed out, so only View Channels and Read Message History apply.".to_owned(),
-         });
-      }
-   }
-   (title, sections)
-}
-
-fn copy_text_for(title: &str, sections: &[Section]) -> String {
-   format!(
-      "{title}\n\n{}",
-      sections
-         .iter()
-         .map(|section| {
-            if section.title.is_empty() {
-               section.text.clone()
-            } else {
-               format!("{}\n{}", section.title, section.text)
-            }
-         })
-         .collect::<Vec<_>>()
-         .join("\n\n")
-   )
-}
-
-struct Page {
-   _mounted: Mounted,
-   copy:     String,
+struct Open {
+   _dialog: Mounted,
+   scroll:  Node,
+   list:    Node,
+   entries: Vec<Entry>,
 }
 
 const SUMMARY_TTL_MS: u64 = 30_000;
 const SUMMARY_LIMIT: usize = 256;
+const WATCH_MS: u32 = 1_000;
+const LIST_HEIGHT: u32 = 420;
 
 thread_local! {
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+   static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<sunbird::plugin::ui::Action>> = const { RefCell::new(Vec::new()) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static SUMMARY: RefCell<HashMap<(u64, u64), (String, u64)>> = RefCell::new(HashMap::new());
    static PENDING: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
+   static HERE: RefCell<(Option<u64>, Option<u64>)> = const { RefCell::new((None, None)) };
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
+const fn stack(gap: Space, align: Align) -> Stack {
    Stack {
       gap,
       align,
@@ -613,123 +404,230 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-fn text_node(value: &str, style: TextStyle, tag: u32) -> Result<Node, String> {
-   Node::create(
-      tag,
+fn node(tag: u32, component: &Component) -> Result<Node, String> {
+   Node::create(tag, component).map_err(|err| err.name().to_owned())
+}
+
+fn text(value: &str, style: TextStyle) -> Result<Node, String> {
+   node(
+      0,
       &Component::Text(Text {
          value: value.to_owned(),
          style,
          color: None,
       }),
    )
-   .map_err(|err| err.name().to_owned())
 }
 
-fn open(title: &str, sections: &[Section]) -> Result<(), String> {
-   let root = Node::create(
-      u32::from(Hook::Page),
-      &Component::Column(stack(Space::Md, Align::Stretch)),
-   )
-   .map_err(|err| err.name().to_owned())?;
-   let button = Node::create(
-      u32::from(Hook::Copy),
-      &Component::Button(Button {
-         label:    "Copy".to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Secondary,
-         active:   false,
-         disabled: false,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())?;
-   root.insert(&button, None);
-   for (index, section) in sections.iter().enumerate() {
-      if !section.title.is_empty() {
-         root.insert(
-            &text_node(&section.title, TextStyle::Label, 100 + index as u32)?,
-            None,
-         );
+fn permission_list(entry: Option<&Entry>) -> Result<Node, String> {
+   let list = node(0, &Component::Column(stack(Space::Lg, Align::Stretch)))?;
+   let Some(entry) = entry else {
+      list.insert(&text("No permissions to display.", TextStyle::Muted)?, None);
+      return Ok(list);
+   };
+   for (group, perms) in GROUPS {
+      let rows: Vec<(bool, &str)> = perms
+         .iter()
+         .filter_map(|(bit, name)| {
+            let mask = 1 << bit;
+            let allowed = entry.allow & mask != 0;
+            entry
+               .deny
+               .is_none_or(|deny| allowed || deny & mask != 0)
+               .then_some((allowed, *name))
+         })
+         .collect();
+      if rows.is_empty() {
+         continue;
       }
-      root.insert(
-         &text_node(&section.text, TextStyle::Body, 200 + index as u32)?,
-         None,
-      );
+      let section = node(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
+      section.insert(&text(group, TextStyle::Label)?, None);
+      for (allowed, name) in rows {
+         let row = node(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
+         let icon = if allowed { "CheckmarkSmall" } else { "XSmall" };
+         row.insert(&node(0, &Component::Icon(Icon::Mana(icon.to_owned())))?, None);
+         row.insert(&text(name, TextStyle::Body)?, None);
+         section.insert(&row, None);
+      }
+      list.insert(&section, None);
    }
-   let mounted = open_page(title, &root).map_err(|err| err.name())?;
-   PAGE.set(Some(Page {
-      _mounted: mounted,
-      copy:     copy_text_for(title, sections),
+   Ok(list)
+}
+
+fn open(header: &str, entries: Vec<Entry>) -> Result<(), String> {
+   let root = node(
+      u32::from(Hook::Dialog),
+      &Component::Column(stack(Space::Lg, Align::Stretch)),
+   )?;
+   if !entries.is_empty() {
+      let select = Node::create_select(u32::from(Hook::Entry), &Select {
+         entries:  entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+               SelectEntry {
+                  value: index.to_string(),
+                  label: entry.label.clone(),
+               }
+            })
+            .collect(),
+         selected: Some("0".to_owned()),
+      })
+      .map_err(|err| err.name().to_owned())?;
+      root.insert(&select, None);
+   }
+   let scroll = node(
+      0,
+      &Component::Scroll(Scroll {
+         max_height: Some(LIST_HEIGHT),
+         columns:    1,
+      }),
+   )?;
+   let list = permission_list(entries.first())?;
+   scroll.insert(&list, None);
+   root.insert(&scroll, None);
+   let dialog = open_dialog(
+      &Dialog {
+         title:    format!("{header} Permissions"),
+         subtitle: None,
+         size:     DialogSize::Medium,
+      },
+      &root,
+      None,
+   )
+   .map_err(|err| err.name().to_owned())?;
+   OPEN.set(Some(Open {
+      _dialog: dialog,
+      scroll,
+      list,
+      entries,
    }));
    Ok(())
 }
 
-async fn show(channel_id: u64, author: Author) {
-   let (title, sections) = match load(channel_id, author.id, now()).await {
-      Ok(loaded) => {
-         let name = member_name(&loaded.member, &author);
-         build_sections(
-            loaded.channel.name.as_deref().unwrap_or("channel"),
-            &name,
-            &loaded.permissions,
-         )
-      },
-      Err(reason) => {
-         (format!("Permissions · {}", author_name(&author)), vec![Section {
-            title: String::new(),
-            text:  reason,
-         }])
-      },
-   };
-   if let Err(err) = open(&title, &sections) {
-      write(
-         Level::Warn,
-         &format!("permissions-viewer: open page failed: {err}"),
-      );
-   }
+fn pick(index: Option<usize>) {
+   OPEN.with_borrow_mut(|open| {
+      let Some(open) = open.as_mut() else {
+         return;
+      };
+      let Ok(list) = permission_list(index.and_then(|index| open.entries.get(index))) else {
+         return;
+      };
+      open.scroll.remove(&open.list);
+      open.scroll.insert(&list, None);
+      open.list = list;
+   });
 }
 
-async fn cached_user(id: u64) -> Author {
-   let user = row_value("users", &pad(id)).await.ok().flatten();
-   let field = |key: &str| user.as_ref()?.get(key)?.text();
-   Author {
-      id,
-      username: field("username").unwrap_or_else(|| id.to_string()),
-      global_name: field("global_name").filter(|name| !name.is_empty()),
-   }
-}
-
-fn author_name(author: &Author) -> String {
-   author
-      .global_name
-      .clone()
-      .unwrap_or_else(|| author.username.clone())
-}
-
-async fn cached_author(message_id: u64) -> Option<Author> {
+async fn guild_of(channel: u64) -> Option<u64> {
    let rows = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.author') AS a FROM messages WHERE k LIKE ? LIMIT 1"
-         .to_owned(),
-      vec![format!("%:{}", pad(message_id))],
+      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
+      vec![format!("%:{}", pad(channel))],
    )
    .await
    .ok()?;
-   let text = parse_cell_text(&rows, "a")?;
-   let value = Value::parse(&text)?;
-   let id = big(&value.get("id")?);
-   if id == 0 {
-      return None;
-   }
-   Some(Author {
-      id,
-      username: value
-         .get("username")
-         .and_then(|value| value.text())
-         .unwrap_or_default(),
-      global_name: value.get("global_name").and_then(|value| value.text()),
-   })
+   Some(unpad(parse_cell_text(&rows, "k")?.split(':').next()?)).filter(|guild| *guild != 0)
 }
 
-async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, String> {
+async fn watch() {
+   loop {
+      let channel = current_place().channel;
+      if HERE.with_borrow(|here| here.0) != channel {
+         let guild = match channel {
+            Some(channel) => guild_of(channel).await,
+            None => None,
+         };
+         HERE.set((channel, guild));
+      }
+      sleep(WATCH_MS).await;
+   }
+}
+
+async fn guild(guild_id: u64) -> Result<Value, String> {
+   row_value("guilds", &pad(guild_id))
+      .await?
+      .ok_or_else(|| "This server is not in Phoenix's cache.".to_owned())
+}
+
+fn ranked(guild: &Value) -> Vec<Role> {
+   let mut roles = roles_of(guild);
+   roles.sort_by_key(|role| std::cmp::Reverse(role.position));
+   roles
+}
+
+fn role_entry(role: &Role) -> Entry {
+   Entry {
+      label: role.name.clone(),
+      allow: role.permissions,
+      deny:  None,
+   }
+}
+
+async fn member(guild_id: u64, user_id: u64) -> Option<Value> {
+   let key = format!("{}:{}", pad(guild_id), pad(user_id));
+   if let Ok(Some(member)) = row_value("members", &key).await {
+      return Some(member);
+   }
+   let response = get(format!("/guilds/{guild_id}/members/{user_id}"))
+      .await
+      .ok()?;
+   (response.status == 200)
+      .then(|| Value::parse(&response.body))
+      .flatten()
+}
+
+async fn user_name(user_id: u64, member: Option<&Value>) -> String {
+   if let Some(nick) = member
+      .and_then(|member| member.get("nick")?.text())
+      .filter(|nick| !nick.is_empty())
+   {
+      return nick;
+   }
+   let user = match row_value("users", &pad(user_id)).await.ok().flatten() {
+      Some(user) => Some(user),
+      None => member.and_then(|member| member.get("user")),
+   };
+   let field = |key: &str| {
+      user.as_ref()?
+         .get(key)?
+         .text()
+         .filter(|value| !value.is_empty())
+   };
+   field("global_name")
+      .or_else(|| field("username"))
+      .unwrap_or_else(|| user_id.to_string())
+}
+
+async fn show_user(guild_id: u64, user_id: u64) -> Result<(), String> {
+   let guild = guild(guild_id).await?;
+   let member = member(guild_id, user_id)
+      .await
+      .ok_or("This person is not in this server.")?;
+   let held: HashSet<u64> = member
+      .get("roles")
+      .filter(|roles| roles.kind() == sunbird::plugin::json::Kind::Array)
+      .map(|roles| roles.items().iter().map(big).collect())
+      .unwrap_or_default();
+   let mut entries: Vec<Entry> = ranked(&guild)
+      .iter()
+      .filter(|role| role.id == guild_id || held.contains(&role.id))
+      .map(role_entry)
+      .collect();
+   let owner = guild
+      .get("properties")
+      .and_then(|properties| properties.get("owner_id"))
+      .map(|owner| big(&owner));
+   if owner == Some(user_id) {
+      entries.push(Entry {
+         label: "@owner".to_owned(),
+         allow: u64::MAX,
+         deny:  None,
+      });
+   }
+   open(&user_name(user_id, Some(&member)).await, entries)
+}
+
+async fn show_channel(channel_id: u64) -> Result<(), String> {
    let rows = sql(
       "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
       vec![format!("%:{}", pad(channel_id))],
@@ -737,71 +635,82 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    .await?;
    let key = parse_cell_text(&rows, "k").ok_or("This channel is not in Phoenix's cache.")?;
    let guild_id = unpad(key.split(':').next().unwrap_or(""));
-   if guild_id == 0 {
-      return Err("Permissions only exist in servers.".to_owned());
+   let channel = Value::parse(&parse_cell_text(&rows, "v").unwrap_or_default())
+      .ok_or("This channel is not in Phoenix's cache.")?;
+   let roles = roles_of(&guild(guild_id).await?);
+   let overwrites = channel
+      .get("permission_overwrites")
+      .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
+      .map(|value| value.items())
+      .unwrap_or_default();
+   let mut by_role = Vec::new();
+   let mut by_member = Vec::new();
+   for overwrite in &overwrites {
+      let id = big_optional(overwrite.get("id"));
+      let allow = big_optional(overwrite.get("allow"));
+      let deny = Some(big_optional(overwrite.get("deny")));
+      if overwrite.get("type").and_then(|kind| kind.unsigned()) == Some(1) {
+         by_member.push(Entry {
+            label: user_name(id, None).await,
+            allow,
+            deny,
+         });
+      } else {
+         let role = roles.iter().find(|role| role.id == id);
+         by_role.push((role.map_or(0, |role| role.position), Entry {
+            label: role.map_or_else(|| "Unknown Role".to_owned(), |role| role.name.clone()),
+            allow,
+            deny,
+         }));
+      }
    }
-   let channel_raw = parse_cell_text(&rows, "v").unwrap_or_default();
-   let parsed = Channel::parse(&channel_raw).ok_or("channel is not JSON")?;
-   let mut channel_value = Channel {
-      parent_id: parsed.parent_id.filter(|parent| *parent != 0),
-      ..parsed
-   };
+   by_role.sort_by_key(|(position, _)| std::cmp::Reverse(*position));
+   let name = channel
+      .get("name")
+      .and_then(|name| name.text())
+      .unwrap_or_else(|| channel_id.to_string());
+   open(
+      &name,
+      by_role
+         .into_iter()
+         .map(|(_, entry)| entry)
+         .chain(by_member)
+         .collect(),
+   )
+}
 
-   let guild = row_value("guilds", &pad(guild_id))
-      .await?
-      .ok_or("This server is not in Phoenix's cache.")?;
+async fn show_guild(guild_id: u64) -> Result<(), String> {
+   let guild = guild(guild_id).await?;
+   let name = guild
+      .get("properties")
+      .and_then(|properties| properties.get("name")?.text())
+      .unwrap_or_else(|| guild_id.to_string());
+   open(&name, ranked(&guild).iter().map(role_entry).collect())
+}
+
+async fn cached_author(message_id: u64) -> Option<u64> {
+   let rows = sql(
+      "SELECT json_extract(CAST(v AS TEXT), '$.author.id') AS a FROM messages WHERE k LIKE ? LIMIT 1"
+         .to_owned(),
+      vec![format!("%:{}", pad(message_id))],
+   )
+   .await
+   .ok()?;
+   parse_cell_text(&rows, "a")?
+      .parse()
+      .ok()
+      .filter(|id| *id != 0)
+}
+
+async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Permissions, String> {
+   let guild_id = guild_of(channel_id)
+      .await
+      .ok_or("Permissions only exist in servers.")?;
+   let guild = guild(guild_id).await?;
    let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user_id)))
       .await?
-      .ok_or(
-         "This member is not in Phoenix's cache yet. Open the member list or their profile first.",
-      )?;
-
-   let source = if THREADS.contains(&channel_value.r#type.unwrap_or(0)) {
-      channel_value.parent_id.unwrap_or(channel_id)
-   } else {
-      channel_id
-   };
-
-   let overwrites = if source == channel_id {
-      channel_value.permission_overwrites.take()
-   } else {
-      row_value("channels", &format!("{}:{}", pad(guild_id), pad(source)))
-         .await?
-         .and_then(|parent| parent.get("permission_overwrites"))
-   }
-   .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
-   .map(|value| value.items())
-   .unwrap_or_default();
-
-   let permissions = compute(
-      guild_id,
-      user_id,
-      &guild,
-      &member,
-      Some(&overwrites),
-      now_ms,
-   );
-
-   Ok(Loaded {
-      channel: channel_value,
-      member,
-      permissions,
-   })
-}
-
-struct Loaded {
-   channel:     Channel,
-   member:      Value,
-   permissions: Permissions,
-}
-
-fn member_name(member: &Value, author: &Author) -> String {
-   member
-      .get("nick")
-      .and_then(|nick| nick.text())
-      .filter(|nick| !nick.is_empty())
-      .or_else(|| author.global_name.clone().filter(|name| !name.is_empty()))
-      .unwrap_or_else(|| author.username.clone())
+      .ok_or("This member is not in Phoenix's cache yet.")?;
+   Ok(compute(guild_id, user_id, &guild, &member, now_ms))
 }
 
 fn profile_text(permissions: &Permissions) -> String {
@@ -834,10 +743,10 @@ fn profile_text(permissions: &Permissions) -> String {
 struct PermissionsViewer;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
+   grants: [gateway, discord_read],
    tags: Hook,
-   description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.0.2",
+   description: "Shows the permissions of a person, a channel or a server's roles",
+   version: "1.1.0",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {
@@ -854,9 +763,9 @@ impl Plugin for PermissionsViewer {
       };
       let mut actions =
          vec![add_message_action(u32::from(Hook::Page), &row).map_err(|err| err.name())?];
-      for target in [MenuTarget::User, MenuTarget::Channel] {
+      for target in [MenuTarget::User, MenuTarget::Channel, MenuTarget::Guild] {
          let menu: &MenuAction = &MessageAction {
-            conditional: true,
+            conditional: target == MenuTarget::User,
             ..row.clone()
          };
          match add_menu_action(u32::from(Hook::Page), target, menu) {
@@ -868,80 +777,60 @@ impl Plugin for PermissionsViewer {
       let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
          .map_err(|err| err.name())?;
       SECTION.set(Some(section));
+      defer(u32::from(Hook::Watch), 0);
       Ok(())
    }
 
    async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if tag == Hook::Copy && matches!(event, Event::Press) {
-         PAGE.with_borrow(|page| {
-            if let Some(page) = page.as_ref() {
-               copy(&page.copy);
-               toast("Copied permissions");
-            }
-         });
+      match (tag, event) {
+         (Hook::Entry, Event::Input(value)) => pick(value.parse().ok()),
+         (Hook::Dialog, Event::Dismissed) => OPEN.set(None),
+         _ => {},
       }
    }
 
    async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let Some(channel_id) = current_place().channel else {
-         toast("This message is not cached");
-         return;
-      };
-      let author = match message.author() {
-         Some(author) => {
-            let username = author.username().unwrap_or_default();
-            let global_name = message
-               .json()
-               .get("author")
-               .and_then(|author| author.get("global_name"))
-               .and_then(|global_name| global_name.text());
-            Some(Author {
-               id: author.id().unwrap_or(0),
-               username,
-               global_name,
-            })
-            .filter(|author| author.id != 0)
-         },
-         None => None,
-      };
-      let author = match author {
-         Some(author) => author,
+      let author = match message.author().and_then(|author| author.id()) {
+         Some(author) => Some(author),
          None => {
             match message.id() {
-               Some(id) => {
-                  match cached_author(id).await {
-                     Some(author) => author,
-                     None => {
-                        toast("This message is not cached");
-                        return;
-                     },
-                  }
-               },
-               None => {
-                  toast("This message is not cached");
-                  return;
-               },
+               Some(id) => cached_author(id).await,
+               None => None,
             }
          },
       };
-
-      show(channel_id, author).await;
+      let guild = match current_place().channel {
+         Some(channel) => guild_of(channel).await,
+         None => None,
+      };
+      let result = match (guild, author) {
+         (Some(guild), Some(author)) => show_user(guild, author).await,
+         (None, _) => Err("Permissions only exist in servers.".to_owned()),
+         (_, None) => Err("This message is not cached.".to_owned()),
+      };
+      if let Err(reason) = result {
+         toast(&reason);
+      }
    }
 
-   fn menu_action_visible(_tag: Hook, target: MenuTarget, _id: u64) -> bool {
-      target == MenuTarget::Channel || current_place().guild.is_some()
+   fn menu_action_visible(_tag: Hook, _target: MenuTarget, _id: u64) -> bool {
+      HERE.with_borrow(|here| here.1.is_some())
    }
 
    async fn menu_action(_tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-      let (channel_id, user_id) = match target {
-         MenuTarget::Channel => (Some(id), current_user()),
-         _ => (current_place().channel, Some(id)),
+      let result = match target {
+         MenuTarget::Channel => show_channel(id).await,
+         MenuTarget::Guild => show_guild(id).await,
+         MenuTarget::User => {
+            match HERE.with_borrow(|here| here.1) {
+               Some(guild) => show_user(guild, id).await,
+               None => Err("Open a server first.".to_owned()),
+            }
+         },
       };
-      let (Some(channel_id), Some(user_id)) = (channel_id, user_id) else {
-         toast("Open a server channel first.");
-         return;
-      };
-      show(channel_id, cached_user(user_id).await).await;
+      if let Err(reason) = result {
+         toast(&reason);
+      }
    }
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
@@ -967,13 +856,17 @@ impl Plugin for PermissionsViewer {
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
+   async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Watch {
+         watch().await;
+         return;
+      }
       let Some(channel_id) = current_place().channel else {
          return;
       };
       let key = (channel_id, id);
       let text = match load(channel_id, id, now()).await {
-         Ok(loaded) => profile_text(&loaded.permissions),
+         Ok(permissions) => profile_text(&permissions),
          Err(err) => {
             write(Level::Warn, &format!("permissions-viewer: {err}"));
             SUMMARY
