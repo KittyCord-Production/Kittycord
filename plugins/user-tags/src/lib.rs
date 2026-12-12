@@ -28,6 +28,7 @@ use sunbird::plugin::{
       write,
    },
    rewrite::intercept,
+   storage,
    stores::{
       Cell,
       sql,
@@ -52,7 +53,9 @@ const MUTED: u32 = 0xFF94_9BA4;
 const MEMBER_VIEW: &str = "0 0 24 24";
 const HEADER_VIEW: &str = "-2.4 -1.152 28.8 28.8";
 const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
-const WATCH_MS: u32 = 1_000;
+const WATCH_MS: u32 = 250;
+const SAVE_TICKS: u32 = 40;
+const STORED: &str = "ranks";
 const MAX_MEMBERS: usize = 20_000;
 
 const ADMINISTRATOR: u64 = 1 << 3;
@@ -153,9 +156,10 @@ struct State {
    channel: Option<u64>,
    guild:   Option<u64>,
    servers: HashMap<u64, Server>,
-   tags:    HashMap<(u64, u64), Option<Role>>,
+   ranks:   HashMap<(u64, u64), Vec<u64>>,
    loading: HashSet<(u64, u64)>,
    staff:   bool,
+   dirty:   bool,
 }
 
 thread_local! {
@@ -195,6 +199,77 @@ impl State {
       self.show(Hook::MemberList, options.member_list);
       self.staff = options.staff;
       self.invalidate(None);
+   }
+
+   fn remember(&mut self, guild: u64, user: u64, roles: Vec<u64>) {
+      if self.ranks.get(&(guild, user)) == Some(&roles) {
+         return;
+      }
+      if self.ranks.len() >= MAX_MEMBERS {
+         self.ranks.clear();
+      }
+      self.ranks.insert((guild, user), roles);
+      self.dirty = true;
+      if self.guild == Some(guild) {
+         self.invalidate(Some(user));
+      }
+   }
+
+   fn role(&self, guild: u64, user: u64) -> Result<Option<Role>, ()> {
+      let server = self.servers.get(&guild).ok_or(())?;
+      if server.owner == Some(user) {
+         return Ok(Some(Role::Owner));
+      }
+      let held = self.ranks.get(&(guild, user)).ok_or(())?;
+      let permissions = held
+         .iter()
+         .chain([&guild])
+         .filter_map(|role| server.roles.get(role))
+         .fold(0, |all, granted| all | granted);
+      Ok(if permissions & ADMINISTRATOR != 0 {
+         Some(Role::Admin)
+      } else if permissions & MODERATOR != 0 {
+         Some(Role::Mod)
+      } else {
+         None
+      })
+   }
+}
+
+fn load_ranks() -> HashMap<(u64, u64), Vec<u64>> {
+   let Some(json) = storage::get(STORED).and_then(|raw| Value::parse(&raw)) else {
+      return HashMap::new();
+   };
+   json.entries()
+      .into_iter()
+      .filter_map(|(key, roles)| {
+         let (guild, user) = key.split_once(':')?;
+         let roles = roles.items().iter().filter_map(Value::unsigned).collect();
+         Some(((guild.parse().ok()?, user.parse().ok()?), roles))
+      })
+      .collect()
+}
+
+fn save_ranks() {
+   let json = STATE.with_borrow_mut(|state| {
+      if !std::mem::take(&mut state.dirty) {
+         return None;
+      }
+      let kept: Vec<String> = state
+         .ranks
+         .iter()
+         .filter(|&(&(guild, user), _)| state.role(guild, user).is_ok_and(|role| role.is_some()))
+         .map(|((guild, user), roles)| {
+            let roles: Vec<String> = roles.iter().map(|role| format!("\"{role}\"")).collect();
+            format!("\"{guild}:{user}\":[{}]", roles.join(","))
+         })
+         .collect();
+      Some(format!("{{{}}}", kept.join(",")))
+   });
+   if let Some(json) = json
+      && let Err(err) = storage::set(STORED, &json)
+   {
+      write(Level::Warn, &format!("saving tags failed: {err:?}"));
    }
 }
 
@@ -298,26 +373,15 @@ async fn server(guild: u64) -> Option<Server> {
    Some(Server { owner, roles })
 }
 
-fn classify(server: &Server, guild: u64, user: u64, member: Option<&Value>) -> Option<Option<Role>> {
-   if server.owner == Some(user) {
-      return Some(Some(Role::Owner));
-   }
-   let mut permissions = server.roles.get(&guild).copied().unwrap_or(0);
-   permissions |= member?
+fn role_ids(member: &Value) -> Vec<u64> {
+   member
       .get("roles")
       .filter(|roles| roles.kind() == Kind::Array)
       .map(|roles| roles.items())
       .unwrap_or_default()
       .iter()
-      .filter_map(|role| server.roles.get(&role.unsigned()?))
-      .fold(0, |all, granted| all | granted);
-   Some(if permissions & ADMINISTRATOR != 0 {
-      Some(Role::Admin)
-   } else if permissions & MODERATOR != 0 {
-      Some(Role::Mod)
-   } else {
-      None
-   })
+      .filter_map(Value::unsigned)
+      .collect()
 }
 
 async fn load_server(guild: u64) -> Option<()> {
@@ -326,12 +390,6 @@ async fn load_server(guild: u64) -> Option<()> {
       STATE.with_borrow_mut(|state| state.servers.insert(guild, loaded));
    }
    Some(())
-}
-
-async fn tag_of(guild: u64, user: u64) -> Option<Option<Role>> {
-   load_server(guild).await?;
-   let member = row("members", format!("{}:{}", pad(guild), pad(user))).await;
-   STATE.with_borrow(|state| classify(state.servers.get(&guild)?, guild, user, member.as_ref()))
 }
 
 fn listed_members(json: &Value) -> Vec<Value> {
@@ -355,7 +413,10 @@ fn listed_members(json: &Value) -> Vec<Value> {
 }
 
 fn read_list(guild: u64, json: &Value) {
-   let members = listed_members(json);
+   let members: Vec<(u64, Vec<u64>)> = listed_members(json)
+      .iter()
+      .filter_map(|member| Some((member.get("user")?.get("id")?.unsigned()?, role_ids(member))))
+      .collect();
    let synced = json
       .get("ops")
       .filter(|ops| ops.kind() == Kind::Array)
@@ -369,34 +430,19 @@ fn read_list(guild: u64, json: &Value) {
          state.guild = Some(guild);
          state.invalidate(None);
       }
-      let Some(server) = state.servers.get(&guild) else {
-         return;
-      };
-      let found: Vec<(u64, Option<Role>)> = members
-         .iter()
-         .filter_map(|member| {
-            let user = member.get("user")?.get("id")?.unsigned()?;
-            Some((user, classify(server, guild, user, Some(member))?))
-         })
-         .collect();
-      if state.tags.len() + found.len() > MAX_MEMBERS {
-         state.tags.clear();
-      }
-      for (user, role) in found {
-         if state
-            .tags
-            .insert((guild, user), role)
-            .is_some_and(|old| old != role)
-            && state.guild == Some(guild)
-         {
-            state.invalidate(Some(user));
-         }
+      for (user, roles) in members {
+         state.remember(guild, user, roles);
       }
    });
 }
 
 async fn watch() {
+   let mut ticks = 0;
    loop {
+      ticks += 1;
+      if ticks % SAVE_TICKS == 0 {
+         save_ranks();
+      }
       let channel = current_place().channel;
       if channel != STATE.with_borrow(|state| state.channel) {
          let guild = match channel {
@@ -454,6 +500,7 @@ impl Plugin for UserTags {
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.servers = servers;
+         state.ranks = load_ranks();
          state.apply(&options);
       });
       defer(Hook::Watch.into(), 0);
@@ -470,24 +517,18 @@ impl Plugin for UserTags {
          return;
       };
       if tag == Hook::Guild {
-         STATE.with_borrow_mut(|state| {
-            state.servers.remove(&guild);
-            state.tags.retain(|(server, _), _| *server != guild);
-         });
+         STATE.with_borrow_mut(|state| state.servers.remove(&guild));
          load_server(guild).await;
          STATE.with_borrow(|state| state.invalidate(None));
          return;
       }
-      STATE.with_borrow_mut(|state| {
-         if let Some(user) = json
-            .get("user")
-            .and_then(|user| user.get("id"))
-            .and_then(|id| id.unsigned())
-         {
-            state.tags.remove(&(guild, user));
-            state.invalidate(Some(user));
-         }
-      });
+      if let Some(user) = json
+         .get("user")
+         .and_then(|user| user.get("id"))
+         .and_then(|id| id.unsigned())
+      {
+         STATE.with_borrow_mut(|state| state.remember(guild, user, role_ids(&json)));
+      }
    }
 
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
@@ -501,13 +542,13 @@ impl Plugin for UserTags {
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let role = STATE.with_borrow_mut(|state| {
          let guild = state.guild?;
-         let Some(found) = state.tags.get(&(guild, id)) else {
+         let Ok(found) = state.role(guild, id) else {
             if state.loading.insert((guild, id)) {
                defer(tag.into(), id);
             }
             return None;
          };
-         let found = (*found)?;
+         let found = found?;
          (found == Role::Owner || state.staff).then_some(found)
       })?;
       let view = if tag == Hook::MessageHeaders {
@@ -537,17 +578,20 @@ impl Plugin for UserTags {
       let Some(guild) = STATE.with_borrow(|state| state.guild) else {
          return;
       };
-      let found = tag_of(guild, id).await;
+      load_server(guild).await;
+      let roles = row("members", format!("{}:{}", pad(guild), pad(id)))
+         .await
+         .map(|member| role_ids(&member))
+         .unwrap_or_default();
       STATE.with_borrow_mut(|state| {
          state.loading.remove(&(guild, id));
-         let Some(found) = found else {
+         if !state.servers.contains_key(&guild) {
             return;
-         };
-         if state.tags.len() >= MAX_MEMBERS {
-            state.tags.clear();
          }
-         state.tags.insert((guild, id), found);
-         if found.is_some() && state.guild == Some(guild) {
+         if !state.ranks.contains_key(&(guild, id)) {
+            state.remember(guild, id, roles);
+         }
+         if state.guild == Some(guild) {
             state.invalidate(Some(id));
          }
       });

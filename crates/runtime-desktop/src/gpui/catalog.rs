@@ -75,6 +75,12 @@ pub(super) fn render_tab(
       BtnSize::Small,
       Action::RefreshCatalog,
    );
+   let root = super::general::section(
+      b,
+      root,
+      "Plugin Catalog",
+      "Plugins you can install with one click, from Kittycord and repositories you add.",
+   );
    let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
 
    repos::fetch_all(false);
@@ -112,12 +118,7 @@ pub(super) fn render_tab(
       .collect();
    b.push_div(
       root,
-      super::plugins::grid(
-         b,
-         "Plugin Catalog",
-         cards,
-         "No plugins match the current filters.",
-      ),
+      super::plugins::grid(b, cards, "No plugins match the current filters."),
    )
 }
 

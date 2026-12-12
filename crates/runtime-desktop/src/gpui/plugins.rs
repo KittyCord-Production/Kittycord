@@ -63,6 +63,13 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
+   let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   let root = super::general::section(
+      b,
+      root,
+      "Plugins",
+      &format!("{enabled} of {} on. Click a plugin's gear to change its settings.", plugins.len()),
+   );
    let (root, query) = super::page::toolbar(b, root, search, &dropdown, toolbar_actions(b));
 
    let cards = plugins
@@ -78,7 +85,7 @@ pub(super) fn render_tab(
    } else {
       "No plugins match the current filters."
    };
-   b.push_div(root, grid(b, "Plugins", cards, empty))
+   b.push_div(root, grid(b, cards, empty))
 }
 
 /// Shows Sunbird's plugins folder in the file manager. The opener waits for
@@ -98,7 +105,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
       actions,
       "sunbird-toolbar-install-url",
       "+ URL",
-      BtnVariant::Primary,
+      BtnVariant::Secondary,
       BtnSize::Small,
       Action::OpenInstallUrl,
    );
@@ -209,17 +216,9 @@ pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDi
 
 /// `title` and its count over `cards`, two to a row and as tall as the
 /// tallest in their row, or `empty` when there are none.
-pub(super) fn grid(b: &Builder, title: &str, cards: Vec<RawDiv>, empty: &str) -> RawDiv {
+pub(super) fn grid(b: &Builder, cards: Vec<RawDiv>, empty: &str) -> RawDiv {
    const ALIGN_STRETCH: u8 = 6;
-   let mut body = b.v_stack(10.0);
-   if let Some(label) = b.text_line_weighted(
-      &format!("{title} ({})", cards.len()),
-      b.theme.text,
-      16.0,
-      Some(600.0),
-   ) {
-      body = b.push_div(body, label);
-   }
+   let body = b.v_stack(10.0);
    if cards.is_empty() {
       let mut message = b.card(8.0, 16.0, 8.0, 0.18);
       message = b.push_div(message, b.text_block("Nothing here", empty));
@@ -257,9 +256,9 @@ pub(super) fn frame(b: &Builder, body: RawDiv, controls: RawDiv) -> RawDiv {
       s.set(s.at.align_items, ALIGN_START);
       s.set(s.at.justify_content, JUSTIFY_SPACE_BETWEEN);
       s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.lengths(&s.at.corner_radii, gpui_px(10.0));
-      s.lengths(&s.at.padding, gpui_px(14.0));
-      s.hsla(s.at.border_color, Theme::alpha(b.theme.border, 0.24));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.padding, gpui_px(16.0));
+      s.hsla(s.at.border_color, Theme::alpha(b.theme.border, 0.16));
       // A faint tint of the text color lifts the card off whatever the theme
       // paints behind it, where a solid surface gray clashed with dark themes.
       s.solid_background(Theme::alpha(b.theme.text, 0.03));

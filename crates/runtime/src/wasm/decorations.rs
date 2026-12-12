@@ -2,14 +2,17 @@
 //! channels and server tooltips, asked for per item by the platforms'
 //! drawing workers.
 
-use std::sync::{
-   Mutex,
-   Weak,
-   atomic::{
-      AtomicU64,
-      AtomicUsize,
-      Ordering,
+use std::{
+   sync::{
+      Mutex,
+      Weak,
+      atomic::{
+         AtomicU64,
+         AtomicUsize,
+         Ordering,
+      },
    },
+   time::Duration,
 };
 
 use wasmtime::component::Resource;
@@ -24,7 +27,10 @@ use crate::{
       Guest,
       bindings::sunbird::plugin::ui,
       lock,
-      session::Session,
+      session::{
+         LOCK_WAIT,
+         Session,
+      },
    },
 };
 
@@ -143,17 +149,8 @@ pub fn active(decoration: Decoration) -> bool {
 
 /// What each plugin decorating at `decoration` draws for `id`, by priority.
 #[must_use]
-#[expect(
-   clippy::needless_collect,
-   reason = "plugins may register or drop decorators, so the lock goes before calling them"
-)]
 pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
-   let decorators = lock(&REGISTRATIONS)
-      .iter()
-      .filter(|registration| registration.decorator.decoration == decoration)
-      .map(|registration| registration.decorator.id)
-      .collect::<Vec<_>>();
-   let mut drawn = decorators
+   let mut drawn = decorators(decoration)
       .into_iter()
       .filter_map(|decorator| render_one(decorator, id))
       .collect::<Vec<_>>();
@@ -161,12 +158,47 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
    drawn
 }
 
+#[must_use]
+pub fn render_now(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   let mut drawn = Vec::new();
+   for decorator in decorators(decoration) {
+      match ask(decorator, id, Duration::ZERO) {
+         Asked::Busy => return None,
+         Asked::Drew(rendered) => drawn.push(rendered),
+         Asked::Nothing => {},
+      }
+   }
+   drawn.sort_by_key(|rendered| rendered.priority);
+   Some(drawn)
+}
+
+fn decorators(decoration: Decoration) -> Vec<u64> {
+   lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == decoration)
+      .map(|registration| registration.decorator.id)
+      .collect()
+}
+
 /// What `decorator` draws for `id`, or `None` when it draws nothing or its
 /// plugin is busy, stopped or trapped. Plugins may register or drop
 /// decorators, so the lock goes before calling them.
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+   match ask(decorator, id, LOCK_WAIT) {
+      Asked::Drew(rendered) => Some(rendered),
+      Asked::Busy | Asked::Nothing => None,
+   }
+}
+
+enum Asked {
+   Drew(Rendered),
+   Nothing,
+   Busy,
+}
+
+fn ask(decorator: u64, id: u64, wait: Duration) -> Asked {
+   let Some((session, tag, priority)) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -175,13 +207,24 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.tag,
             registration.decorator.priority,
          )
-      })?;
-   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
+      })
+   else {
+      return Asked::Nothing;
+   };
+   let Some(session) = session.upgrade() else {
+      return Asked::Nothing;
+   };
+   let Some(rendered) = session.blocking_within(wait, async |accessor, exports| {
       match exports.ui.as_ref() {
          Some(handler) => handler.call_render(accessor, tag, id).await,
          None => Ok(None),
       }
-   })??;
+   }) else {
+      return Asked::Busy;
+   };
+   let Some(rendered) = rendered else {
+      return Asked::Nothing;
+   };
    let pieces = rendered
       .pieces
       .into_iter()
@@ -194,7 +237,10 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       })
       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
       .collect::<Vec<_>>();
-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   if pieces.is_empty() && rendered.tint.is_none() {
+      return Asked::Nothing;
+   }
+   Asked::Drew(Rendered {
       priority,
       pieces,
       tint: rendered.tint,

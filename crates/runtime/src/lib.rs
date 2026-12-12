@@ -633,6 +633,11 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
    wasm::decorations::render(decoration, id)
 }
 
+#[must_use]
+pub fn wasm_decorate_now(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   wasm::decorations::render_now(decoration, id)
+}
+
 /// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so
 /// call it off Discord's UI threads.
 #[must_use]

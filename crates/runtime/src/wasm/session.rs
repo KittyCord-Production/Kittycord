@@ -72,7 +72,7 @@ use crate::wasm::{
 /// How long a blocking hook waits for the executor to finish a step on its
 /// plugin. Steps on the Fold ran 3 to 6 ms with storage writes and up to
 /// 50 ms in fakenitro's reload, and a skipped hook loses its rewrite.
-const LOCK_WAIT: Duration = Duration::from_millis(20);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(20);
 /// Thread CPU time a blocking call may use. Hooks measured at most 0.87 ms on
 /// the Fold.
 const BLOCKING_BUDGET: Duration = Duration::from_millis(100);
@@ -167,16 +167,24 @@ impl Session {
 
    /// Runs `call` on the caller's thread within [`BLOCKING_BUDGET`]. `None`
    /// when the store is gone, busy past [`LOCK_WAIT`], or trapped.
-   #[expect(
-      clippy::significant_drop_tightening,
-      reason = "`live` moves into `release`, which drops it"
-   )]
    pub(crate) fn blocking<R>(
       self: &Arc<Self>,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
    ) -> Option<R> {
+      self.blocking_within(LOCK_WAIT, call)
+   }
+
+   #[expect(
+      clippy::significant_drop_tightening,
+      reason = "`live` moves into `release`, which drops it"
+   )]
+   pub(crate) fn blocking_within<R>(
+      self: &Arc<Self>,
+      wait: Duration,
+      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+   ) -> Option<R> {
       let host = host()?;
-      let mut live = self.hold(Some(LOCK_WAIT))?;
+      let mut live = self.hold(Some(wait))?;
       let Live { store, instance } = live.as_mut()?;
       let instance = Arc::clone(instance);
       store.data_mut().blocking = true;
@@ -216,7 +224,9 @@ impl Session {
                .wait_timeout_while(held, wait, |held| *held)
                .unwrap_or_else(PoisonError::into_inner);
             if *held {
-               log::warn!("[{}] busy past {wait:?}, hook skipped", self.shared.name);
+               if !wait.is_zero() {
+                  log::warn!("[{}] busy past {wait:?}, hook skipped", self.shared.name);
+               }
                return None;
             }
             held

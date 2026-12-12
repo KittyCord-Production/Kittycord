@@ -1427,6 +1427,10 @@ impl Builder {
       Some(self.clickable(button, action))
    }
 
+   fn svg(&self, path: &'static str, px: f32, color: [f32; 4]) -> Option<RawAnyElement> {
+      Some(svg_icon(self, SVG.get()?, path, gpui_px(px), color))
+   }
+
    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
       self.text_line_weighted(text, color_hsla, font_px, None)
    }

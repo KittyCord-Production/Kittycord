@@ -16,8 +16,13 @@ use super::{
    BtnVariant,
    Builder,
    ChannelStep,
+   RawAnyElement,
    RawDiv,
    RELEASE,
+   W_FULL,
+   chrome::Theme,
+   fraction,
+   gpui_px,
 };
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::PoisonError;
@@ -26,7 +31,6 @@ use super::{
    DiscordStep,
    SELECT_FN_VTBL,
    UI_STATE,
-   fraction,
    native_select,
    register_action,
 };
@@ -34,25 +38,79 @@ use super::{
 pub(super) const SERVER_INVITE: &str = "https://discord.gg/KagQ48RCSH";
 
 pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   root = heading(b, root, "Developer");
-   root = b.push_div(root, developer_card(b));
-   root = heading(b, root, "Startup");
+   root = section(b, root, "Quick Actions", "Shortcuts to the things you use most.");
+   root = b.push_div(root, quick_actions(b));
+   root = b.push_div(root, b.divider());
+   root = section(b, root, "Startup", "How Kittycord starts with your computer.");
    root = b.push_div(root, startup_card(b));
+   root = b.push_div(root, b.divider());
+   root = section(b, root, "Developer", "Tools for finding out why something breaks.");
+   root = b.push_div(root, developer_card(b));
    root
 }
 
-/// A muted heading above a card, so a long tab reads as groups.
-fn heading(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
-   if let Some(label) = b.text_line_weighted(title, b.theme.muted, 13.0, Some(600.0)) {
-      root = b.push_div(root, label);
+pub(super) fn section(b: &Builder, mut root: RawDiv, title: &str, desc: &str) -> RawDiv {
+   let mut head = b.v_stack(4.0);
+   match (
+      b.text_line_weighted(title, b.theme.text, 16.0, Some(600.0)),
+      b.text_line(desc, b.theme.muted, 13.0),
+   ) {
+      (Some(title), Some(desc)) => {
+         head = b.push_div(head, title);
+         head = b.push_div(head, desc);
+      },
+      _ => head = b.push_div(head, b.text_block(title, desc)),
    }
+   root = b.push_div(root, head);
    root
+}
+
+const QUICK_ACTIONS: [(&str, &str, &str, Action); 4] = [
+   ("sunbird-quick-reload", "Refresh", "Reload Plugins", Action::ReloadAll),
+   ("sunbird-quick-plugins", "Folder", "Plugins Folder", Action::OpenPluginsFolder),
+   ("sunbird-quick-console", "Bug", "Runtime Console", Action::OpenDevTools),
+   ("sunbird-quick-server", "Clyde", "Join Our Discord", Action::JoinServer),
+];
+
+fn quick_actions(b: &Builder) -> RawDiv {
+   const JUSTIFY_CENTER: u8 = 4;
+   let mut strip = b.card(0.0, 6.0, 8.0, 0.24);
+   let mut row = b.h_row(6.0, false);
+   b.style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
+   for (id, icon, label, action) in QUICK_ACTIONS {
+      let mut tile = b.h_row(8.0, false);
+      b.style_div(&mut tile, |s| {
+         s.length(s.at.size[0], fraction(0.25));
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+         s.lengths(&s.at.corner_radii, gpui_px(6.0));
+         s.pad_xy(12.0, 9.0);
+         s.solid_background(Theme::alpha(b.theme.border, 0.16));
+      });
+      #[cfg(all(windows, x86_desktop))]
+      crate::gpui::hover_background(&mut tile, id, Theme::alpha(b.theme.border, 0.32));
+      #[cfg(not(all(windows, x86_desktop)))]
+      let _ = id;
+      if let Some(mut glyph) = mana_icon(b, icon) {
+         b.push_any(&mut tile, &mut glyph);
+      }
+      if let Some(text) = b.text_line_weighted(label, b.theme.text, 14.0, Some(500.0)) {
+         tile = b.push_div(tile, text);
+      }
+      row = b.push_div(row, b.clickable(tile, action));
+   }
+   strip = b.push_div(strip, row);
+   strip
+}
+
+fn mana_icon(b: &Builder, name: &str) -> Option<RawAnyElement> {
+   let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(name.to_owned()))?;
+   b.svg(path, 18.0, b.theme.text)
 }
 
 /// Discord's staff switches, Sunbird's developer mode, and the runtime
 /// controls.
 fn developer_card(b: &Builder) -> RawDiv {
-   let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
+   let mut dev_card = b.v_stack(12.0);
    dev_card = b.push_div(
       dev_card,
       b.switch_row(
@@ -82,7 +140,7 @@ fn developer_card(b: &Builder) -> RawDiv {
       dev_card,
       b.action_row(
          "sunbird-open-devtools",
-         "Runtime Console & DevTools",
+         "Runtime Console",
          &format!(
             "Evaluate JavaScript in QuickJS and view live runtime logs ({}).",
             phoenix_ui_desktop::DEVTOOLS_SHORTCUT
@@ -104,7 +162,7 @@ fn developer_card(b: &Builder) -> RawDiv {
       (
          "Restart Discord with every plugin off for one start, to find one that crashes or \
           freezes it. Your plugin choices are kept.",
-         "Restart Without Plugins",
+         "Restart",
          Action::RestartWithoutPlugins,
       )
    };
@@ -120,18 +178,34 @@ fn developer_card(b: &Builder) -> RawDiv {
          action,
       ),
    );
+   let failed = crate::health::snapshot().feature_failures();
+   if !failed.is_empty() {
+      let names = failed
+         .iter()
+         .map(|patch| patch.name)
+         .collect::<Vec<_>>()
+         .join(", ");
+      dev_card = b.push_div(dev_card, b.divider());
+      dev_card = b.push_div(
+         dev_card,
+         b.text_block(
+            "Unavailable on This Discord Build",
+            &format!("These features stay off until Kittycord supports this build: {names}."),
+         ),
+      );
+   }
    dev_card
 }
 
 /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
 fn startup_card(b: &Builder) -> RawDiv {
    let config = crate::config::load();
-   let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
+   let mut start_card = b.v_stack(12.0);
    start_card = b.push_div(
       start_card,
       b.switch_row(
          "sunbird-auto-start",
-         "Start Kittycord on login",
+         "Start on Login",
          Some("Open Discord with Kittycord when you sign in to your computer."),
          config.auto_start,
          Action::SetStartupSetting(|config, on| config.auto_start = on),
@@ -144,7 +218,7 @@ fn startup_card(b: &Builder) -> RawDiv {
          start_card,
          b.switch_row(
             "sunbird-start-minimized",
-            "Start minimized on login",
+            "Start Minimized",
             Some("Open Discord in the system tray when Kittycord starts at Windows sign-in."),
             config.start_minimized,
             Action::SetStartupSetting(|config, on| config.start_minimized = on),
@@ -156,31 +230,12 @@ fn startup_card(b: &Builder) -> RawDiv {
       start_card,
       b.switch_row(
          "sunbird-auto-update",
-         "Auto-update Kittycord on launch",
+         "Automatic Updates",
          Some("Download the newest Kittycord loader each time the launcher starts Discord."),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
    );
-   let failed = crate::health::snapshot().feature_failures();
-   if !failed.is_empty() {
-      let names = failed
-         .iter()
-         .map(|patch| patch.name)
-         .collect::<Vec<_>>()
-         .join(", ");
-      start_card = b.push_div(start_card, b.divider());
-      start_card = b.push_div(
-         start_card,
-         b.text_block(
-            "Patch Health",
-            &format!(
-               "Some features did not hook on this Discord build and are off: {names}. The rest \
-                of Kittycord works."
-            ),
-         ),
-      );
-   }
    start_card
 }
 

@@ -723,6 +723,12 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
 /// The import buttons and the last action's result, then a card per theme.
 pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
    let supported = mana_theme::is_supported();
+   let root = super::general::section(
+      b,
+      root,
+      "Themes",
+      "One theme shows at a time. Turning it off brings back Discord's colors.",
+   );
    let root = b.push_div(root, toolbar(b, supported));
    let active = looks::active_file();
    let cards = gpui_theme::list(&looks::themes_dir())
@@ -733,7 +739,6 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
       root,
       grid(
          b,
-         "Themes",
          cards,
          "Import a .theme.css file or link, or put one in the themes folder.",
       ),
@@ -745,19 +750,12 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
 fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
    let mut row = b.h_row(10.0, true);
-   if let Some(about) = b.text_line(
-      "One theme shows at a time. Turning it off brings back Discord's colors.",
-      b.theme.muted,
-      13.0,
-   ) {
-      row = b.push_div(row, about);
-   }
    let mut actions = b.h_row(6.0, false);
    for (id, label, variant, action) in [
       (
          "sunbird-theme-import-file",
          "+ File",
-         BtnVariant::Primary,
+         BtnVariant::Secondary,
          Action::ImportThemeFile,
       ),
       (

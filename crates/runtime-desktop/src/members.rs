@@ -65,6 +65,7 @@ enum CacheEntry {
 }
 
 const MAX_CACHE_ENTRIES: usize = 8192;
+const INLINE_WASM_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 /// Snowflakes from 2015 on are far above this, so anything below is not an id.
 pub const MIN_SNOWFLAKE: u64 = 1 << 40;
 
@@ -84,7 +85,10 @@ impl Place {
       match self {
          Self::Members => {
             #[cfg(any(x86_desktop, target_os = "macos"))]
-            redraw::invalidate_or_fallback(&[Target::Members, Target::Dms]);
+            {
+               redraw::invalidate(&[Target::Dms]);
+               redraw::invalidate_or_fallback(&[Target::Members]);
+            }
             #[cfg(not(any(x86_desktop, target_os = "macos")))]
             crate::accessories::invalidate_discord_windows();
          },
@@ -318,9 +322,38 @@ impl Decorations {
          let _ = self.ensure_worker().send(user_id);
          return None;
       };
+      if self.wasm_active()
+         && let Some(wasm) = self.wasm_now(user_id)
+      {
+         items.extend(wasm);
+         items.sort_by_key(|a| a.priority);
+         if let Ok(mut map) = self.cache.write() {
+            map.insert(user_id, CacheEntry::Ready(items.clone()));
+         }
+         return (!items.is_empty()).then_some(items);
+      }
       items.sort_by_key(|a| a.priority);
       self.store_js(user_id, items.clone());
       (!items.is_empty()).then_some(items)
+   }
+
+   fn wasm_now(&self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+      if self.slow.load(Ordering::Relaxed) {
+         return None;
+      }
+      let started = std::time::Instant::now();
+      let mut items = Vec::new();
+      for &(decoration, side) in self.place.wasm() {
+         items.extend(
+            phoenix_runtime::wasm_decorate_now(decoration, user_id)?
+               .iter()
+               .map(|rendered| RenderedAccessory::from_wasm(rendered, side)),
+         );
+      }
+      if started.elapsed() > INLINE_WASM_BUDGET && !self.slow.swap(true, Ordering::Relaxed) {
+         log::warn!("desktop decorations: a wasm render took {:?}, rendering off the UI thread", started.elapsed());
+      }
+      Some(items)
    }
 }
 
