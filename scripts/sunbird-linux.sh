@@ -321,6 +321,19 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    rm -f "\$tmp"
 fi
 unset SUNBIRD_SELF_UPDATED
+# Discord's own installer adds a phoenix-<version> folder for each build and
+# deletes old ones, so a saved build there gives way to the newest one.
+case \$discord in
+   */phoenix-[0-9]*/*)
+      builds=\${discord%/phoenix-[0-9]*/*}
+      rest=\${discord#"\$builds"/phoenix-*/}
+      newest=\$(for dir in "\$builds"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
+         case \${dir##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
+         [ -e "\$dir/\$rest" ] && printf '%s\\n' "\${dir##*/phoenix-}"
+      done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+      [ -n "\$newest" ] && discord=\$builds/phoenix-\$newest/\$rest
+      ;;
+esac
 # The Discord build this start runs: one Sunbird's Updater tab staged, which
 # the swap below moves in, else the one install-discord.sh recorded, else the
 # one Sunbird last saw in this AppImage (its runtime keys that by the file's

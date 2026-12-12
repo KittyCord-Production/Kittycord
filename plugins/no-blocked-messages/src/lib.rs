@@ -14,6 +14,7 @@ use sunbird::plugin::{
       Filter,
       Payload,
       Subscription,
+      subscribe,
    },
    host::now,
    json::Value,
@@ -22,9 +23,14 @@ use sunbird::plugin::{
       write,
    },
    rewrite::{
+      enqueue,
       intercept,
    },
    storage,
+   stores::{
+      Cell,
+      sql,
+   },
 };
 use sunbird_sdk::{
    Api,
@@ -100,6 +106,15 @@ impl State {
       };
       self.blocked.iter().any(|id| id == user_id)
          || (Options::load().apply_to_ignored && self.ignored.iter().any(|id| id == user_id))
+   }
+
+   /// Every user whose messages are hidden now.
+   fn hidden(&self) -> Vec<String> {
+      let mut ids = self.blocked.clone();
+      if Options::load().apply_to_ignored {
+         ids.extend(self.ignored.iter().cloned());
+      }
+      ids
    }
 
    fn apply_relationship(&mut self, rel: &Value) {
@@ -238,19 +253,129 @@ fn query_value(query: &[(String, String)], key: &str) -> Option<String> {
       .map(|(_, value)| value.clone())
 }
 
-async fn load_relationships() -> Result<(), String> {
-   let response = sunbird::plugin::discord::get("/users/@me/relationships".to_owned()).await?;
-   if !(200..300).contains(&response.status) {
-      return Err(format!("relationships HTTP {}", response.status));
-   }
-   let Some(data) = Value::parse(&response.body) else {
-      return Err("relationships JSON".to_owned());
+/// Relationships as Phoenix stores them. Ignoring someone who is not a friend
+/// leaves a type 0 entry that READY carries but `/users/@me/relationships`
+/// leaves out, so the API alone never sees most ignored users.
+async fn stored_relationships() -> Vec<Value> {
+   let rows = match sql(
+      "SELECT CAST(v AS TEXT) FROM relationships".to_owned(),
+      Vec::new(),
+   )
+   .await
+   {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("reading Phoenix's relationships: {err}"),
+         );
+         return Vec::new();
+      },
    };
-   if data.kind() != sunbird::plugin::json::Kind::Array {
-      return Err("relationships is not a JSON array".to_owned());
+   rows
+      .rows
+      .into_iter()
+      .filter_map(|row| {
+         match row.into_iter().next()? {
+            Cell::Text(text) => Value::parse(&text),
+            Cell::Blob(bytes) => Value::parse(&String::from_utf8(bytes).ok()?),
+            _ => None,
+         }
+      })
+      .collect()
+}
+
+/// Replaces the state with `fetched` plus the stored relationships it lacks.
+async fn replace_relationships(fetched: Vec<Value>) {
+   let mut list = fetched;
+   for rel in stored_relationships().await {
+      let id = relationship_id(&rel);
+      if id.is_some() && !list.iter().any(|known| relationship_id(known) == id) {
+         list.push(rel);
+      }
    }
-   STATE.with_borrow_mut(|state| state.replace_from_list(&data.items()));
-   Ok(())
+   STATE.with_borrow_mut(|state| state.replace_from_list(&list));
+}
+
+async fn load_relationships() -> Result<(), String> {
+   let fetched = async {
+      let response = sunbird::plugin::discord::get("/users/@me/relationships".to_owned()).await?;
+      if !(200..300).contains(&response.status) {
+         return Err(format!("relationships HTTP {}", response.status));
+      }
+      let Some(data) = Value::parse(&response.body) else {
+         return Err("relationships JSON".to_owned());
+      };
+      if data.kind() != sunbird::plugin::json::Kind::Array {
+         return Err("relationships is not a JSON array".to_owned());
+      }
+      Ok(data.items())
+   }
+   .await;
+   match fetched {
+      Ok(list) => {
+         replace_relationships(list).await;
+         Ok(())
+      },
+      Err(err) => {
+         // Phoenix's store still knows them before the session is up.
+         let stored = stored_relationships().await;
+         if !stored.is_empty() {
+            STATE.with_borrow_mut(|state| {
+               let retry = state.retry;
+               state.replace_from_list(&stored);
+               state.retry = retry;
+            });
+         }
+         Err(err)
+      },
+   }
+}
+
+/// Drops what Phoenix already holds from `users`, which the hooks never saw:
+/// messages cached or drawn before the user was blocked or ignored, or before
+/// the plugin started. Phoenix keeps each message under `<channel>:<message>`.
+async fn purge(users: Vec<String>) {
+   if users.is_empty() {
+      return;
+   }
+   let marks = vec!["?"; users.len()].join(",");
+   let query = format!(
+      "SELECT k FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN \
+       ({marks})"
+   );
+   let rows = match sql(query, users).await {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(Level::Warn, &format!("reading Phoenix's messages: {err}"));
+         return;
+      },
+   };
+   let mut dropped = 0;
+   for row in rows.rows {
+      let key = match row.into_iter().next() {
+         Some(Cell::Text(text)) => text,
+         Some(Cell::Blob(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+         _ => continue,
+      };
+      let Some((channel, message)) = key.split_once(':') else {
+         continue;
+      };
+      let (Ok(channel), Ok(message)) = (channel.parse::<u64>(), message.parse::<u64>()) else {
+         continue;
+      };
+      let delete = format!(r#"{{"id":"{message}","channel_id":"{channel}"}}"#);
+      match enqueue(Event::MessageDelete.name(), &delete) {
+         Ok(()) => dropped += 1,
+         Err(err) => {
+            write(Level::Warn, &format!("dropping a cached message: {err:?}"));
+            return;
+         },
+      }
+   }
+   if dropped > 0 {
+      write(Level::Info, &format!("dropped {dropped} cached messages"));
+   }
 }
 
 async fn full_page(channel_path: &str, direction: &str, page: &[Value]) -> Option<Vec<String>> {
@@ -313,8 +438,9 @@ struct NoBlockedMessages;
 #[sunbird_sdk::plugin(
       grants: [rewrite, discord_write],
    description: "Hides messages from blocked (and optionally ignored) users completely",
-   version: "1.1.2",
+   version: "1.2.0",
    author: "Nachtasyl",
+   restart: true,
    tags: Hook,
    settings: Options,
 )]
@@ -342,7 +468,7 @@ impl Plugin for NoBlockedMessages {
          (Hook::RelationshipUpdate, Event::RelationshipUpdate.name()),
          (Hook::RelationshipRemove, Event::RelationshipRemove.name()),
       ] {
-         hooks.push(intercept(tag.into(), name, all)?);
+         hooks.push(subscribe(tag.into(), name, all)?);
       }
       HOOKS.set(hooks);
       let interceptors = vec![
@@ -365,7 +491,29 @@ impl Plugin for NoBlockedMessages {
             });
          });
       }
+      purge(STATE.with(|state| state.borrow().hidden())).await;
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, _options: Options) {
+      purge(STATE.with(|state| state.borrow().hidden())).await;
+   }
+
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      let json = payload.json();
+      let was = STATE.with(|state| state.borrow().hidden());
+      match tag {
+         Hook::RelationshipAdd | Hook::RelationshipUpdate => {
+            STATE.with_borrow_mut(|state| state.apply_relationship(&json));
+         },
+         Hook::RelationshipRemove => {
+            STATE.with_borrow_mut(|state| state.remove_relationship(&json));
+         },
+         _ => return,
+      }
+      let mut now = STATE.with(|state| state.borrow().hidden());
+      now.retain(|id| !was.contains(id));
+      purge(now).await;
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
@@ -377,14 +525,6 @@ impl Plugin for NoBlockedMessages {
             } else {
                rewrite_handler::Verdict::Keep
             }
-         },
-         Hook::RelationshipAdd | Hook::RelationshipUpdate => {
-            STATE.with_borrow_mut(|state| state.apply_relationship(&json));
-            rewrite_handler::Verdict::Keep
-         },
-         Hook::RelationshipRemove => {
-            STATE.with_borrow_mut(|state| state.remove_relationship(&json));
-            rewrite_handler::Verdict::Keep
          },
          _ => rewrite_handler::Verdict::Keep,
       }
@@ -403,7 +543,7 @@ impl Plugin for NoBlockedMessages {
          let text = body.text()?;
          let data = Value::parse(&text)?;
          if data.kind() == sunbird::plugin::json::Kind::Array {
-            STATE.with_borrow_mut(|state| state.replace_from_list(&data.items()));
+            replace_relationships(data.items()).await;
          }
          return None;
       }

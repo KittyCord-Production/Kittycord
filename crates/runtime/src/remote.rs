@@ -43,6 +43,7 @@ use serde_json::value::RawValue;
 use crate::{
    Chosen,
    Control,
+   MountSlot,
    PluginInfo,
    Setting,
    update::{
@@ -875,6 +876,7 @@ pub enum Done<'a> {
    Disabled(&'a str),
    Saved(&'a str),
    Pressed(&'a str),
+   Button(MountSlot),
 }
 
 fn update_state() -> Reply {
@@ -1018,6 +1020,20 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
          };
          crate::press(name, &req.key);
          ok_json(&Done::Pressed(&req.key))
+      },
+      ("GET", Some("buttons")) => ok_json(&crate::wasm_slots(name)),
+      ("POST", Some("buttons")) => {
+         #[derive(Deserialize)]
+         struct ButtonRequest {
+            slot: MountSlot,
+         }
+         let Ok(req) = serde_json::from_slice::<ButtonRequest>(body) else {
+            return err("400 Bad Request", "expected JSON {slot}");
+         };
+         if !crate::wasm_slot_press(name, req.slot) {
+            return err("404 Not Found", "the plugin has no button in that slot");
+         }
+         ok_json(&Done::Button(req.slot))
       },
       _ => err("404 Not Found", "unknown plugin route"),
    }

@@ -25,7 +25,7 @@ const fn sext(value: u32, bits: u32) -> i32 {
 }
 
 /// `ThumbExpandImm` of the 12-bit `i:imm3:imm8`.
-const fn expand(imm12: u32) -> u32 {
+pub const fn expand(imm12: u32) -> u32 {
    let imm8 = imm12 & 0xFF;
    if imm12 >> 10 == 0 {
       match (imm12 >> 8) & 3 {
@@ -518,6 +518,17 @@ fn wide_op(
                offset,
                size,
             }
+         }
+      },
+      // `ldr.w`, `ldrb.w` and `ldrh.w` of `[rn, rm, lsl #imm2]`.
+      _ if matches!(hw1 & 0xFFF0, 0xF810 | 0xF830 | 0xF850) && hw2 & 0x0FC0 == 0 && rn != 15 => {
+         Op::LoadIndexed {
+            reg:    rt as Reg,
+            base:   rn as Reg,
+            index:  (hw2 & 0xF) as Reg,
+            scale:  1 << ((hw2 >> 4) & 3),
+            offset: 0,
+            size:   1 << ((hw1 >> 5) & 3),
          }
       },
       _ if hw1 & 0xFFF0 == 0xF8D0 => mem(4, false),

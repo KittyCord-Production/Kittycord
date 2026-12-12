@@ -98,6 +98,7 @@
               pkgs.cargo-ndk
               pkgs.esbuild
               pkgs.jdk_headless
+              pkgs.llvmPackages.clang
               pkgs.nushell
               pkgs.rust-analyzer
               pkgs.typescript

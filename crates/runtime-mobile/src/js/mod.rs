@@ -1,10 +1,11 @@
 //! The mobile share of the `phoenix` object: `phoenix.ui`, `phoenix.commands`,
-//! `phoenix.bridge` and the message box hooks.
+//! `phoenix.bridge`, `phoenix.themes` and the message box hooks.
 
 pub mod bridge;
 pub mod messages;
 pub mod mount;
 pub mod page;
+pub mod themes;
 pub mod ui;
 pub mod view;
 pub mod wire;

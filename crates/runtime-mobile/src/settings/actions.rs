@@ -9,6 +9,12 @@ use phoenix_runtime::{
    installer::Installed,
    update::Catalog,
 };
+use phoenix_themes::{
+   Param,
+   ParamKind,
+   Picked,
+};
+use serde_json::Value;
 
 use crate::settings::{
    Field,
@@ -16,6 +22,7 @@ use crate::settings::{
    LOG_QUEUED,
    Press,
    TITLE,
+   WORKER,
    settings,
    theme::Color,
 };
@@ -36,9 +43,18 @@ pub fn act(job: &Job) {
       | Job::Refresh
       | Job::ThemeChanged => {},
       Job::Submit(field) => submit(field),
+      Job::PickedTheme(ref picked) => {
+         let result = match picked {
+            Ok(Some((file, bytes))) => crate::themes::looks::import(file, bytes),
+            Ok(None) => return,
+            Err(err) => Err(format!("The file picker failed: {err}")),
+         };
+         theme_status(result);
+      },
       Job::Picked(ref picked) => {
          match picked {
             Ok(Some((file, bytes))) => {
+               let file = if file.is_empty() { "plugin.js" } else { file };
                installed(phoenix_runtime::install_file(file, bytes.clone()), file);
             },
             Ok(None) => {},
@@ -65,6 +81,8 @@ fn submit(field: Field) {
       Field::Install if !input.is_empty() => {
          installed(phoenix_runtime::install(input), input);
       },
+      Field::ThemeUrl if !input.is_empty() => theme_status(crate::themes::looks::download(input)),
+      Field::ThemeParam(theme, at) => pick_param(theme, at, |param, _| typed(param, input)),
       Field::Setting(index, at) => {
          let Some(plugin) = plugin(index) else {
             return;
@@ -93,13 +111,19 @@ fn submit(field: Field) {
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
-      Field::Eval | Field::Install | Field::Code(_) => {},
+      Field::Eval | Field::Install | Field::ThemeUrl | Field::Code(_) => {},
    }
 }
 
 fn press(pressed: Press) {
    match pressed {
-      Press::PickFile => crate::picker::pick(),
+      Press::PickFile => crate::picker::pick(crate::settings::picked),
+      Press::PickTheme => crate::picker::pick(crate::settings::picked_theme),
+      Press::ToggleTheme(index) => toggle_theme(index),
+      Press::DeleteTheme(index) => delete_theme(index),
+      Press::ThemeParam(theme, at, option) => {
+         pick_param(theme, at, |param, picked| press_value(param, picked, option));
+      },
       // The editor starts from the plugin's code, kept as the field's draft.
       Press::EditCode(index) => {
          if let Some(plugin) = plugin(index)
@@ -185,12 +209,97 @@ fn press(pressed: Press) {
          crate::discord_update::start();
       },
       Press::OpenMain
+      | Press::OpenThemes
       | Press::OpenConsole
       | Press::OpenPlugin(_)
+      | Press::OpenTheme(_)
       | Press::OpenDiscordUpdate
       | Press::Measure
       | Press::Back => {},
    }
+}
+
+fn toggle_theme(index: usize) {
+   use crate::themes::looks::{
+      self,
+      Owner,
+   };
+   let Some(theme) = looks::list().into_iter().nth(index) else {
+      return;
+   };
+   if looks::active_file().as_deref() == Some(theme.file.as_str()) {
+      looks::clear();
+   } else if let Err(err) = looks::apply_file(Owner::Settings, &theme.file) {
+      theme_status(Err(err));
+   }
+}
+
+/// Saves what `value` picks for parameter `at` of the theme showing, once
+/// the parameter takes it and it differs from what is picked now.
+fn pick_param(theme: usize, at: usize, value: impl FnOnce(&Param, &Picked) -> Option<Value>) {
+   use crate::themes::looks;
+   let Some((file, param)) = looks::list().into_iter().nth(theme).and_then(|theme| {
+      let param = theme.params.into_iter().nth(at)?;
+      Some((theme.file, param))
+   }) else {
+      return;
+   };
+   let mut picked = looks::picked(&file);
+   let Some(value) = value(&param, &picked).and_then(|value| param.accept(&value)) else {
+      return;
+   };
+   if param.value(&picked) != value {
+      picked.insert(param.name, value);
+      looks::set_picked(&file, picked);
+   }
+}
+
+/// What a press on `param` picks: the other state of a switch, or option
+/// `option` of a select.
+fn press_value(param: &Param, picked: &Picked, option: usize) -> Option<Value> {
+   match &param.kind {
+      ParamKind::Switch { .. } => Some(Value::Bool(param.value(picked) != Value::Bool(true))),
+      ParamKind::Select { options } => options.get(option).cloned().map(Value::String),
+      ParamKind::Number { .. } | ParamKind::Color { .. } => None,
+   }
+}
+
+/// What typed `text` gives a number or color parameter. A color takes six
+/// digits only, so "#123" on the way to "#123456" applies nothing.
+fn typed(param: &Param, text: &str) -> Option<Value> {
+   match param.kind {
+      ParamKind::Number { .. } => {
+         serde_json::Number::from_f64(text.parse().ok()?).map(Value::Number)
+      },
+      ParamKind::Color { .. } => {
+         let digits = text.strip_prefix('#').unwrap_or(text);
+         (digits.len() == 6).then(|| Value::String(format!("#{digits}")))
+      },
+      ParamKind::Switch { .. } | ParamKind::Select { .. } => None,
+   }
+}
+
+/// The first press arms a theme's Delete and the second deletes it.
+fn delete_theme(index: usize) {
+   let Some(theme) = crate::themes::looks::list().into_iter().nth(index) else {
+      return;
+   };
+   theme_status(crate::themes::looks::delete(&theme.file));
+}
+
+/// Logs a theme import or delete and keeps it for the Themes page.
+fn theme_status(result: Result<String, String>) {
+   let status = match result {
+      Ok(done) => {
+         log::info!("themes: {done}");
+         (format!("{done}."), Color::String.argb())
+      },
+      Err(err) => {
+         log::warn!("themes: {err}");
+         (err, Color::Error.argb())
+      },
+   };
+   settings().theme_status = Some(status);
 }
 
 /// Saves the other update channel and asks it for updates, which offer its
@@ -220,8 +329,8 @@ fn check_updates() {
    std::thread::spawn(crate::discord_update::check);
 }
 
-/// Flips a listed plugin's switch. An absent plugin installs, an installed one
-/// uninstalls, and one bundled in the APK, which cannot go, turns on or off.
+/// Installs a plugin the site lists, or uninstalls a downloaded copy. One
+/// bundled in the APK stays.
 fn listed(index: usize) {
    let Catalog::Loaded(listed) = phoenix_runtime::update::catalog() else {
       return;
@@ -236,15 +345,25 @@ fn listed(index: usize) {
       .cloned();
    match present {
       None => {
-         installed(
-            phoenix_runtime::update::install_listed(&plugin.name),
-            &plugin.name,
-         );
+         let name = plugin.name.clone();
+         {
+            let mut state = settings();
+            if state.installing.contains(&name) {
+               return;
+            }
+            state.installing.push(name.clone());
+         }
+         // Off the worker, so the page shows the download while it runs and
+         // a second tap finds it underway.
+         std::thread::spawn(move || {
+            installed(phoenix_runtime::update::install_listed(&name), &name);
+            settings().installing.retain(|other| *other != name);
+            if let Some(worker) = WORKER.get() {
+               let _ = worker.send(Job::Refresh);
+            }
+         });
       },
-      Some(info) if !info.installed => {
-         phoenix_runtime::set_enabled(&info.name, !info.state.is_on());
-      },
-      Some(info) => {
+      Some(info) if info.installed => {
          settings().install_status = Some(match phoenix_runtime::uninstall(&info.name) {
             Ok(outcome) => {
                (
@@ -255,6 +374,7 @@ fn listed(index: usize) {
             Err(err) => (format!("Uninstall failed: {err}"), Color::Error.argb()),
          });
       },
+      Some(_) => {},
    }
 }
 

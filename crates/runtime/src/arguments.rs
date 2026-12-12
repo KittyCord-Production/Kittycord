@@ -431,16 +431,17 @@ fn invoke(
    path: &[String],
    input: Input<'_>,
 ) -> Result<Invocation, String> {
+   let invocation = |path, parameters: &[Parameter], input: Input<'_>| {
+      Ok(Invocation {
+         path,
+         arguments: parse(parameters, input)?,
+      })
+   };
    if subcommands.is_empty() {
       if let Some(word) = path.first() {
          return Err(format!("there is no subcommand {word}"));
       }
-      return parse(parameters, input).map(|arguments| {
-         Invocation {
-            path: Vec::new(),
-            arguments,
-         }
-      });
+      return invocation(Vec::new(), parameters, input);
    }
    match input {
       Input::Typed(text) => {
@@ -451,11 +452,7 @@ fn invoke(
             .collect::<Vec<_>>()
             .join(" ");
          let (leaf, rest) = route(subcommands, &line)?;
-         let arguments = parse(&leaf.parameters, Input::Typed(rest))?;
-         Ok(Invocation {
-            path: leaf.path,
-            arguments,
-         })
+         invocation(leaf.path, &leaf.parameters, Input::Typed(rest))
       },
       Input::Picked(picked) => {
          let leaf = leaf_at(subcommands, path).ok_or_else(|| {
@@ -466,11 +463,7 @@ fn invoke(
                .join(", ");
             format!("pick one of {paths}")
          })?;
-         let arguments = parse(&leaf.parameters, Input::Picked(picked))?;
-         Ok(Invocation {
-            path: leaf.path,
-            arguments,
-         })
+         invocation(leaf.path, &leaf.parameters, Input::Picked(picked))
       },
    }
 }

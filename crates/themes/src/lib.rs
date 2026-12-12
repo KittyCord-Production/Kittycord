@@ -8,6 +8,7 @@ pub mod color;
 pub mod css;
 pub mod import;
 pub mod manifest;
+pub mod mobile;
 pub mod params;
 pub mod spec;
 pub mod store;

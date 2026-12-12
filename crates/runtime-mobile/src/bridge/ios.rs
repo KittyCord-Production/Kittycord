@@ -258,6 +258,7 @@ unsafe extern "C" fn dispatch(
    // SAFETY: the host calls this on the guest thread, so each delivery runs
    // with the guest idle.
    let result = unsafe { deliver(original, data, frame, out) };
+   crate::themes::tick();
    // Deferred frames already passed the filters that queued them.
    for pending in bridge::take_deferred() {
       // SAFETY: as above, the guest returned from the frame before.

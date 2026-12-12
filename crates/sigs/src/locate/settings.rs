@@ -617,7 +617,9 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
 
    let name = ix.func(settings_label(ix)?.func)?;
    let hash = ix.isa.slot_arg(2).ok_or("no hash register")?;
-   let steps = name.steps();
+   // 2.0.101321's macOS build loads the key, hash and English default in
+   // outlined stubs, so a stub can be the last call after the hash.
+   let steps = name.flat_steps();
    let translate = steps
       .iter()
       .enumerate()
@@ -632,6 +634,9 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       })
       .next_back()
       .ok_or("the page-name function translates nothing")?;
+   if ix.outlined(translate, 12).is_some() {
+      return Err(format!("the page-name function's translate {translate:#x} is a stub"));
+   }
 
    let sidebar = sidebar_render(ix)?.0.start;
    let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;

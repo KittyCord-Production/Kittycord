@@ -403,6 +403,9 @@ interface ui {
    enum tap-modifier { ctrl, shift }
    /// Requires this key on desktop (Ctrl means Command on macOS). Touch gestures ignore it.
    add-double-tap-with-modifier: func(tag: u32, modifier: option<tap-modifier>) -> result<mounted, ui-error>;
+   /// Asks `voice-join-handler.on-voice-join-request` each time the user picks a voice channel
+   /// to join on desktop, before Discord connects. Desktop only.
+   hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
@@ -475,4 +478,19 @@ interface menu-handler {
    /// A press on a menu row added with `add-menu-action`, on the thing the menu is on. `child` is
    /// the index of the submenu row pressed, if one was.
    on-menu-action: async func(tag: u32, child: option<u32>, target: menu-target, id: snowflake);
+}
+
+/// Apart from `ui-handler` so plugins built before it still load.
+interface voice-join-handler {
+   use types.{snowflake};
+
+   enum verdict {
+      keep,
+      /// Cancels the join, and Discord stays where it was.
+      drop,
+   }
+
+   /// The user picked voice channel `channel` to join, and Discord has not connected yet. Runs on
+   /// Discord's UI thread, so it answers without waiting on anything.
+   on-voice-join-request: func(tag: u32, channel: snowflake) -> verdict;
 }

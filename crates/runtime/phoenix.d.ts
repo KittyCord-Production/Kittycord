@@ -967,6 +967,7 @@ declare namespace Phoenix {
   }
 
   type SettingSpec =
+    /// On or off. The plugin may assign it itself, which skips `onChange`.
     | (SpecBase & { type: "switch"; default?: boolean; onChange?(value: boolean): void })
     | (SpecBase & {
         type: "text";
@@ -1012,9 +1013,9 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "notice" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "switch" | "notice" } ? never : K]: SettingValue<S[K]>;
   } & {
-    -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
+    -readonly [K in keyof S as S[K] extends { type: "select" | "switch" } ? K : never]: SettingValue<S[K]>;
   };
 
   interface Settings {
@@ -1022,6 +1023,13 @@ declare namespace Phoenix {
     /// the user's current choice, so read it when needed instead of caching it. Text and number
     /// fields save when the keyboard's go key is pressed.
     define<const S extends Record<string, SettingSpec>>(schema: S): SettingValues<S>;
+    /// Offers to restart Discord once the user leaves Sunbird's settings, for a change that
+    /// applies only after a restart. A plugin whose every change does sets `restart` in its
+    /// manifest instead.
+    requestRestart(): void;
+    /// Takes back this plugin's restart request, as when a setting is flipped back before the
+    /// user leaves.
+    cancelRestart(): void;
   }
 
   interface Api {
@@ -1069,7 +1077,7 @@ declare namespace Phoenix {
     readonly bridge: Bridge;
     /// The plugin's own native library. Present with `native` once the user accepted it.
     readonly native?: Native;
-    /// `.theme.css` themes on Desktop Phoenix.
+    /// `.theme.css` and `.theme.json` themes, on Desktop Phoenix and on phones.
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
     readonly spotify?: Spotify;
@@ -1110,12 +1118,13 @@ declare namespace Phoenix {
 
   /// A theme sets `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--bg-elevated`,
   /// `--accent-color`, `--text-normal`, `--text-muted`, `--ui-border-color`, and `--radius-scale`
-  /// in a `.theme.css` or `.theme.json` file. Unloading the plugin that applied one brings back
-  /// Discord's colors.
+  /// in a `.theme.css` or `.theme.json` file. Phones also take Vendetta and Bunny themes and
+  /// color every slot a file names, but no `--radius-scale`. Unloading the plugin that applied one
+  /// brings back Discord's colors.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;
-    /// The `*.theme.css` files in the themes folder, by file name.
+    /// The `*.theme.css` and `*.theme.json` files in the themes folder, by file name.
     list(): InstalledTheme[];
     /// Applies a theme from `list()` and keeps it after a restart until `clear()`, `setCss()`, or
     /// unloading the plugin.
@@ -1127,6 +1136,7 @@ declare namespace Phoenix {
     /// Returns the persisted quick-CSS overlay from `themes.json`.
     quickCss(): string;
     clear(): void;
+    /// Opens the themes folder in the file manager. Throws on phones, which have none.
     openThemesDir(): void;
   }
 
@@ -1149,6 +1159,9 @@ declare namespace Phoenix {
     /// `2026.11.27`. Updates needing a newer loader wait, and such a copy fails
     /// to load, until Phoenix Unlock updates.
     minSunbird?: string;
+    /// Its switch and settings apply only after Discord restarts. Changing either offers a
+    /// restart when the user leaves Sunbird's settings.
+    restart?: true;
     permissions?: Permission[];
   }
 

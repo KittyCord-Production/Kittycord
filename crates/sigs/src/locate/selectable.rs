@@ -46,6 +46,9 @@ const REGION_NAME: &[u8] = b"scope";
 /// Constructors and `into_any_element` thunks run this short.
 const SHORT: usize = 0x100;
 
+/// An `on_action` listener: a `TypeId` check and one call.
+const LISTENER: usize = 0x80;
+
 /// `SelectableText`, a `RenderOnce` moved into its `into_any_element`.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TextLayout {
@@ -187,6 +190,31 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
       region_into_any,
       location,
    })
+}
+
+/// `fn(selection: &Rc<_>, cx: &mut App) -> bool`, which writes what the
+/// selection holds to the clipboard and says whether it held anything. The
+/// handle's first `Rc` is the selection.
+///
+/// Discord binds Ctrl+C to it only in its message views' key context, through
+/// `on_action` listeners small enough to tell apart from the one other
+/// function here that ends `cmp _, -1; setne`.
+pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("selection copy reads x86-64 code only".to_owned());
+   }
+   ix.source(SOURCE)
+      .filter(|func| {
+         func.steps().windows(2).any(|pair| {
+            matches!(pair[0].op, Op::Cmp { value: u64::MAX, .. })
+               && matches!(pair[1].native, Native::X86(Mnemonic::Setne))
+         }) && func
+            .callers()
+            .iter()
+            .any(|listener| listener.end - listener.start < LISTENER)
+      })
+      .one("selection copy")
+      .map(|copy| copy.start)
 }
 
 fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {

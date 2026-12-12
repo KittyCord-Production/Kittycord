@@ -13,6 +13,7 @@ memchr            = { workspace = true }
 phoenix-hook      = { workspace = true }
 phoenix-runtime   = { workspace = true }
 phoenix-sigs      = { workspace = true }
+phoenix-themes    = { workspace = true }
 phoenix-ui-mobile = { workspace = true }
 phoenix-wire      = { workspace = true }
 rquickjs          = { workspace = true }

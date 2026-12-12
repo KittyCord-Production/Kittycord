@@ -93,6 +93,7 @@ const banner = (manifest: Phoenix.Manifest): string => {
     manifest.warning && `// @warning ${manifest.warning}`,
     manifest.unlisted && '// @unlisted',
     manifest.minSunbird && `// @min-sunbird ${manifest.minSunbird}`,
+    manifest.restart && '// @restart',
     permissions.length > 0 && `// @permissions ${permissions.join(' ')}`,
   ].filter((line): line is string => typeof line === 'string').join('\n');
 };

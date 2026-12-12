@@ -22,6 +22,8 @@ use crate::{
       channel,
       gpui,
       gpui_layout,
+      hosted::radio::IdLayout,
+      scale_fade,
    },
 };
 
@@ -38,9 +40,10 @@ fn copy_regs(isa: Isa) -> Option<(Reg, Reg)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Clickable {
-   /// `new(out, id, id_len, label: &mut SharedString) -> out`, whose label
-   /// the tooltip shows.
+   /// `new(out, id.., label: &mut SharedString) -> out`, whose label the
+   /// tooltip shows, with the id as [`Clickable::id`] says.
    pub new:        usize,
+   pub id:         IdArg,
    /// `into_any(out: &mut AnyElement, clickable) -> out`.
    pub into_any:   usize,
    pub size:       usize,
@@ -50,6 +53,16 @@ pub struct Clickable {
    pub inner_size: usize,
    /// The tooltip placement byte: none while `0xFF`, 0 above, 1 below.
    pub tooltip:    usize,
+}
+
+/// How `Clickable::new` takes its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IdArg {
+   /// `new(out, id: *const u8, id_len, label)`, naming the id itself.
+   Str,
+   /// `new(out, id: &mut ElementId, label)`, moving in an id the caller built.
+   /// 101321 on arm64 takes it this way.
+   Element(IdLayout),
 }
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
@@ -80,16 +93,75 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
          })
          .map_err(|later| format!("{err}, and {later}"))
    })?;
-   let (inner, inner_size) = inner_block(ix, &ix.func(new)?)
+   let new_func = ix.func(new)?;
+   let (inner, inner_size) = inner_block(ix, &new_func)
       .ok_or_else(|| format!("Clickable::new {new:#x} copies no inner Div"))?;
    Ok(Clickable {
       new,
+      id: id_arg(ix, &new_func)?,
       into_any,
       size,
       inner,
       inner_size,
       tooltip,
    })
+}
+
+/// Whether `new` still reads a label after an id's data and length, or reads
+/// its label right after an id it loads through, from what its opening does
+/// with each argument before writing it or calling out. The second takes the
+/// named `ElementId` `ScaleFade` decodes, a `u64` key beside its name.
+fn id_arg(ix: &Index<'_>, new: &Func<'_>) -> Found<IdArg> {
+   let first = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
+   let steps = new.flat_steps();
+   let read = |index: usize| -> Option<bool> {
+      let arg = ix.isa.arg(index)?;
+      for step in &steps {
+         match step.op {
+            Op::Load { base, .. }
+            | Op::LoadPair { base, .. }
+            | Op::VecLoad { base, .. }
+            | Op::VecLoadPair { base, .. }
+               if base == arg =>
+            {
+               return Some(true);
+            },
+            Op::Move { src, .. } if src == arg => return Some(false),
+            Op::Offset { base, .. } if base == arg => return Some(false),
+            Op::Store { value, base, .. } if base == arg || value == Value::Reg(arg) => {
+               return Some(false);
+            },
+            Op::StorePair { values, base, .. } if base == arg || values.contains(&arg) => {
+               return Some(false);
+            },
+            Op::Call(_) => return None,
+            _ => {},
+         }
+         if step.writes & 1 << arg != 0 {
+            return None;
+         }
+      }
+      None
+   };
+   match (read(first), read(first + 1), read(first + 2)) {
+      (Some(false), Some(_), Some(_)) => Ok(IdArg::Str),
+      (Some(true), Some(_), None) => {
+         let fade = scale_fade::scale_fade(ix)?.layout;
+         Ok(IdArg::Element(IdLayout {
+            tag_at: fade.element_id_tag_off,
+            tag:    fade.element_id_tag,
+            key:    fade.element_id_key,
+            name:   fade.element_id_str,
+         }))
+      },
+      reads => {
+         Err(format!(
+            "Clickable::new {:#x} reads its arguments as {reads:?}, neither an id string nor an \
+             ElementId",
+            new.start
+         ))
+      },
+   }
 }
 
 /// `(new, size, tooltip)` from the channel toolbar's button builder.

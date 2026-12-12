@@ -34,6 +34,8 @@ pub enum Val {
    },
    Addr(usize),
    Imm(u64),
+   /// What the first call returned plus this, in [`walk_returned`].
+   Returned(isize),
 }
 
 impl Val {
@@ -47,6 +49,12 @@ impl Val {
             }
          },
          Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
+         Self::Returned(at) => {
+            match at.checked_add(by) {
+               Some(at) => Self::Returned(at),
+               None => Self::Unknown,
+            }
+         },
          Self::Unknown | Self::Imm(_) => Self::Unknown,
       }
    }
@@ -119,7 +127,21 @@ fn meet(into: &mut Regs, other: &Regs) {
 
 /// Calls `visit(index, step, regs)` for each step with the registers before
 /// it, `sp` starting at `Val::Stack(0)`.
-pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)) {
+pub fn walk(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+   walk_from(isa, steps, false, visit);
+}
+
+/// [`walk`], with the first call's return register as `Val::Returned(0)`.
+pub fn walk_returned(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+   walk_from(isa, steps, true, visit);
+}
+
+fn walk_from(
+   isa: Isa,
+   steps: &[Step],
+   mut returned: bool,
+   mut visit: impl FnMut(usize, &Step, &Regs),
+) {
    let sp = usize::from(isa.sp());
    let mut regs = [Val::Unknown; 32];
    regs[sp] = Val::Stack(0);
@@ -183,6 +205,10 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
             if isa.caller_saved() & 1 << reg != 0 {
                *val = Val::Unknown;
             }
+         }
+         if returned {
+            returned = false;
+            regs[usize::from(isa.ret())] = Val::Returned(0);
          }
       }
       if let Some((reg, by)) = step.writeback {

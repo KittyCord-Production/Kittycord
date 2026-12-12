@@ -88,6 +88,58 @@ fn text(string: Id) -> String {
       .into_owned()
 }
 
+/// Points the fat client at the Phoenix engine before it reads its launch
+/// defaults, so it boots into Phoenix instead of switching engines mid-flight
+pub fn force_engine() {
+   // SAFETY: popped below on the same thread.
+   let pool = unsafe { objc_autoreleasePoolPush() };
+   let defaults = send!(
+      send!(class(c"NSUserDefaults"), "alloc"; Id),
+      "initWithSuiteName:",
+      string("discord_fat_client") => Id;
+      Id
+   );
+   if defaults.is_null() {
+      log::warn!("engine: NSUserDefaults unavailable, keeping the current engine");
+   } else {
+      let launch = text(send!(
+         defaults,
+         "stringForKey:",
+         string("launch_client") => Id;
+         Id
+      ));
+      let unhealthy = send!(
+         defaults,
+         "integerForKey:",
+         string("unhealthy_phoenix_launches") => Id;
+         isize
+      );
+      if launch != "phoenix" {
+         log::info!("engine: launch_client {launch:?} -> \"phoenix\"");
+         send!(
+            defaults,
+            "setObject:forKey:",
+            string("phoenix") => Id,
+            string("launch_client") => Id;
+            ()
+         );
+      }
+      if unhealthy != 0 {
+         log::info!("engine: unhealthy_phoenix_launches {unhealthy} -> 0");
+         send!(
+            defaults,
+            "setInteger:forKey:",
+            0isize => isize,
+            string("unhealthy_phoenix_launches") => Id;
+            ()
+         );
+      }
+      send!(defaults, "release"; ());
+   }
+   // SAFETY: the pool pushed above.
+   unsafe { objc_autoreleasePoolPop(pool) };
+}
+
 pub fn send(request: &Request) -> Result<Response, FetchError> {
    if !request.url.starts_with("https://") && !request.url.starts_with("http://") {
       return Err(FetchError::NotHttp {

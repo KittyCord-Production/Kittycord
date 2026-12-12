@@ -1,9 +1,15 @@
 //! `phoenix.settings`, the settings a plugin defines and what the user chose.
 
+use std::sync::atomic::{
+   AtomicBool,
+   Ordering,
+};
+
 use rquickjs::{
    CatchResultExt,
    Ctx,
    Exception,
+   FromJs,
    Function,
    IntoJs,
    Object,
@@ -191,6 +197,16 @@ pub fn settings_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Ob
          define(&ctx, &name, &schema)
       })?,
    )?;
+   let name = plugin.to_owned();
+   settings.set(
+      "requestRestart",
+      Function::new(ctx.clone(), move || crate::request_restart(&name))?,
+   )?;
+   let name = plugin.to_owned();
+   settings.set(
+      "cancelRestart",
+      Function::new(ctx.clone(), move || crate::cancel_restart(&name))?,
+   )?;
    Ok(settings)
 }
 
@@ -300,39 +316,65 @@ fn choices(spec: &Object<'_>) -> rquickjs::Result<Vec<Choice>> {
       .collect()
 }
 
-/// A plugin picking select `key`'s option itself, as when what it applied
-/// differs from what the user tapped. It saves and redraws the setting without
-/// running `onChange`.
-fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: String) -> rquickjs::Result<()> {
+/// Whether a save of the chosen values is waiting for the engine.
+static SAVE_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// A plugin setting select `key`'s option or switch `key` itself, as when what
+/// it applied differs from what the user picked. It saves and redraws the
+/// setting without running `onChange`.
+fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: Chosen) -> rquickjs::Result<()> {
    let registry = ctx
       .userdata::<Registry<'_>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
    let known = registry.defined.borrow().get(plugin).is_some_and(|list| {
       list.iter().any(|definition| {
          definition.key == key
-            && matches!(&definition.kind, Kind::Select { options, .. }
-               if options.iter().any(|choice| choice.value == value))
+            && match (&definition.kind, &value) {
+               (Kind::Switch(_), Chosen::Switch(_)) => true,
+               (Kind::Select { options, .. }, Chosen::Text(value)) => {
+                  options.iter().any(|choice| choice.value == *value)
+               },
+               _ => false,
+            }
       })
    });
    if !known {
-      return Err(Exception::throw_type(
-         ctx,
-         &format!("setting {key}: {value:?} is not one of its options"),
-      ));
+      let message = if let Chosen::Text(value) = &value {
+         format!("setting {key}: {value:?} is not one of its options")
+      } else {
+         format!("setting {key}: not a switch")
+      };
+      return Err(Exception::throw_type(ctx, &message));
    }
    registry
       .chosen
       .borrow_mut()
       .entry(plugin.to_owned())
       .or_default()
-      .insert(key.to_owned(), Chosen::Text(value));
+      .insert(key.to_owned(), value);
    // Saving takes the engine, which this call holds until the plugin returns.
-   std::thread::spawn(|| {
-      if let Some(engine) = crate::engine() {
-         engine.save_choices();
+   // One save at a time: it writes whatever is chosen when it gets the engine,
+   // so assignments made before then ride along.
+   if SAVE_QUEUED.swap(true, Ordering::AcqRel) {
+      return Ok(());
+   }
+   let spawned = std::thread::Builder::new().spawn(|| {
+      match crate::engine() {
+         Some(engine) => {
+            SAVE_QUEUED.store(false, Ordering::Release);
+            engine.save_choices();
+         },
+         None => SAVE_QUEUED.store(false, Ordering::Release),
       }
       crate::refresh_settings();
    });
+   if let Err(err) = spawned {
+      SAVE_QUEUED.store(false, Ordering::Release);
+      return Err(Exception::throw_internal(
+         ctx,
+         &format!("saving setting {key}: {err}"),
+      ));
+   }
    Ok(())
 }
 
@@ -380,9 +422,17 @@ fn define<'js>(
          let picked = chosen.get(&owner).and_then(|values| values.get(&key));
          definition.kind.current(picked).into_js(&ctx)
       };
-      if matches!(definition.kind, Kind::Select { .. }) {
+      let is_switch = matches!(definition.kind, Kind::Switch(_));
+      if is_switch || matches!(definition.kind, Kind::Select { .. }) {
          let (plugin, key) = (plugin.to_owned(), definition.key.clone());
-         let write = move |ctx: Ctx<'js>, value: String| choose(&ctx, &plugin, &key, value);
+         let write = move |ctx: Ctx<'js>, value: Value<'js>| {
+            let value = if is_switch {
+               Chosen::Switch(bool::from_js(&ctx, value)?)
+            } else {
+               Chosen::Text(String::from_js(&ctx, value)?)
+            };
+            choose(&ctx, &plugin, &key, value)
+         };
          values.prop(
             definition.key.as_str(),
             Accessor::new(read, write).enumerable(),
@@ -403,4 +453,58 @@ fn define<'js>(
       redact_secrets(&registry);
    }
    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn switch_assignment_is_typed_and_scoped_to_the_plugin() {
+      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default())
+         .expect("engine initializes");
+      engine.with(|ctx| {
+         let verify = ctx
+            .eval::<Function<'_>, _>(
+               r#"(settings, other) => {
+                  "use strict";
+                  let changes = 0;
+                  const spec = {type: "switch", title: "Enabled", onChange() { changes++ }};
+                  const mode = {
+                     type: "select", title: "Mode", options: [{value: "a"}, {value: "b"}],
+                     onChange() { changes++ }
+                  };
+                  const values = settings.define({enabled: spec, mode});
+                  const otherValues = other.define({enabled: spec});
+                  if (values.enabled !== false) throw new Error("expected the default");
+                  values.enabled = true;
+                  if (values.enabled !== true || otherValues.enabled !== false || changes !== 0)
+                     throw new Error("assignment must update only this setting");
+                  let rejected = false;
+                  try { values.enabled = "false" } catch (_) { rejected = true }
+                  if (!rejected || values.enabled !== true)
+                     throw new Error("non-boolean assignment must leave the switch unchanged");
+                  values.mode = "b";
+                  rejected = false;
+                  try { values.mode = "missing" } catch (_) { rejected = true }
+                  if (!rejected || values.mode !== "b" || changes !== 0)
+                     throw new Error("select assignment should still validate options");
+                  if (settings.define({enabled: spec}).enabled !== true)
+                     throw new Error("the saved choice must survive redefinition");
+                  settings.define({enabled: {type: "text", title: "Label"}});
+                  rejected = false;
+                  try { values.enabled = false } catch (_) { rejected = true }
+                  if (!rejected) throw new Error("a stale accessor must not write a different kind");
+               }"#,
+            )
+            .unwrap();
+         verify
+            .call::<_, ()>((
+               settings_object(&ctx, "switch-fixture").unwrap(),
+               settings_object(&ctx, "other-fixture").unwrap(),
+            ))
+            .catch(&ctx)
+            .unwrap();
+      });
+   }
 }

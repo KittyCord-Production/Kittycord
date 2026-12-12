@@ -56,6 +56,12 @@ interface settings {
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
    get: func(key: string) -> value;
+   /// Offers to restart Discord once the user leaves Sunbird's settings, for a change that
+   /// applies only after a restart. A plugin whose every change does declares `restart` instead.
+   request-restart: func();
+   /// Takes back this plugin's restart request, as when a setting is flipped back before the
+   /// user leaves.
+   cancel-restart: func();
 }
 
 interface settings-handler {

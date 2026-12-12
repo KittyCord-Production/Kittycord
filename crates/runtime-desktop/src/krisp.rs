@@ -1,10 +1,11 @@
 //! Krisp on macOS. Discord loads Krisp only once its own bundle satisfies a
 //! code requirement naming Discord's Developer ID, which the launcher's
-//! ad-hoc signed copy fails with `errSecCSReqFailed`. Discord's image calls
-//! `SecStaticCodeCheckValidity` through one import slot, shared by the Krisp
-//! check and the updater's check of a staged update, so the detour lets only
-//! the running bundle through and a staged update is still held to Discord's
-//! signature.
+//! ad-hoc signed copy fails with `errSecCSReqFailed`. Two images ask
+//! Security.framework whether the host is signed, the main binary for its
+//! updater's staged bundle and, since the Krisp host check moved into
+//! `libdiscord_media_core.dylib`, the media core for Krisp itself, so both
+//! import slots get the detour. The media core dlopen's after the loader
+//! constructor runs, so its slot is swapped from dyld's image-added callback.
 
 use std::{
    ffi::{
@@ -18,10 +19,19 @@ use std::{
       Path,
       PathBuf,
    },
-   sync::OnceLock,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
+   },
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::image::{
+   Image,
+   swap_words,
+};
 
 use crate::os::{
    DesktopOs,
@@ -37,6 +47,9 @@ const REQ_FAILED: i32 = -67050;
 /// The running app bundle, canonicalized.
 static BUNDLE: OnceLock<PathBuf> = OnceLock::new();
 
+/// Whether the media core's slot has been swapped, which happens once.
+static MEDIA_CORE: AtomicBool = AtomicBool::new(false);
+
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
    fn SecStaticCodeCheckValidity(code: CfRef, flags: u32, requirement: CfRef) -> i32;
@@ -50,6 +63,7 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+   fn _dyld_register_func_for_add_image(added: extern "C" fn(*const c_void, isize));
    fn getsectiondata(
       header: *const c_void,
       segment: *const c_char,
@@ -58,7 +72,7 @@ unsafe extern "C" {
    ) -> *mut u8;
 }
 
-/// Swaps Discord's `SecStaticCodeCheckValidity` import from
+/// Swaps both `SecStaticCodeCheckValidity` import slots, from
 /// [`crate::prepare`], before Discord's threads run.
 pub fn install(image: &Image<'static>) {
    let Some(bundle) = own_bundle() else {
@@ -66,43 +80,84 @@ pub fn install(image: &Image<'static>) {
       return;
    };
    let _ = BUNDLE.set(bundle);
-   let target = SecStaticCodeCheckValidity as *const () as usize;
-   let slots = got(image)
-      .into_iter()
-      .flat_map(|(start, len)| (start..start + len).step_by(size_of::<usize>()))
-      .filter(|&slot| image.read_usize(slot) == Some(target))
-      .map(|slot| (slot, check_validity as *const () as usize))
-      .collect::<Vec<_>>();
-   if slots.is_empty() {
-      log::warn!("krisp: Discord doesn't import SecStaticCodeCheckValidity, Krisp stays off");
-      return;
+   let header = Os::image_base(image);
+   if header != 0 {
+      hook_got(
+         header as *const c_void,
+         |slot| image.read_usize(slot),
+         "Discord",
+      );
    }
-   // SAFETY: import slots in Discord's `__got`, swapped before Discord's
-   // threads run; the detour has the import's C signature.
-   match unsafe { image.swap_words(&slots) } {
-      Ok(_) => log::info!("krisp: hooked Discord's code signature check"),
-      Err(err) => log::warn!("krisp: {err}"),
-   }
+   // SAFETY: the callback lives as long as the process.
+   unsafe { _dyld_register_func_for_add_image(media_core_added) };
 }
 
-/// Discord's `__DATA_CONST,__got` as `(start, len)`.
-fn got(image: &Image<'_>) -> Option<(usize, usize)> {
-   let header = Os::image_base(image);
-   if header == 0 {
-      return None;
-   }
+/// Swaps the `SecStaticCodeCheckValidity` slot of the image at `header`, whose
+/// `__DATA_CONST,__got` the callback or the main binary's `read_usize` reaches.
+fn hook_got(header: *const c_void, read: impl Fn(usize) -> Option<usize>, label: &str) {
    let mut len: libc::c_ulong = 0;
-   // SAFETY: `header` is the Mach-O header dyld mapped for `image`, and the
+   // SAFETY: `header` is the Mach-O header dyld mapped for the image, and the
    // names are NUL-terminated.
    let start = unsafe {
       getsectiondata(
-         header as *const c_void,
+         header,
          c"__DATA_CONST".as_ptr(),
          c"__got".as_ptr(),
          &raw mut len,
       )
    };
-   (!start.is_null()).then(|| (start.addr(), usize::try_from(len).unwrap_or(0)))
+   if start.is_null() {
+      log::warn!("krisp: {label} has no __got, its signature check stays");
+      return;
+   }
+   let start = start.addr();
+   let len = usize::try_from(len).unwrap_or(0);
+   let target = SecStaticCodeCheckValidity as *const () as usize;
+   let slots = (start..start + len)
+      .step_by(size_of::<usize>())
+      .filter(|&slot| read(slot) == Some(target))
+      .map(|slot| (slot, check_validity as *const () as usize))
+      .collect::<Vec<_>>();
+   if slots.is_empty() {
+      log::warn!("krisp: {label} doesn't import SecStaticCodeCheckValidity, Krisp stays off");
+      return;
+   }
+   // SAFETY: import slots in {label}'s `__got`, swapped before its threads read
+   // them, and the detour has the import's C signature.
+   match unsafe { swap_words(&slots) } {
+      Ok(_) => log::info!("krisp: hooked {label}'s code signature check"),
+      Err(err) => log::warn!("krisp: {label} {err}"),
+   }
+}
+
+/// dyld's image-added callback, which fires for the media core once it
+/// dlopen's.
+extern "C" fn media_core_added(header: *const c_void, _slide: isize) {
+   let mut info = libc::Dl_info {
+      dli_fname: std::ptr::null(),
+      dli_fbase: std::ptr::null_mut(),
+      dli_sname: std::ptr::null(),
+      dli_saddr: std::ptr::null_mut(),
+   };
+   // SAFETY: `header` is the Mach-O header of an image dyld just added.
+   if unsafe { libc::dladdr(header, &raw mut info) } == 0 || info.dli_fname.is_null() {
+      return;
+   }
+   // SAFETY: dli_fname is NUL-terminated and lives as long as the image.
+   let path = unsafe { CStr::from_ptr(info.dli_fname) };
+   if !path.to_bytes().ends_with(b"/libdiscord_media_core.dylib")
+      || MEDIA_CORE.swap(true, Ordering::AcqRel)
+   {
+      return;
+   }
+   hook_got(
+      header,
+      |slot| {
+         // SAFETY: `slot` is inside the image's mapped `__got`.
+         Some(unsafe { (slot as *const usize).read_unaligned() })
+      },
+      "media core",
+   );
 }
 
 /// The `.app` holding this executable, as Discord's own check finds it.

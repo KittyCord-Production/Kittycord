@@ -44,6 +44,12 @@
 !crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
 !crates/ui-desktop/src/dashboard.html
+!crates/themes/src/mobile/*.in
+!crates/themes/tests/
+!crates/themes/tests/*.rs
+!crates/themes/tests/fixtures/
+!crates/themes/tests/fixtures/mobile/
+!crates/themes/tests/fixtures/mobile/*
 !crates/ui-mobile/src/props.in
 !crates/ui-mobile/src/templates.json
 !crates/patcher/keys/

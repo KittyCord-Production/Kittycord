@@ -407,6 +407,18 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    {
       install_member_capture(image, row.func, window);
    }
+   #[cfg(x86_desktop)]
+   if let Ok(MemberRow {
+      func,
+      name: MemberName::Calls { .. },
+      ..
+   }) = &member
+   {
+      match crate::located::get("rows::node_row", || rows::node_row(ix, *func)) {
+         Ok(row) => install_node_row(image, row),
+         Err(err) => log::warn!("desktop members: {err}, skipping plain rows"),
+      }
+   }
    match member {
       Ok(MemberRow {
          name:
@@ -707,6 +719,65 @@ fn install_builder(
    }
 }
 
+/// `(row, name) -> row`, adding a plain member row's name node.
+#[cfg(x86_desktop)]
+static ORIG_NODE_ADD: OnceLock<AddNameFn> = OnceLock::new();
+/// Where [`node_add_detour`] reads the user id, `[frame+id]`.
+#[cfg(x86_desktop)]
+static NODE_USER_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Points the call adding a plain member row's name at [`node_add_detour`].
+#[cfg(x86_desktop)]
+fn install_node_row(image: &Image<'static>, row: rows::NodeRow) {
+   let Some(target) = callee_at(image, row.add) else {
+      return;
+   };
+   NODE_USER_ID.store(row.id, Ordering::Release);
+   // SAFETY: `target` is the call's own two-argument add, stored before the
+   // call can reach the detour.
+   let _ = ORIG_NODE_ADD.set(unsafe { std::mem::transmute::<usize, AddNameFn>(target) });
+   let island = row.frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
+   // SAFETY: runs from `prepare` before Discord threads execute; the island
+   // only sets the third argument register, which the add does not read.
+   match unsafe { image.hook_call(row.add, &island, node_add_detour as *const () as usize) } {
+      Ok(_) => log::info!("desktop members: hooked the plain member name add @ {:#x}", row.add),
+      Err(err) => log::warn!("desktop members: plain member name hook failed: {err}"),
+   }
+}
+
+/// Adds a plain row's name, then the decorations for the user id at
+/// `[frame+id]`.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn node_add_detour(
+   row: *mut c_void,
+   name: *mut c_void,
+   frame: *const u8,
+) -> *mut c_void {
+   let Some(orig) = ORIG_NODE_ADD.get() else {
+      return row;
+   };
+   // SAFETY: forwards the add's own arguments.
+   let row = unsafe { orig(row, name) };
+   if row.is_null() || frame.is_null() || !MEMBERS.active() {
+      return row;
+   }
+   // SAFETY: the locator found the row keeping the member's user id in this
+   // frame slot at the call.
+   let user_id = unsafe {
+      frame
+         .add(NODE_USER_ID.load(Ordering::Relaxed))
+         .cast::<u64>()
+         .read_unaligned()
+   };
+   if user_id < MIN_SNOWFLAKE {
+      return row;
+   }
+   match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      _ => row,
+   }
+}
+
 /// Adds the built name to the row, then the decorations for the user id the
 /// builder took.
 #[cfg(x86_desktop)]
@@ -998,17 +1069,7 @@ mod arm64 {
          return row;
       }
       match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
-         Ok(Some(drawn)) => {
-            crate::headers::arm64::append_icons_to(
-               row,
-               drawn
-                  .into_iter()
-                  .flat_map(|item| item.icons)
-                  .map(|icon| (icon.path(), icon.color))
-                  .collect(),
-               super::ICON_SIZE,
-            )
-         },
+         Ok(Some(drawn)) => crate::headers::arm64::append_to_node(row, drawn, super::ICON_SIZE),
          _ => row,
       }
    }

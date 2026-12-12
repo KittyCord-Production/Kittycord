@@ -599,6 +599,7 @@ unsafe extern "system" fn native_dispatch(
    frame: jbyteArray,
 ) -> jboolean {
    attach();
+   crate::themes::tick();
    let Some(&original) = ORIGINAL_DISPATCH.get() else {
       log::warn!("bridge: nativeDispatch bound without the original");
       return JNI_FALSE;

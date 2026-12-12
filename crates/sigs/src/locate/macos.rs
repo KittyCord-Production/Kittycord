@@ -1,5 +1,5 @@
-//! macOS-only patch sites: the webview stacking hCaptcha needs and the
-//! updater's relaunch script.
+//! macOS-only patch sites: the webview stacking hCaptcha needs and how the
+//! updater relaunches the app.
 
 use phoenix_hook::arm64::Insn;
 
@@ -19,8 +19,27 @@ use crate::{
 pub const RELAUNCH_SCRIPT: &[u8] =
    br#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$1"; rm -rf "$2""#;
 
-pub fn relaunch_script(ix: &Index<'_>) -> Found<usize> {
-   one("relaunch script", &ix.text(RELAUNCH_SCRIPT))
+/// How Discord's updater starts the app again once it has quit.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Relaunch {
+   /// The address of [`RELAUNCH_SCRIPT`].
+   Script(usize),
+   /// The address of the error the updater and Restart log when the helper
+   /// they spawn with `--phoenix-mac-relaunch` (2.0.101321 on) would wait on
+   /// another process. After an update the helper is the new bundle's
+   /// executable, signed by Discord, so the loader never runs in it.
+   Helper(usize),
+}
+
+pub fn relaunch(ix: &Index<'_>) -> Found<Relaunch> {
+   if let Ok(script) = one("relaunch script", &ix.text(RELAUNCH_SCRIPT)) {
+      return Ok(Relaunch::Script(script));
+   }
+   one(
+      "relaunch helper",
+      &ix.text(b"the relaunch helper only waits for the process that starts it"),
+   )
+   .map(Relaunch::Helper)
 }
 
 /// `discord_desktop_platform::webview::pages_under_frame`.

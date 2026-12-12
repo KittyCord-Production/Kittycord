@@ -99,6 +99,21 @@ pub fn button_row(title: &str, icon: &str, press: Option<Press>, chevron: bool) 
    root
 }
 
+/// `row`, a [`button_row`], with its icon and label in the danger color, for a
+/// press that removes something.
+pub fn danger(mut row: Tree) -> Tree {
+   // `root > row > [icon, label]`.
+   if let Some(inner) = row.kids.first_mut() {
+      if let Some(icon) = inner.kids.get_mut(0) {
+         icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
+      }
+      if let Some(label) = inner.kids.get_mut(1) {
+         label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
+      }
+   }
+   row
+}
+
 /// A button row without an icon, with a checkmark in the chevron's place when
 /// `selected`.
 pub fn select_row(label: &str, selected: bool, press: Press) -> Tree {

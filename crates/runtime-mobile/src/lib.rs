@@ -26,6 +26,9 @@ mod settings;
 mod socket;
 #[cfg(target_os = "android")] mod staff;
 #[cfg(target_os = "android")] mod store;
+mod themes;
+
+#[cfg(target_os = "ios")] pub use foundation::force_engine;
 
 pub(crate) use phoenix_runtime::highlight;
 
@@ -50,6 +53,8 @@ use phoenix_runtime::{
    Error,
    Here,
    Holding,
+   Look,
+   LookError,
    MountSlot,
    Notice,
    PageControl,
@@ -57,6 +62,7 @@ use phoenix_runtime::{
    Platform,
    Plugin,
    Started,
+   ThemeInfo,
    Tweak,
    UiRefusal,
    WasmAction,
@@ -149,6 +155,7 @@ impl Platform for Mobile {
       messages: &Object<'js>,
    ) -> rquickjs::Result<()> {
       js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
+      api.set("themes", js::themes::object(ctx, plugin)?)?;
       if permissions.allows(Permission::Hooks) {
          api.set("bridge", js::bridge::bridge_object(ctx)?)?;
       }
@@ -157,6 +164,7 @@ impl Platform for Mobile {
 
    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
       js::unload(ctx, plugin);
+      themes::looks::release(&themes::looks::Owner::Js(plugin.to_owned()));
    }
 
    #[cfg(target_os = "android")]
@@ -184,12 +192,17 @@ impl Platform for Mobile {
 
    #[cfg(target_os = "android")]
    fn before_plugins(&self, home: &Path) {
+      // Still inside the loader's constructor, before the guest renders.
+      if let Some(state) = phoenix_runtime::state() {
+         themes::start(&state.image, home);
+      }
       phoenix_runtime::update::adopt_staged(home, &home.join("plugins"));
    }
 
    #[cfg(target_os = "ios")]
-   fn before_plugins(&self, _home: &Path) {
+   fn before_plugins(&self, home: &Path) {
       if let Some(state) = phoenix_runtime::state() {
+         themes::start(&state.image, home);
          bridge::ios::start(&state.image);
       }
    }
@@ -202,8 +215,9 @@ impl Platform for Mobile {
          loader::forget_update(&state.files_dir());
       }
       std::thread::spawn(|| {
-         if let Err(err) = host::load() {
-            log::error!("host names: {err}");
+         match host::load() {
+            Ok(()) => themes::names_loaded(),
+            Err(err) => log::error!("host names: {err}"),
          }
       });
       #[cfg(target_os = "android")]
@@ -339,6 +353,43 @@ impl Platform for Mobile {
       Ok(())
    }
 
+   fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
+      if !themes::supported() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      Ok(themes::looks::list()
+         .into_iter()
+         .map(|theme| {
+            ThemeInfo {
+               file:        theme.file,
+               name:        theme.name,
+               description: theme.description,
+               author:      theme.author,
+            }
+         })
+         .collect())
+   }
+
+   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
+      let owner = themes::looks::Owner::Wasm(id);
+      match look {
+         Look::ThemeFile(file) => themes::looks::apply_file(owner, file).map_err(LookError::Failed),
+         Look::ThemeCss(css) => {
+            if !themes::supported() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            themes::looks::set_css(owner, css)
+               .then_some(())
+               .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
+         },
+         Look::Fonts { .. } => Err(LookError::NotOnThisPlatform),
+      }
+   }
+
+   fn drop_look(&self, id: u64) {
+      themes::looks::release(&themes::looks::Owner::Wasm(id));
+   }
+
    #[cfg(target_os = "android")]
    fn import_font(&self, plugin: &str) -> Result<bool, phoenix_runtime::LookError> {
       fonts::import(plugin).map_err(phoenix_runtime::LookError::Failed)
@@ -358,9 +409,8 @@ impl Platform for Mobile {
       fonts::apply(plugin, face).map_err(phoenix_runtime::LookError::Failed)
    }
 
-   #[cfg(target_os = "android")]
    fn restart(&self) -> Result<(), phoenix_runtime::LookError> {
-      install::restart().map_err(phoenix_runtime::LookError::Failed)
+      themes::restart().map_err(phoenix_runtime::LookError::Failed)
    }
 
    fn copy(&self, text: &str) -> Result<(), UiRefusal> {

@@ -13,7 +13,7 @@
 
 pub mod flow;
 pub mod op;
-mod thumb;
+pub(crate) mod thumb;
 
 use std::{
    borrow::Cow,

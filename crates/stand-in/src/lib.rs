@@ -9,6 +9,7 @@
 //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.
 
 use std::{
+   collections::VecDeque,
    ffi::c_void,
    hint::black_box,
    slice,
@@ -195,17 +196,42 @@ extern "C" fn message_delete(
    OK
 }
 
+/// The payloads [`accept`] took, oldest first, as the hooks before it left
+/// them.
+static TAKEN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
 /// Accepts any payload, for the events [`stand_in_gateway_events`] adds.
-const extern "C" fn accept(
-   _store: *mut Store,
-   event: *const Event,
-   _ctx: *mut c_void,
-) -> HandlerResult {
+extern "C" fn accept(_store: *mut Store, event: *const Event, _ctx: *mut c_void) -> HandlerResult {
    // SAFETY: dispatch passes a live event.
-   if unsafe { (*event).data.len } == 0 {
+   let Some(data) = (unsafe { (*event).data.as_str() }).filter(|data| !data.is_empty()) else {
       return bad_payload();
-   }
+   };
+   TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push_back(data.to_owned());
    OK
+}
+
+/// Moves the oldest payload an added event's handler took into `out` and
+/// returns its length, 0 when none is left or it is longer than `cap`.
+///
+/// # Safety
+///
+/// `out` points at `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, cap: usize) -> usize {
+   let taken = TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .pop_front()
+      .unwrap_or_default();
+   if taken.len() > cap {
+      return 0;
+   }
+   // SAFETY: the caller gives `cap` writable bytes, and `taken` fits.
+   unsafe { out.copy_from_nonoverlapping(taken.as_ptr(), taken.len()) };
+   taken.len()
 }
 
 /// The table [`stand_in_gateway_events`] built, which replaces [`REGISTRY`].

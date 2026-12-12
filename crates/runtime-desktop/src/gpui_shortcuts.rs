@@ -109,6 +109,7 @@ pub fn press_after_input(key: &'static [u8; 1]) {
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
+   let mut copy = false;
    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
@@ -135,6 +136,14 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       // SAFETY: the key string owns len live bytes until the event is dropped.
       let enter =
          len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter";
+      // SAFETY: as above.
+      copy = ctrl
+         && alt == 0
+         && shift == 0
+         && !extra_modifier
+         && len == 1
+         && !ptr.is_null()
+         && unsafe { ptr.read() } == b'c';
       if bare && enter && crate::modal::submit_on_enter(app) {
          // SAFETY: this call takes ownership of the same input the original would drop.
          unsafe { (DROP_EVENT.wait())(event) };
@@ -174,7 +183,11 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       }
    }
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
-   let result = unsafe { original(window, event, app) };
+   let mut result = unsafe { original(window, event, app) };
+   // SAFETY: this dispatcher's app stays live until it returns.
+   if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
+      result.1 = true;
+   }
    let after = AFTER.swap(ptr::null_mut(), Ordering::Relaxed);
    // SAFETY: `after` came from a `&'static` key, and this dispatcher's
    // window and app stay live until it returns.

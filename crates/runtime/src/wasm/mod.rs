@@ -147,6 +147,8 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   #[serde(default)]
+   restart:     bool,
 }
 
 impl Manifest {
@@ -191,7 +193,8 @@ pub struct Guest {
    table:    ResourceTable,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
-   gif_handler: bool,
+   gif_handler:   bool,
+   voice_handler: bool,
    blocking: bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -233,6 +236,7 @@ pub struct Exports {
    invocations:   Option<handlers::invocations_handler::Guest>,
    option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
+   voice:         Option<handlers::voice_join_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
 }
@@ -269,6 +273,7 @@ impl Exports {
          invocations:   optional!(invocations_handler),
          option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
+         voice:         optional!(voice_join_handler),
          account:       optional!(account_handler),
          gateway_send:  optional!(gateway_send_handler),
       })
@@ -671,6 +676,7 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         restart:     manifest.restart,
       };
       let token = token();
       let plugin = Arc::new(Plugin {
@@ -715,7 +721,8 @@ impl Host {
          session:  Arc::downgrade(&session),
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
-         gif_handler: false,
+         gif_handler:   false,
+         voice_handler: false,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
@@ -744,6 +751,7 @@ impl Host {
             return;
          }
          store.data_mut().gif_handler = instance.gif.is_some();
+         store.data_mut().voice_handler = instance.voice.is_some();
          session.start(Live { store, instance });
          *state = Lifecycle::Running {
             session: Arc::clone(&session),

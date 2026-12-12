@@ -1126,8 +1126,11 @@ mod windows {
             }
          } else {
             let version = loader_version(&manifest).context("version.json has no loader")?;
+            // A channel install is never staged into, so holding for its pin
+            // would keep the old loader until Discord's own updater catches up.
             if !switching
                && installed.trim() != version
+               && crate::channel::root(app).is_none()
                && fetches_discord(&dll)
                && let Some(pin) = waiting_for(&site, build.as_deref())
             {

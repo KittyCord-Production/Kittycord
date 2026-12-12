@@ -85,6 +85,7 @@ world plugin {
    export discord-write-handler;
    export messages-handler;
    export gif-handler;
+   export voice-join-handler;
    export account-handler;
    export gateway-send-handler;
 }

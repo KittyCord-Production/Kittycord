@@ -32,6 +32,8 @@ use crate::settings::{
 
 pub const BLURPLE: i64 = 0xFF58_65F2;
 pub const GREEN: i64 = 0xFF23_A55A;
+/// Discord's danger button, the same in light and dark.
+pub const RED: i64 = 0xFFDA_373C;
 pub const WHITE: i64 = 0xFFFF_FFFF;
 /// The settings rows' translucent surface and the track under a bar, as the
 /// captured dark layouts have them; [`template_color`] maps them for light.

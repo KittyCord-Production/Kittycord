@@ -35,6 +35,7 @@ use crate::recorder::{
 
 type Events = unsafe extern "C" fn(*const u8, usize) -> *const usize;
 type Receive = unsafe extern "C" fn(*const u8, usize) -> bool;
+type Taken = unsafe extern "C" fn(*mut u8, usize) -> usize;
 
 /// The words of one `{name_ptr, name_len, handler}` registry record.
 const RECORD: usize = 3;
@@ -121,6 +122,7 @@ pub struct Session {
    name:    String,
    files:   PathBuf,
    receive: Receive,
+   taken:   Taken,
 }
 
 impl Session {
@@ -135,7 +137,7 @@ impl Session {
          })
       };
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
-      let (receive, registry) = gateway(&paths.stand_in, &names)?;
+      let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
       let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
       let home = files.join("sunbird");
@@ -169,11 +171,17 @@ impl Session {
          name: name.to_owned(),
          files,
          receive,
+         taken,
       };
       session.wait()?;
       // A plugin that is off by default starts only once the user turns it on.
       session.turn(true)?;
       Ok(session)
+   }
+
+   #[must_use]
+   pub fn name(&self) -> &str {
+      &self.name
    }
 
    /// Waits until the plugin has run as far as it can without new input.
@@ -205,6 +213,17 @@ impl Session {
       Ok(taken)
    }
 
+   /// The oldest payload Discord took and this has not returned yet, as the
+   /// plugin left it. `None` once there is none left.
+   #[must_use]
+   pub fn taken(&self) -> Option<String> {
+      let mut payload = vec![0; 1 << 16];
+      // SAFETY: the stand-in writes at most the length it is given.
+      let len = unsafe { (self.taken)(payload.as_mut_ptr(), payload.len()) };
+      payload.truncate(len);
+      String::from_utf8(payload).ok().filter(|payload| !payload.is_empty())
+   }
+
    /// Every platform call so far, one line each.
    #[must_use]
    pub fn trace(&self) -> Vec<String> {
@@ -225,7 +244,7 @@ impl Drop for Session {
 }
 
 /// Loads the stand-in with one registry record per line of `names`.
-fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, GatewayRegistry), Error> {
+fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegistry), Error> {
    let failed = |message: String| {
       Error::StandIn {
          path: stand_in.to_owned(),
@@ -251,10 +270,11 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, GatewayRegistry), E
          .then_some(symbol)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))
    };
-   // SAFETY: the stand-in exports both symbols with these signatures.
-   let (receive, events) = unsafe {
+   // SAFETY: the stand-in exports these symbols with these signatures.
+   let (receive, taken, events) = unsafe {
       (
          std::mem::transmute::<*mut c_void, Receive>(symbol(c"stand_in_gateway_receive")?),
+         std::mem::transmute::<*mut c_void, Taken>(symbol(c"stand_in_gateway_taken")?),
          std::mem::transmute::<*mut c_void, Events>(symbol(c"stand_in_gateway_events")?),
       )
    };
@@ -276,5 +296,5 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, GatewayRegistry), E
          }
       })
       .collect();
-   Ok((receive, GatewayRegistry::from_entries(entries)))
+   Ok((receive, taken, GatewayRegistry::from_entries(entries)))
 }

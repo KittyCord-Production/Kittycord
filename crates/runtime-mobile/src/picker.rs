@@ -59,10 +59,10 @@ pub fn copy(text: &str) -> Result<(), String> {
       .map_err(|err| err.to_string())
 }
 
-/// Opens the document picker. The answer comes later through
-/// [`crate::settings::picked`].
-pub fn pick() {
-   std::thread::spawn(|| crate::settings::picked(pick_file()));
+/// Opens the document picker and hands the answer to `then` on its own
+/// thread.
+pub fn pick(then: fn(Picked)) {
+   std::thread::spawn(move || then(pick_file()));
 }
 
 /// Waits for the user to pick a file and reads it.
@@ -93,9 +93,10 @@ pub fn pick_file() -> Picked {
       .and_then(Value::as_str)
       .ok_or("the picked file has no handle")?
       .to_owned();
+   // Empty when the provider names no file, so each caller picks its own.
    let name = host::field(file, Field::Name)
       .and_then(Value::as_str)
-      .unwrap_or("plugin.js")
+      .unwrap_or_default()
       .to_owned();
 
    let read = host::ask(

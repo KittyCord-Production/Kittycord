@@ -197,7 +197,7 @@ impl Frame {
          .iter()
          .find_map(|&(src, dst)| {
             (src <= ss_slot && ss_slot < src + 32 && fields.contains(&dst))
-               .then_some((src, dst - base))
+               .then(|| (src, dst - base))
          })
          .ok_or("ScaleFade element_id copy not found")?;
       let id_fields = id_tmp..id_tmp + 0x28;
@@ -205,7 +205,7 @@ impl Frame {
          .byte_imm
          .iter()
          .find_map(|&(slot, val)| {
-            (id_fields.contains(&slot) && slot != ss_slot).then_some((slot - id_tmp, val))
+            (id_fields.contains(&slot) && slot != ss_slot).then(|| (slot - id_tmp, val))
          })
          .ok_or("ScaleFade ElementId tag not found")?;
       let element_id_key = self
@@ -213,7 +213,7 @@ impl Frame {
          .iter()
          .find_map(|&(slot, _)| {
             (id_fields.contains(&slot) && slot != ptr_slot && slot != ptr_slot + 8)
-               .then_some(slot - id_tmp)
+               .then(|| slot - id_tmp)
          })
          .ok_or("ScaleFade ElementId key slot not found")?;
       let child_tmp = self
@@ -222,13 +222,13 @@ impl Frame {
       let child = self
          .vector_copies
          .iter()
-         .find_map(|&(src, dst)| (src == child_tmp && fields.contains(&dst)).then_some(dst - base))
+         .find_map(|&(src, dst)| (src == child_tmp && fields.contains(&dst)).then(|| dst - base))
          .ok_or("ScaleFade child copy not found")?;
       let byte_field = |value: u8| {
          self
             .byte_imm
             .iter()
-            .find_map(|&(dst, val)| (val == value && fields.contains(&dst)).then_some(dst - base))
+            .find_map(|&(dst, val)| (val == value && fields.contains(&dst)).then(|| dst - base))
       };
       let &[(r0, o0), (r1, o1)] = self.floats.as_slice() else {
          return Err(format!(
@@ -247,7 +247,8 @@ impl Frame {
          .byte_imm
          .iter()
          .rev()
-         .filter_map(|&(dst, val)| (val == 1 && fields.contains(&dst)).then_some(dst - base));
+         .filter(|&&(dst, val)| val == 1 && fields.contains(&dst))
+         .map(|&(dst, _)| dst - base);
       let fade = flags.next().ok_or("ScaleFade fade flag not found")?;
       Ok(ScaleFadeLayout {
          size: fields.len(),

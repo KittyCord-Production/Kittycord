@@ -1247,6 +1247,7 @@ dependencies = [
  "phoenix-hook",
  "phoenix-runtime",
  "phoenix-sigs",
+ "phoenix-themes",
  "phoenix-ui-mobile",
  "phoenix-wire",
  "rquickjs",
@@ -1337,6 +1338,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "plugin-harness"
 version = "0.8.1"
 dependencies = [
+ "base64",
  "flub",
  "libc",
  "misstep",
@@ -1348,6 +1350,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
+ "sha1_smol",
  "syn 3.0.10",
 ]
 
@@ -1710,6 +1713,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1760,6 +1769,7 @@ dependencies = [
  "misstep",
  "phoenix-hook",
  "phoenix-sigs",
+ "phoenix-themes",
 ]
 
 [[package]]

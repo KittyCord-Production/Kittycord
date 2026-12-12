@@ -6,9 +6,10 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-misstep      = { workspace = true }
-phoenix-hook = { workspace = true }
-phoenix-sigs = { features = [ "file" ], workspace = true }
+misstep        = { workspace = true }
+phoenix-hook   = { workspace = true }
+phoenix-sigs   = { features = [ "file" ], workspace = true }
+phoenix-themes = { workspace = true }
 
 [lints]
 workspace = true

@@ -30,7 +30,10 @@ use crate::{
    WasmGifAction,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::{
+         exports::sunbird::plugin::voice_join_handler::Verdict as VoiceVerdict,
+         sunbird::plugin::ui,
+      },
       entities::{
          Doc,
          Lease,
@@ -321,6 +324,67 @@ const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapMod
       (Some(ui::TapModifier::Shift), Some(held)) => held.shift,
       _ => true,
    }
+}
+
+#[derive(Clone)]
+struct VoiceJoin {
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static VOICE_JOINS: Mutex<Vec<VoiceJoin>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's voice join hook on, so a last
+/// removal racing a first addition can't leave it off.
+pub(crate) fn add_voice_join(
+   id: u64,
+   session: Weak<Session>,
+   tag: u32,
+) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut hooks = lock(&VOICE_JOINS);
+   if hooks.is_empty() {
+      platform.voice_joins(true).map_err(refusal)?;
+   }
+   hooks.push(VoiceJoin { id, session, tag });
+   drop(hooks);
+   Ok(())
+}
+
+pub(crate) fn remove_voice_join(id: u64) {
+   let mut hooks = lock(&VOICE_JOINS);
+   hooks.retain(|hook| hook.id != id);
+   if hooks.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.voice_joins(false);
+   }
+}
+
+#[must_use]
+pub fn voice_join(channel: u64) -> bool {
+   let hooks = lock(&VOICE_JOINS).clone();
+   for hook in hooks {
+      let Some(session) = hook.session.upgrade() else {
+         continue;
+      };
+      let allowed = session
+         .blocking(async |accessor, exports| {
+            let Some(handler) = exports.voice.as_ref() else {
+               return Ok(true);
+            };
+            let verdict = handler
+               .call_on_voice_join_request(accessor, hook.tag, channel)
+               .await?;
+            Ok(verdict == VoiceVerdict::Keep)
+         })
+         .unwrap_or(true);
+      if !allowed {
+         return false;
+      }
+   }
+   true
 }
 
 fn lease_of(message: &str) -> Lease {

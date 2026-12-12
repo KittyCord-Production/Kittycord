@@ -34,6 +34,7 @@ use crate::settings::{
       main_sections,
    },
    plugin::plugin_sections,
+   themes,
    tree::{
       Tree,
       same_shape,
@@ -242,7 +243,11 @@ impl Settings {
          },
          Job::Submit(Field::Code(_))
          | Job::Press(
-            Press::PickFile | Press::OpenSite | Press::Measure | Press::CheckUpdates,
+            Press::PickFile
+            | Press::PickTheme
+            | Press::OpenSite
+            | Press::Measure
+            | Press::CheckUpdates,
          ) => Vec::new(),
          Job::Refresh
          | Job::Press(
@@ -250,10 +255,23 @@ impl Settings {
             | Press::Reload(_)
             | Press::ApplyUpdate
             | Press::Listed(_)
-            | Press::StartDiscordUpdate,
+            | Press::StartDiscordUpdate
+            | Press::ThemeParam(..),
          )
          | Job::Picked(_)
-         | Job::Submit(Field::Install | Field::Setting(..)) => self.rerender_all(None),
+         | Job::PickedTheme(_)
+         | Job::Submit(Field::Install | Field::Setting(..) | Field::ThemeParam(..)) => {
+            self.rerender_all(None)
+         },
+         Job::Submit(Field::ThemeUrl) => {
+            let mut ops = self.clear_ops(Field::ThemeUrl);
+            ops.extend(self.rerender_all(None));
+            ops
+         },
+         Job::Press(Press::OpenThemes) => {
+            self.theme_status = None;
+            self.open_page(PageKind::Themes)
+         },
          Job::Press(Press::OpenMain) => self.open_page(PageKind::Main),
          Job::Press(Press::OpenConsole) => {
             let mut ops = self.open_page(PageKind::Console);
@@ -261,6 +279,7 @@ impl Settings {
             ops
          },
          Job::Press(Press::OpenPlugin(index)) => self.open_page(PageKind::Plugin(index)),
+         Job::Press(Press::OpenTheme(index)) => self.open_page(PageKind::Theme(index)),
          Job::Press(Press::OpenInstall) => {
             self.install_status = None;
             self.open_page(PageKind::Install)
@@ -273,10 +292,11 @@ impl Settings {
             | Press::Choose(..)
             | Press::ToggleStaff
             | Press::ToggleRemoteShell
-            | Press::ToggleChannel),
+            | Press::ToggleChannel
+            | Press::ToggleTheme(_)),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::Back) => self.close_top(),
-         Job::Press(Press::Uninstall(_)) => {
+         Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
             let mut ops = self.close_top();
             ops.extend(self.rerender_all(None));
             ops
@@ -303,7 +323,11 @@ impl Settings {
          PageKind::Install => {
             (
                "Install plugin".to_owned(),
-               install_sections(self.install_status.as_ref(), &self.plugins),
+               install_sections(
+                  self.install_status.as_ref(),
+                  &self.plugins,
+                  &self.installing,
+               ),
             )
          },
          PageKind::Code(index) => {
@@ -320,6 +344,13 @@ impl Settings {
                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
             )
          },
+         PageKind::Themes => {
+            (
+               "Themes".to_owned(),
+               themes::sections(self.theme_status.as_ref()),
+            )
+         },
+         PageKind::Theme(index) => themes::theme_page(index),
          PageKind::DiscordUpdate => {
             #[cfg(target_os = "android")]
             let sections = super::updater::sections();
@@ -587,6 +618,13 @@ impl Settings {
       let Some(page) = self.screen.as_mut().and_then(|screen| screen.stack.pop()) else {
          return Vec::new();
       };
+      if self
+         .screen
+         .as_ref()
+         .is_some_and(|screen| screen.stack.is_empty())
+      {
+         phoenix_runtime::offer_pending_restart();
+      }
       self.forget(&page.ids);
       let mut ops = self.navigator_ops();
       ops.push(Op::Delete { ids: page.ids });

@@ -463,6 +463,38 @@ impl Image<'static> {
    }
 }
 
+#[cfg(target_vendor = "apple")]
+/// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
+/// values the slots held. Read-only pages are made writable for the write and
+/// get their protection back afterwards.
+///
+/// # Safety
+///
+/// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
+/// either value.
+pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+   // SAFETY: sysconf has no preconditions.
+   let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16384);
+   let mut pages = writes.iter().map(|&(slot, _)| slot & !(page_size - 1)).collect::<Vec<usize>>();
+   pages.sort_unstable();
+   pages.dedup();
+   let restore = pages
+      .iter()
+      .map(|&page| {
+         region_protection(page)
+            .map(|prot| (page, prot))
+            .ok_or(crate::Error::Unmapped { addr: page })
+      })
+      .collect::<Result<Vec<_>, _>>()?;
+   if restore.iter().any(|&(_, prot)| prot & libc::PROT_EXEC != 0) {
+      // SAFETY: forwarded from the caller, and `restore` holds each slot's
+      // page.
+      return unsafe { swap_code(writes, page_size, &restore) };
+   }
+   // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+   unsafe { swap_protected(writes, page_size, &restore) }
+}
+
 /// [`swap_protected`] for code pages. A signed image's `__TEXT` never takes
 /// `PROT_WRITE`, its maximum protection is `r-x`, so each page is copied
 /// writable with `VM_PROT_COPY`, which drops its execute bit until it is

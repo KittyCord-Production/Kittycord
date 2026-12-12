@@ -11,6 +11,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -785,51 +786,58 @@ pub(crate) fn takes_nothing(ix: &Index<'_>, func: usize) -> bool {
    false
 }
 
-/// The calls `func` makes before its first return, a tail jump counting as
-/// the last.
-fn straight_calls(ix: &Index<'_>, func: usize) -> Vec<(usize, usize)> {
-   let Ok(func) = ix.func(func) else {
-      return Vec::new();
+/// Whether `func` converts its second argument into a stack slot with its
+/// first call and sets the node's color from that slot with its second, as
+/// the child pushes convert their argument before pushing it. The convert
+/// returns through the hidden return pointer, which arm64 passes apart from
+/// the arguments.
+fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
+   let isa = ix.isa;
+   let (Some(first), Some(color)) = (isa.arg(0), isa.arg(1)) else {
+      return false;
    };
+   let Ok(func) = ix.func(func) else {
+      return false;
+   };
+   let steps = func.flat_steps();
    let mut calls = Vec::new();
-   for step in func.steps() {
+   for (at, step) in steps.iter().enumerate() {
       match step.op {
-         Op::Call(callee) => calls.push((step.at, callee)),
+         Op::Call(callee) => calls.push((at, callee)),
          Op::Jump(target) if !(func.start..func.end).contains(&target) => {
-            calls.push((step.at, target));
+            calls.push((at, target));
             break;
          },
          Op::Ret => break,
          _ => {},
       }
    }
-   calls
-}
-
-/// Whether `func` converts its second argument into a stack slot with its
-/// first call and sets the node's color from that slot with its second, as
-/// the child pushes convert their argument before pushing it.
-fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
-   let (Some(node), Some(color)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return false;
-   };
-   let calls = straight_calls(ix, func);
-   let ([(convert, _), (set, callee)], Ok(func)) = (calls.as_slice(), ix.func(func)) else {
+   let [(convert, _), (set, callee)] = calls.as_slice() else {
       return false;
    };
    if *callee == push_child {
       return false;
    }
-   let steps = func.steps();
+   let into_arg = if isa.sret() == first { color } else { first };
    let regs = regs_of(ix, &steps);
-   let at = |site: usize| steps.iter().position(|step| step.at == site);
-   let (Some(convert), Some(set)) = (at(*convert), at(*set)) else {
-      return false;
-   };
-   let into = regs[convert][usize::from(node)];
-   carries(ix.isa, &steps, convert, color, color)
+   let into = regs[*convert][usize::from(isa.sret())];
+   carries(isa, &steps, *convert, color, into_arg)
       && matches!(into, Val::Stack(_))
-      && regs[set][usize::from(color)] == into
+      && regs[*set][usize::from(color)] == into
+}
+
+/// The node kind `steps` hand `push` in `kind_arg`, read where they call it
+/// since arm64 loads its page and offset apart.
+fn passed_kind(ix: &Index<'_>, steps: &[Step], push: usize, kind_arg: Reg) -> Option<usize> {
+   steps
+      .iter()
+      .zip(regs_of(ix, steps))
+      .find_map(|(step, regs)| {
+         match (step.op, regs[usize::from(kind_arg)]) {
+            (Op::Call(target) | Op::Jump(target), Val::Addr(kind)) if target == push => Some(kind),
+            _ => None,
+         }
+      })
 }
 
 /// Locates [`NodeText`] from the header builders `header` found.
@@ -847,33 +855,37 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
    };
    let child_node = ix.func(header.child_node)?;
    let push_child = child_node.call(0)?;
-   let kind_of = |steps: &[Step]| {
-      steps.iter().find_map(|step| {
-         match step.op {
-            Op::Addr { reg, target } if reg == kind_arg => Some(target),
-            _ => None,
-         }
-      })
+   let kind_of = |steps: &[Step]| passed_kind(ix, steps, push_child.start, kind_arg);
+   // arm64 builds pass the kind from an outlined stub both pushes share.
+   let head = |func: &Func<'_>| {
+      let mut steps = func.flat_steps();
+      steps.truncate(HEAD);
+      steps
    };
-   let child_kind = kind_of(&child_node.head(HEAD)).ok_or("child_node passes no node kind")?;
+   let child_kind = kind_of(&head(&child_node)).ok_or("child_node passes no node kind")?;
    // (push, its size, whether it passes child_node's own kind rather than a
    // copy)
    let pushes = push_child
       .flat_callers()
       .iter()
       .filter_map(|func| {
-         let steps = func.head(HEAD);
+         let steps = head(func);
          let regs = regs_of(ix, &steps);
          let tags_text = steps.iter().zip(&regs).any(|(step, regs)| {
-            matches!(
-               step.op,
-               Op::Store { value: Value::Imm(1), base, offset: 0, size: 4 }
-                  if matches!(regs[usize::from(base)], Val::Stack(_))
-            )
+            let Op::Store {
+               value,
+               base,
+               offset: 0,
+               size: 4,
+            } = step.op
+            else {
+               return false;
+            };
+            flow::imm_of(value, regs) == Some(1) && matches!(regs[usize::from(base)], Val::Stack(_))
          });
          let kind = kind_of(&steps)?;
          let own = kind == child_kind;
-         (tags_text && (own || rows::same_code(ix, kind, child_kind))).then_some((
+         (tags_text && (own || same_kind(ix, kind, child_kind))).then_some((
             func.start,
             func.end - func.start,
             own,
@@ -936,6 +948,31 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
       .collect::<Vec<_>>();
    let color = only(shared, "node text_color")?;
    Ok(NodeText { new, color, push })
+}
+
+/// Whether node kinds `first` and `second` are copies of one function. arm64
+/// copies outline different instructions, so there they match when they
+/// make the same calls before returning.
+fn same_kind(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   if !matches!(ix.isa, Isa::Aarch64) {
+      return rows::same_code(ix, first, second);
+   }
+   let calls_of = |start: usize| {
+      let steps = ix.func(start).ok()?.flat_steps();
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      Some(
+         steps[..end]
+            .iter()
+            .filter_map(|step| {
+               match step.op {
+                  Op::Call(target) => Some(target),
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>(),
+      )
+   };
+   calls_of(first).is_some_and(|calls| !calls.is_empty() && Some(calls) == calls_of(second))
 }
 
 /// Locates [`NameStyle`] in the header builders or the calls they make.

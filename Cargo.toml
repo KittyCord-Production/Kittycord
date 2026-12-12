@@ -64,6 +64,7 @@ rusqlite                = { default-features = false, features = [ "bundled" ], 
 serde                   = { features = [ "derive" ], version = "1" }
 serde_ignored           = "0.1"
 serde_json              = { features = [ "raw_value" ], version = "1" }
+sha1_smol               = "1"
 syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
 sunhook-sys             = { git = "https://github.com/sunbird-tools/sunhook" }
 wasmtime                = { default-features = false, features = [

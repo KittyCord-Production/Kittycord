@@ -103,6 +103,8 @@ pub mod video;
 #[cfg(desktop_locators)]
 pub mod views;
 #[cfg(desktop_locators)]
+pub mod voice_join;
+#[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
@@ -506,6 +508,7 @@ pub enum Family {
 }
 
 pub mod mobile;
+pub mod mobile_theme;
 
 const DESKTOP: &[Family] = &[Family::Desktop];
 const MOBILE: &[Family] = &[Family::Mobile];
@@ -648,6 +651,19 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "header text",
+      families: DESKTOP,
+      run:      |ix| {
+         if !redraw_desktop(ix) {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         header::message_header(ix)
+            .and_then(|found| header::node_text(ix, &found))
+            .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "composer gift",
       families: DESKTOP,
       run:      |ix| composer::composer_gift(ix).map(|patch| format!("{patch:x?}")),
@@ -747,6 +763,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "gif send",
       families: DESKTOP,
       run:      |ix| gif_picker::gif_send(ix).and_then(|func| hookable(ix, func)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice join",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = voice_join::voice_join(ix)?;
+         for &join in &found.joins {
+            hookable(ix, join)?;
+         }
+         Ok(format!("{found:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -919,6 +947,39 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| staff::staff(ix).map(|staff| staff.to_string()),
    },
    Locator {
+      name:     "color tables",
+      families: MOBILE,
+      run:      |ix| {
+         mobile_theme::color_tables(ix).map(|found| {
+            let cell = found.cell;
+            let mirrors = found
+               .mirrors
+               .iter()
+               .map(|mirror| format!("{:#x}", mirror.at))
+               .collect::<Vec<String>>()
+               .join(", ");
+            format!(
+               "table {:#x}, size {:#x} ({} slots), {} names, template {:#x} (base {}), cell \
+                {:#x} getter {:#x} (base +{:#x}, bytes +{:#x} +{:#x}, tag +{:#x}, colors \
+                +{:#x}), mirrors [{mirrors}]",
+               found.table.at,
+               found.size,
+               found.size / mobile_theme::SLOT,
+               found.names.len(),
+               found.template.slot,
+               found.template.base,
+               cell.key,
+               cell.getter,
+               cell.base,
+               cell.saturation,
+               cell.contrast,
+               cell.tag,
+               cell.colors
+            )
+         })
+      },
+   },
+   Locator {
       name:     "viewer star",
       families: MOBILE,
       run:      |ix| {
@@ -981,6 +1042,25 @@ pub const LOCATORS: &[Locator] = &[
       name:     "member row",
       families: DESKTOP,
       run:      |ix| rows::member_row(ix).map(|row| format!("{row:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member node row",
+      families: DESKTOP,
+      run:      |ix| {
+         match rows::member_row(ix)? {
+            rows::MemberRow {
+               func,
+               name: rows::MemberName::Calls { .. },
+               ..
+            } => rows::node_row(ix, func).map(|row| format!("{row:x?}")),
+            rows::MemberRow {
+               name: rows::MemberName::Builder { .. },
+               ..
+            } => Ok("rows are nodes".to_owned()),
+            _ => Ok("not located on arm64".to_owned()),
+         }
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1084,6 +1164,18 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             selectable::selectable(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "selection copy",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            selectable::copy_selection(ix).map(|copy| format!("{copy:#x}"))
          }
       },
    },

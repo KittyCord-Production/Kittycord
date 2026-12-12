@@ -19,6 +19,7 @@ use std::{
 #[cfg(feature = "sqlite")]
 use rusqlite::{
    Connection,
+   config::DbConfig,
    OpenFlags,
    params_from_iter,
    types::ValueRef,
@@ -243,9 +244,10 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
 /// On Linux and iOS, file locks belong to the process, so this second SQLite
 /// inside Phoenix's process would take Phoenix's WAL locks as free, reset the
 /// shared `-shm` index Phoenix has mapped (a `SIGBUS` in Phoenix's database
-/// thread on Linux), and drop Phoenix's locks on close. `immutable` takes no
-/// locks and never opens the WAL or `-shm`, at the cost of not seeing writes
-/// Phoenix has not checkpointed yet.
+/// thread on Linux), and drop Phoenix's locks on close. The `unix-none` VFS
+/// takes no locks, and in exclusive mode SQLite indexes the WAL in its own
+/// memory and never opens `-shm`. `immutable` would skip the WAL too, which
+/// holds every table of a new account until Phoenix's first checkpoint.
 #[cfg(feature = "sqlite")]
 fn open(database: &Path) -> rusqlite::Result<Connection> {
    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -257,10 +259,14 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
       .replace('%', "%25")
       .replace('?', "%3f")
       .replace('#', "%23");
-   Connection::open_with_flags(
-      format!("file:{path}?immutable=1"),
+   let conn = Connection::open_with_flags(
+      format!("file:{path}?vfs=unix-none"),
       flags | OpenFlags::SQLITE_OPEN_URI,
-   )
+   )?;
+
+   conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+   conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+   Ok(conn)
 }
 
 /// [`query`] over a bundled SQLite, for platforms that have no SQLite of their

@@ -182,11 +182,31 @@ let
     // {
       plugins-android = pluginsOn "android" "android" androidLocators.locators-android-arm64_v8a;
     };
+  loaderArgs = common // {
+    CARGO_PROFILE = "release";
+    cargoExtraArgs = "--locked -p phoenix-loader";
+    doCheck = false;
+  };
+  loader = craneNightly.buildPackage (
+    loaderArgs // { cargoArtifacts = craneNightly.buildDepsOnly loaderArgs; }
+  );
 in
 androidChecks
 // desktopLocators
 // androidLocators
 // pluginChecks
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+  live-linux-x86_64 = import ./live.nix {
+    inherit
+      pkgs
+      harness
+      loader
+      plugins
+      ;
+    distro = package "linux-x86_64" pins.distros."linux-x86_64";
+    inherit (pins.distros."linux-x86_64") version;
+  };
+}
 // {
   # Each plugin's own tests, crates/plugin-harness/tests/plugins/<name>.rs, as every client on
   # its pinned build and on the build before it.

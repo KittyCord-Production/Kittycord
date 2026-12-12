@@ -146,8 +146,18 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
       return Action::Drop;
    }
    if crate::settings::theme::wants(head) {
-      crate::settings::theme::set_theme(&frame());
-      return Action::Pass;
+      let frame = frame();
+      return match crate::themes::set_theme(&frame) {
+         Action::Drop => Action::Drop,
+         Action::Pass => {
+            crate::settings::theme::set_theme(&frame);
+            Action::Pass
+         },
+         Action::Replace(rewritten) => {
+            crate::settings::theme::set_theme(&rewritten);
+            Action::Replace(rewritten)
+         },
+      };
    }
    if discord::wants(head) {
       discord::intercept_call(&frame())
@@ -159,6 +169,7 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
 /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 /// until the host has taken it.
 fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
+   crate::themes::rendered();
    let guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
    if !watching() {
       return (Action::Pass, guard);
@@ -169,6 +180,7 @@ fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
 /// A host-to-guest dispatch frame, through Discord's replies, host events and
 /// the sinks.
 fn dispatched(payload: &[u8]) -> Action {
+   crate::themes::observe(payload);
    let mut replaced = match discord::filter(payload) {
       Action::Drop => return Action::Drop,
       Action::Pass => None,
@@ -227,9 +239,21 @@ pub fn inject(frame: &[u8]) -> bool {
 /// Queues a raw dispatch frame, such as a rewritten `@http` reply, for the
 /// guest thread.
 pub fn dispatch_deferred(frame: Vec<u8>) {
+   defer_here(frame);
+   backend::wake();
+}
+
+/// Queues `frame` for the guest without waking it, from the guest thread
+/// before the dispatch it runs in delivers what waits.
+pub fn defer_here(frame: Vec<u8>) {
    DEFERRED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .push(frame);
+}
+
+/// Has the guest thread dispatch soon, which delivers queued frames and
+/// advances a theme change.
+pub fn wake() {
    backend::wake();
 }

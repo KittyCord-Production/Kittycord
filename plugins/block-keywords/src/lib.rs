@@ -452,8 +452,9 @@ struct BlockKeywords;
    settings: Options,
    grants: [rewrite, discord_write],
    description: "Hides messages containing words or patterns you choose",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Toxin.Zero",
+   restart: true,
 )]
 impl Plugin for BlockKeywords {
    async fn init() -> Result<(), String> {

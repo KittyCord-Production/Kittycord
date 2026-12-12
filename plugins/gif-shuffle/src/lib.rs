@@ -91,6 +91,8 @@ struct GifShuffle;
    description: "Adds a button to the GIF picker that sends a random favorite GIF",
    version: "0.1.0",
    author: "amaanq",
+   // The first loader with the WIT function this calls.
+   min_sunbird: "2026.12.11.0121",
 )]
 impl Plugin for GifShuffle {
    async fn init() -> Result<(), String> {

@@ -98,6 +98,7 @@ extern "C" fn init() {
    #[cfg(target_os = "ios")]
    {
       logging();
+      phoenix_runtime_mobile::force_engine();
       ios::start_with_phoenix();
    }
    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
@@ -689,6 +690,7 @@ fn logging() {
    if log::set_logger(&Tee(Syslog)).is_ok() {
       log::set_max_level(log::LevelFilter::Info);
    }
+   std::panic::set_hook(Box::new(|info| log::error!("{info}")));
 }
 
 #[cfg(target_os = "android")]

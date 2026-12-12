@@ -15,6 +15,8 @@
 //!   shipping against it.
 //! - `dis <addr> [count]`: the bounds of the function holding `addr`, and
 //!   `count` instructions from `addr` to that function's end.
+//! - `colors`: a mobile library's color tables for `scripts/mobile-colors.py`.
+//!   Its last line says whether the slot list Sunbird ships fits them.
 //!
 //! Addresses are hex at the file's preferred base. One below the base is an
 //! RVA. Every address printed carries its RVA too, for a live process's base.
@@ -53,14 +55,20 @@ use phoenix_sigs::{
       self,
       Family,
       LOCATORS,
+      mobile_theme::{
+         self,
+         ColorTables,
+         SLOT,
+      },
    },
    registry::GatewayRegistry,
 };
+use phoenix_themes::mobile::SlotMap;
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
                      main.jsbundle> [check | events | commands | strings <text> | refs <addr> \
                      [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | source \
-                     <path suffix>]";
+                     <path suffix> | colors]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -137,6 +145,7 @@ fn main() -> misstep::Result<()> {
          explain(&ix, addr(2)?, base);
          Ok(())
       },
+      Some("colors") => colors(&Index::new(image, isa_of(image, parsed.machine()))),
       Some("strings") => tools.strings(args.get(2).context(USAGE)?),
       Some("scan") => tools.scan(&args[2..].join(" ")),
       Some("refs") => {
@@ -279,6 +288,12 @@ fn check(
                locate::windows_restart_script(image).map(at),
             );
          }
+         if macho {
+            report(
+               "relaunch",
+               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
+            );
+         }
          let http = locate::http::http_transport(ix);
          report(
             "http transport",
@@ -405,21 +420,6 @@ fn check(
                .map(|found| modal_line(&found)),
          );
          let header = locate::header::message_header(ix);
-         report(
-            "header text",
-            header
-               .as_ref()
-               .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| locate::header::node_text(ix, header))
-               .map(|text| {
-                  format!(
-                     "node_new {}, text_color {}, push_text {}",
-                     at(text.new),
-                     at(text.color),
-                     at(text.push)
-                  )
-               }),
-         );
          report(
             "header name style",
             header
@@ -581,8 +581,8 @@ fn check(
                locate::macos::pages_under_frame(ix).map(at),
             );
             report(
-               "relaunch script",
-               locate::macos::relaunch_script(ix).map(at),
+               "relaunch",
+               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
             );
          } else if image.format != Format::Pe {
             report(
@@ -638,6 +638,12 @@ fn check(
    {
       report(locator.name, (locator.run)(ix));
    }
+   if family == Family::Mobile {
+      report(
+         "color slot list",
+         mobile_theme::color_tables(ix).and_then(|found| fits(ix, &found)),
+      );
+   }
    if missed > 0 {
       return Err(misstep::Report::msg(format!(
          "{missed} locators missed this build"
@@ -669,6 +675,56 @@ fn events(image: &Image<'_>) -> misstep::Result<()> {
 fn commands(ix: &Index<'_>) -> misstep::Result<()> {
    for name in locate::commands::names(ix).map_err(misstep::Report::msg)? {
       println!("{name}");
+   }
+   Ok(())
+}
+
+/// Whether the slot list Sunbird ships fits `found`, judged by the check the
+/// runtime makes before it themes anything.
+fn fits(ix: &Index<'_>, found: &ColorTables) -> Found<String> {
+   let stock = found
+      .stock(ix.image)
+      .ok_or("a color table is outside the image")?;
+   SlotMap::validate(
+      found.size / SLOT,
+      &found.names,
+      stock.each_ref().map(Vec::as_slice),
+   )
+   .map(|map| {
+      format!(
+         "{} slots fit, {} recolored",
+         map.len(),
+         map.recolored().len()
+      )
+   })
+   .map_err(|err| err.to_string())
+}
+
+/// Prints `slots <count>`, `name <name> <slot>` for every slot the binary
+/// names, and `slot <base> <slot> <r> <g> <b> <a>` for every slot of each base
+/// table. Channels are their `f32` bits in hex, so the reader rounds them
+/// itself.
+///
+/// Last comes `fits yes <detail>` or `fits no <why>`, the verdict of `check`'s
+/// `color slot list` row.
+fn colors(ix: &Index<'_>) -> misstep::Result<()> {
+   let found = mobile_theme::color_tables(ix).map_err(misstep::Report::msg)?;
+   println!("slots {}", found.size / SLOT);
+   for (name, offset) in &found.names {
+      println!("name {name} {}", offset / SLOT);
+   }
+   let stock = found
+      .stock(ix.image)
+      .context("a color table is outside the image")?;
+   for (base, table) in stock.iter().enumerate() {
+      for (slot, rgba) in table.iter().enumerate() {
+         let [r, g, b, a] = rgba.map(f32::to_bits);
+         println!("slot {base} {slot} {r:08x} {g:08x} {b:08x} {a:08x}");
+      }
+   }
+   match fits(ix, &found) {
+      Ok(detail) => println!("fits yes {detail}"),
+      Err(why) => println!("fits no {why}"),
    }
    Ok(())
 }
@@ -936,10 +992,11 @@ impl Tools<'_> {
 
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
-      "overlay {:#x} ({} args), push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, footer {:#x}, \
-       div_id {:#x}, {:x?}, {:x?}",
+      "overlay {:#x} ({} args, scope {:x?}), push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, \
+       footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
       found.overlay_render,
       found.overlay_args,
+      found.overlay_scope,
       found.vec_push_any,
       found.modal_new,
       found.modal_into_any,

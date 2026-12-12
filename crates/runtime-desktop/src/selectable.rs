@@ -3,6 +3,7 @@
 //! the region's handle holds the selection, so it lives as long as its page.
 
 use std::{
+   ffi::c_void,
    mem::MaybeUninit,
    sync::{
       Mutex,
@@ -30,12 +31,14 @@ type PairNewFn = unsafe extern "Rust" fn() -> (usize, usize);
 type TripleNewFn = unsafe extern "C" fn(*mut [usize; 3]) -> *mut [usize; 3];
 type RegionNewFn = unsafe extern "C" fn(*mut u8, *const [usize; 3], *mut u8) -> *mut u8;
 type RegionIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
+type CopyFn = unsafe extern "C" fn(*const usize, *mut c_void) -> bool;
 
 /// Room for the text, scope and region values, which `sigs` measured.
 const ROOM: usize = 0x100;
 type Room = [u64; ROOM / 8];
 
 static FOUND: OnceLock<Selectable> = OnceLock::new();
+static COPY: OnceLock<CopyFn> = OnceLock::new();
 
 /// The open page and its selection handle, [`Handle::words`] of it used.
 static HANDLE: Mutex<Option<(u64, [usize; 3])>> = Mutex::new(None);
@@ -57,6 +60,36 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
       Ok(_) => log::warn!("selectable text: a value outgrew its room, page text stays plain"),
       Err(err) => log::warn!("selectable text: {err}, page text stays plain"),
    }
+   match crate::located::SELECTION_COPY.get(ix) {
+      Ok(copy) => {
+         // SAFETY: `sigs` matched the copy function's shape on this build.
+         let _ = COPY.set(unsafe { std::mem::transmute::<usize, CopyFn>(copy) });
+      },
+      Err(err) => log::warn!("selectable text: {err}, Ctrl+C copies nothing"),
+   }
+}
+
+/// Copies the open page's selection to the clipboard, as Discord's
+/// `CopySelection` action does in its own views, whose key context Sunbird's
+/// pages lack. Returns whether a selection was copied.
+///
+/// # Safety
+///
+/// `app` is the live `&mut App` of the UI thread.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub unsafe fn copy(app: *mut c_void) -> bool {
+   let Some(&copy) = COPY.get() else {
+      return false;
+   };
+   if !crate::modal::is_open() {
+      return false;
+   }
+   let Some((_, handle)) = *HANDLE.lock().unwrap_or_else(PoisonError::into_inner) else {
+      return false;
+   };
+   // SAFETY: the handle's first `Rc` is the selection, which the leaked handle
+   // keeps alive; the caller vouches for `app`.
+   unsafe { copy(&raw const handle[0], app) }
 }
 
 /// `text` as a selectable element, keyed `key` among the texts of its region.

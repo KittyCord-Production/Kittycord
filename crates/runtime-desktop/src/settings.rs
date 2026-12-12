@@ -902,6 +902,7 @@ unsafe extern "C" fn select_detour(
    PENDING.store(false, Ordering::Release);
    if OPEN.swap(false, Ordering::AcqRel) {
       refresh();
+      phoenix_runtime::offer_pending_restart();
    }
    let Some(orig) = ORIG_SELECT.get().copied() else {
       return 0;
@@ -911,8 +912,8 @@ unsafe extern "C" fn select_detour(
 }
 
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
-   if !SELECTING.get() {
-      OPEN.store(false, Ordering::Release);
+   if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
+      phoenix_runtime::offer_pending_restart();
    }
    let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
       return 0;

@@ -160,6 +160,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "double-click-voice-channel"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "emoji-spam"
 version = "1.0.0"
 dependencies = [

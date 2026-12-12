@@ -1620,7 +1620,9 @@ fn find_x64_quads_offset(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
       let Some(quads) = disp.checked_sub(8).and_then(|at| usize::try_from(at).ok()) else {
          continue;
       };
-      let len = disp + 8;
+      let Some(len) = disp.checked_add(8) else {
+         continue;
+      };
       let near = &insns[at.saturating_sub(NEAR)..(at + NEAR).min(insns.len())];
       if !near.iter().any(|insn| field(insn) == Some((base, len))) {
          continue;

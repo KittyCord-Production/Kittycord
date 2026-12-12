@@ -66,7 +66,7 @@ pub struct Radio {
 
 /// A named `ElementId`: its variant's tag byte, the `u64` key beside the
 /// name, and the 24-byte `SharedString` name ending it.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdLayout {
    pub tag_at: usize,
    pub tag:    u8,

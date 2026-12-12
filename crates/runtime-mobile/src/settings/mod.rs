@@ -16,6 +16,7 @@ mod plugin;
 mod render;
 mod rows;
 pub mod theme;
+mod themes;
 mod tree;
 #[cfg(target_os = "android")] mod updater;
 
@@ -82,6 +83,7 @@ const ICON_RELOAD: &str = "res://ic_mana_puzzle_piece_retry";
 const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
 const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
 const ICON_FILE: &str = "res://ic_mana_image_file_up";
+const ICON_THEMES: &str = "res://ic_mana_paintbrush_thick";
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
 /// last render, which every install follows with a fresh one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +118,16 @@ enum Press {
    StartDiscordUpdate,
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
+   OpenThemes,
+   /// A theme's page, by its index in [`crate::themes::looks::list`].
+   OpenTheme(usize),
+   /// Shows a theme by the same index, or Discord's colors when it is showing.
+   ToggleTheme(usize),
+   DeleteTheme(usize),
+   /// A press on `@param` `at` of theme `theme`, by their indexes in the list
+   /// and its params: its switch, or option `option` of its select.
+   ThemeParam(usize, usize, usize),
+   PickTheme,
    ToggleStaff,
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
@@ -131,6 +143,8 @@ enum PageKind {
    Plugin(usize),
    Code(usize),
    DiscordUpdate,
+   Themes,
+   Theme(usize),
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the
@@ -142,8 +156,9 @@ enum Job {
    Draft(Field, String),
    Submit(Field),
    Log,
-   /// The file picker's answer.
+   /// The file picker's answer, for a plugin or a theme.
    Picked(crate::picker::Picked),
+   PickedTheme(crate::picker::Picked),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -154,6 +169,9 @@ enum Job {
 enum Field {
    Eval,
    Install,
+   ThemeUrl,
+   /// A number or color `@param`, indexed like [`Press::ThemeParam`].
+   ThemeParam(usize, usize),
    /// A text or number setting, indexed like [`Press::Setting`].
    Setting(usize, usize),
    /// A plugin's code, by its index in [`phoenix_runtime::plugins`].
@@ -233,6 +251,10 @@ struct Settings {
    force_seq:      i64,
    /// What the last install did, shown on the install page.
    install_status: Option<(String, i64)>,
+   /// What the last theme import or delete did, shown on the Themes page.
+   theme_status:   Option<(String, i64)>,
+   /// Site plugins downloading now, whose rows offer no button meanwhile.
+   installing:     Vec<String>,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -252,6 +274,8 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       log_rows:       HashMap::new(),
       force_seq:      1 << 40,
       install_status: None,
+      theme_status:   None,
+      installing:     Vec::new(),
    })
 });
 
@@ -288,7 +312,7 @@ pub fn start() {
          act(&job);
          let plugins = matches!(
             job,
-            Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::Refresh
+            Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
          let ops = {
@@ -307,7 +331,7 @@ pub fn start() {
                   .collect::<Vec<_>>();
                state.drafts.retain(|field, _| {
                   match *field {
-                     Field::Eval | Field::Install => true,
+                     Field::Eval | Field::Install | Field::ThemeUrl | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
                         old.get(index)
                            .is_some_and(|name| names.get(index).is_some_and(|new| new == name))
@@ -366,10 +390,19 @@ pub fn log_changed() {
    }
 }
 
-/// Hands the file picker's answer to the worker.
+/// Hands the file picker's answer for a plugin to the worker.
 pub fn picked(picked: crate::picker::Picked) {
+   send(Job::Picked(picked));
+}
+
+/// Hands the file picker's answer for a theme to the worker.
+pub fn picked_theme(picked: crate::picker::Picked) {
+   send(Job::PickedTheme(picked));
+}
+
+fn send(job: Job) {
    if let Some(worker) = WORKER.get()
-      && worker.send(Job::Picked(picked)).is_err()
+      && worker.send(job).is_err()
    {
       log::warn!("settings: the worker stopped");
    }

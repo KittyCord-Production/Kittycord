@@ -843,9 +843,21 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
+   use std::ffi::{
+      CStr,
+      CString,
+      c_char,
+      c_int,
+      c_void,
+   };
+
    use phoenix_hook::{
       image::Image,
       x86,
+   };
+   use phoenix_sigs::locate::macos::{
+      RELAUNCH_SCRIPT,
+      Relaunch,
    };
 
    use super::DesktopOs;
@@ -855,6 +867,15 @@ mod macos {
    #[link(name = "CoreGraphics", kind = "framework")]
    unsafe extern "C" {
       fn CGEventSourceFlagsState(state: i32) -> u64;
+   }
+
+   unsafe extern "C" {
+      fn getsectiondata(
+         header: *const c_void,
+         segment: *const c_char,
+         section: *const c_char,
+         size: *mut libc::c_ulong,
+      ) -> *mut u8;
    }
 
    impl DesktopOs for Macos {
@@ -873,24 +894,12 @@ mod macos {
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-         const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
-
-         let at = match crate::located::get("macos::relaunch_script", || {
-            phoenix_sigs::locate::macos::relaunch_script(ix)
+         match crate::located::get("macos::relaunch", || {
+            phoenix_sigs::locate::macos::relaunch(ix)
          }) {
-            Ok(at) => at,
-            Err(err) => {
-               log::warn!("relaunch: {err}, an update restarts without Sunbird");
-               return;
-            },
-         };
-         let mut script = SCRIPT.to_vec();
-         script.resize(phoenix_sigs::locate::macos::RELAUNCH_SCRIPT.len(), b' ');
-         // SAFETY: a string no thread reads while the loader's constructor
-         // runs, replaced by one of the same length.
-         match unsafe { image.write_code(at, &script) } {
-            Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
-            Err(err) => log::warn!("relaunch: {err}"),
+            Ok(Relaunch::Script(at)) => rewrite_relaunch_script(image, at),
+            Ok(Relaunch::Helper(_)) => redirect_relaunch_helper(image),
+            Err(err) => log::warn!("relaunch: {err}, an update restarts without Sunbird"),
          }
       }
 
@@ -957,5 +966,120 @@ mod macos {
       fn primary_held() -> Option<bool> {
          None
       }
+   }
+
+   fn rewrite_relaunch_script(image: &Image<'static>, at: usize) {
+      const SCRIPT: &[u8] =
+         br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
+
+      let mut script = SCRIPT.to_vec();
+      script.resize(RELAUNCH_SCRIPT.len(), b' ');
+      // SAFETY: a string no thread reads while the loader's constructor
+      // runs, replaced by one of the same length.
+      match unsafe { image.write_code(at, &script) } {
+         Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
+         Err(err) => log::warn!("relaunch: {err}"),
+      }
+   }
+
+   /// Swaps Discord's `posix_spawnp` import, which std's `Command` spawns the
+   /// relaunch helper through.
+   fn redirect_relaunch_helper(image: &Image<'static>) {
+      if std::env::var_os("SUNBIRD").is_none() {
+         log::warn!("relaunch: no SUNBIRD launcher, an update restarts without Sunbird");
+         return;
+      }
+      let header = Macos::image_base(image);
+      let mut len: libc::c_ulong = 0;
+      // SAFETY: `header` is the Mach-O header dyld mapped for Discord, and the
+      // names are NUL-terminated.
+      let start = unsafe {
+         getsectiondata(
+            header as *const c_void,
+            c"__DATA_CONST".as_ptr(),
+            c"__got".as_ptr(),
+            &raw mut len,
+         )
+      };
+      if header == 0 || start.is_null() {
+         log::warn!("relaunch: Discord has no __got, an update restarts without Sunbird");
+         return;
+      }
+      let start = start.addr();
+      let len = usize::try_from(len).unwrap_or(0);
+      let target = libc::posix_spawnp as *const () as usize;
+      let slots = (start..start + len)
+         .step_by(size_of::<usize>())
+         .filter(|&slot| image.read_usize(slot) == Some(target))
+         .map(|slot| (slot, spawnp as *const () as usize))
+         .collect::<Vec<_>>();
+      if slots.is_empty() {
+         log::warn!(
+            "relaunch: Discord doesn't import posix_spawnp, an update restarts without Sunbird"
+         );
+         return;
+      }
+      // SAFETY: import slots in Discord's `__got`, swapped before its threads
+      // spawn anything, and the detour has the import's C signature.
+      match unsafe { image.swap_words(&slots) } {
+         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through Sunbird"),
+         Err(err) => log::warn!("relaunch: {err}"),
+      }
+   }
+
+   /// Runs a waiter that opens `$SUNBIRD` in place of the relaunch helper
+   /// Discord starts after an update or for Restart, which would open the
+   /// bundle itself without the loader or the launcher's loader update.
+   unsafe extern "C" fn spawnp(
+      pid: *mut libc::pid_t,
+      file: *const c_char,
+      actions: *const libc::posix_spawn_file_actions_t,
+      attrs: *const libc::posix_spawnattr_t,
+      argv: *const *mut c_char,
+      envp: *const *mut c_char,
+   ) -> c_int {
+      const WAITER: &CStr =
+         c"while kill -0 $0 2>&-;do sleep .2;done;exec /usr/bin/open -n \"$SUNBIRD\"";
+
+      // SAFETY: std's NUL-terminated argv for the spawn.
+      if unsafe { relaunches(argv) }
+         && let Ok(waited) = CString::new(std::process::id().to_string())
+      {
+         log::info!("relaunch: Discord restarts through Sunbird's launcher");
+         let shell = c"/bin/sh";
+         let waiter = [
+            shell.as_ptr().cast_mut(),
+            c"-c".as_ptr().cast_mut(),
+            WAITER.as_ptr().cast_mut(),
+            waited.as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+         ];
+         // SAFETY: Discord's own spawn state, with an argv that outlives the
+         // call.
+         return unsafe {
+            libc::posix_spawnp(pid, shell.as_ptr(), actions, attrs, waiter.as_ptr(), envp)
+         };
+      }
+      // SAFETY: Discord's own arguments to the import.
+      unsafe { libc::posix_spawnp(pid, file, actions, attrs, argv, envp) }
+   }
+
+   /// Whether `argv` starts Discord's relaunch helper for an update or Restart,
+   /// `<exe> --phoenix-mac-relaunch update|restart <pid> ...`.
+   ///
+   /// # Safety
+   ///
+   /// `argv` is a null-terminated array of NUL-terminated strings.
+   unsafe fn relaunches(argv: *const *mut c_char) -> bool {
+      // SAFETY: forwarded from the caller. Each read below follows a non-null
+      // entry, so it reaches at most the terminator.
+      let arg = |index: usize| unsafe {
+         let at = *argv.add(index);
+         (!at.is_null()).then(|| CStr::from_ptr(at).to_bytes())
+      };
+      !argv.is_null()
+         && arg(0).is_some()
+         && arg(1) == Some(b"--phoenix-mac-relaunch".as_slice())
+         && matches!(arg(2), Some(b"update" | b"restart"))
    }
 }

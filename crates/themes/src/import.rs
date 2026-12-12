@@ -255,6 +255,13 @@ mod tests {
          prepare("a.theme.json", b"{"),
          Err(ImportError::Invalid { .. })
       ));
+      assert!(
+         prepare(
+            "unsupported.json",
+            br##"{"spec":2,"semanticColors":{"TEXT_NORMAL":["#fff"]},"rawColors":{"RED":"#f00"}}"##,
+         )
+         .is_err()
+      );
       let huge = vec![b' '; MAX_THEME_BYTES + 1];
       assert!(matches!(
          prepare("a.css", &huge),

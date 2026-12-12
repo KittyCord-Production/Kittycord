@@ -321,6 +321,9 @@ impl Settings {
                // Java's delete does not recurse, so phoenix's nodes are listed
                // here.
                let screen = self.screen.take().expect("checked above");
+               if !screen.stack.is_empty() {
+                  phoenix_runtime::offer_pending_restart();
+               }
                let ours = screen
                   .rows
                   .into_iter()

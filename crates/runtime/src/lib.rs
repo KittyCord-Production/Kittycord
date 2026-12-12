@@ -333,6 +333,9 @@ pub struct Header {
    /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
    /// compared to [`update::VERSION`] as a string.
    pub min_sunbird: Option<String>,
+   /// `// @restart`, for plugins whose switch and settings apply only after
+   /// Discord restarts.
+   pub restart:     bool,
 }
 
 impl Header {
@@ -361,6 +364,7 @@ impl From<&str> for Header {
             },
             "enabled" => header.default_off = value == "false",
             "min-sunbird" => header.min_sunbird = Some(value.to_owned()),
+            "restart" => header.restart = value != "false",
             _ => {},
          }
       }
@@ -687,6 +691,14 @@ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option
    wasm::actions::double_tapped(message, modifiers)
 }
 
+/// Asks wasm plugins registered with `ui.hook-voice-join-requests` whether joining
+/// `channel` should proceed. Blocks on each plugin in turn; returns `false` if
+/// any plugin cancels the join.
+#[must_use]
+pub fn wasm_voice_join(channel: u64) -> bool {
+   wasm::actions::voice_join(channel)
+}
+
 /// Passes what the user did on wasm page `page` to the plugin that opened it.
 pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);
@@ -700,6 +712,19 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
+}
+
+/// The mount slots wasm plugin `plugin` has a button in.
+#[must_use]
+pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
+   wasm::imports::slots(plugin)
+}
+
+/// Presses the button wasm plugin `plugin` has in `slot`, and whether it has
+/// one.
+#[must_use]
+pub fn wasm_slot_press(plugin: &str, slot: MountSlot) -> bool {
+   wasm::imports::press_slot(plugin, slot)
 }
 
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
@@ -819,6 +844,7 @@ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
          .ok_or(ToggleError::Missing)?
          .set_enabled(name, enabled)?;
    }
+   needs_restart(name);
    plugins_changed();
    Ok(())
 }
@@ -833,6 +859,7 @@ fn plugins_changed() {
 
 /// Sets one of a plugin's settings and remembers it across restarts.
 pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
+   needs_restart(plugin);
    if let Some(host) = wasm_owner(plugin) {
       host.set_setting(plugin, key, value);
       save_choices();
@@ -841,6 +868,72 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
    if let Some(engine) = engine() {
       engine.set_setting(plugin, key, value);
    }
+}
+
+/// Plugins that asked for a restart, or declare `restart` and were installed,
+/// uninstalled, turned on or off, or had a setting changed, since Discord last
+/// offered to restart.
+static RESTART_PENDING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn needs_restart(name: &str) {
+   if plugins()
+      .iter()
+      .any(|plugin| plugin.name == name && plugin.header.restart)
+   {
+      request_restart(name);
+   }
+}
+
+/// Adds `name` to the plugins [`offer_pending_restart`] names, for a change
+/// the plugin says applies only after a restart.
+pub fn request_restart(name: &str) {
+   RESTART_PENDING
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .insert(name.to_owned());
+}
+
+/// Takes `name` back off that list.
+pub fn cancel_restart(name: &str) {
+   RESTART_PENDING
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .remove(name);
+}
+
+/// Offers to restart Discord for the plugins changed since the last offer.
+/// Platforms call it when the user leaves Sunbird's settings.
+pub fn offer_pending_restart() {
+   let names = std::mem::take(
+      &mut *RESTART_PENDING
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner),
+   );
+   if names.is_empty() {
+      return;
+   }
+   let names = names.into_iter().collect::<Vec<_>>().join(", ");
+   // `choose` blocks until the user answers.
+   std::thread::spawn(move || {
+      let Some(platform) = platform() else {
+         return;
+      };
+      let picked = platform.choose(
+         Some("Restart Discord?"),
+         Some(&format!(
+            "Your changes to {names} apply after Discord restarts."
+         )),
+         &[
+            ChoiceSpec::new("Restart Now", false),
+            ChoiceSpec::new("Later", false),
+         ],
+      );
+      if matches!(picked, Ok(Some(0)))
+         && let Err(err) = platform.restart()
+      {
+         log::error!("restart for {names}: {err:?}");
+      }
+   });
 }
 
 /// Runs a button setting's `onPress`.
@@ -913,6 +1006,7 @@ fn add(
          let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
          save_wasm(&name, bytes)?;
          repos::record(&name, repo);
+         needs_restart(&name);
          return Ok(installer::Installed { name, replaced });
       }
    }
@@ -925,6 +1019,7 @@ fn add(
    let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
    save_source(&name, source)?;
    repos::record(&name, repo);
+   needs_restart(&name);
    Ok(installer::Installed { name, replaced })
 }
 
@@ -1040,6 +1135,8 @@ pub enum Uninstalled {
 /// Deletes a plugin installed into `home/plugins` and unloads it, putting
 /// back the bundled plugin it replaced.
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+   // Before the plugin and its header go.
+   needs_restart(name);
    let uninstalled = remove_installed(name);
    plugins_changed();
    uninstalled
