@@ -116,17 +116,6 @@ fn row_hidden(id: &[u8]) -> bool {
          .any(|row| bits & row.bit() != 0 && row.ids().contains(&id))
 }
 
-#[cfg(any(x86_desktop, target_os = "macos"))]
-pub fn active_view() -> Option<crate::redraw::EntityId> {
-   ACTIVE_VIEW.get()
-}
-
-#[cfg(any(x86_desktop, target_os = "macos"))]
-thread_local! {
-   static ACTIVE_VIEW: std::cell::Cell<Option<crate::redraw::EntityId>> =
-      const { std::cell::Cell::new(None) };
-}
-
 pub mod buttons {
    use std::{
       cell::Cell,
@@ -263,9 +252,6 @@ pub mod buttons {
    }
 
    pub(super) fn invalidate_composers() {
-      #[cfg(any(x86_desktop, target_os = "macos"))]
-      crate::redraw::invalidate_composers_or_fallback();
-      #[cfg(not(any(x86_desktop, target_os = "macos")))]
       accessories::invalidate_discord_windows();
    }
 
@@ -432,7 +418,7 @@ pub mod buttons {
       }
       if in_bar && id == ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
-      } else if in_panel && id == crate::user_panel::ANCHOR {
+      } else if in_panel && crate::user_panel::is_anchor(id) {
          crate::user_panel::join(out);
       } else if in_panel && id == ACCOUNT_ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
@@ -737,11 +723,11 @@ pub mod buttons {
       let previous_list = super::input::LIST_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: these are the original arguments in the slots checked by view_notify.
-      let previous_view = unsafe { scope_view([a0, a1, a2, a3, a4]) };
+      unsafe {
+         observe_app([a0, a1, a2, a3, a4]);
+      }
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
-      #[cfg(any(x86_desktop, target_os = "macos"))]
-      super::ACTIVE_VIEW.set(previous_view);
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
@@ -756,22 +742,18 @@ pub mod buttons {
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe fn scope_view(args: [usize; 5]) -> Option<crate::redraw::EntityId> {
-      use crate::redraw;
-      let Some((&window, &cx)) = redraw::composer_window()
-         .and_then(|slot| Some((args.get(slot)?, args.get(slot + 1)?)))
-         .filter(|&(_, &cx)| cx != 0)
+   unsafe fn observe_app(args: [usize; 5]) {
+      let Some(&cx) = crate::redraw::composer_window()
+         .and_then(|slot| args.get(slot + 1))
+         .filter(|&&cx| cx != 0)
       else {
-         return super::ACTIVE_VIEW.replace(None);
+         return;
       };
       // SAFETY: the locator verifies the hidden result slot, the Window,
       // and that this UI-thread render reads the App at the start of Context.
-      let view = unsafe {
-         let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
-         redraw::observe_app(app);
-         redraw::read_current_view(ptr::with_exposed_provenance_mut::<c_void>(window))
-      };
-      super::ACTIVE_VIEW.replace(view)
+      unsafe {
+         crate::redraw::observe_app(ptr::with_exposed_provenance::<*mut c_void>(cx).read());
+      }
    }
 
    /// Puts the plugin buttons in a row ahead of the element `sret` holds, on

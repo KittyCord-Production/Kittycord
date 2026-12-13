@@ -14,21 +14,11 @@
 //! With a plugin's name as a fifth argument it starts that plugin alone and
 //! prints every platform call it made.
 //!
-//! `plugin-harness contract <command>` reads a real client's answer to
-//! libdiscord's `<command>` on stdin and checks it against the reply the
-//! harness's Discord plays. It prints the fields the client sends that the
-//! harness lacks, and exits 1 when the answer no longer fits.
-//!
 //! `plugin-harness probe <host:port>` asks a running client's debug shell,
 //! with its token in `SUNBIRD_DEBUG_TOKEN`: every hook landed, every plugin
-//! that is on started, and the client's answers fit those contracts. It only
-//! reads, and exits 1 when one of them does not hold. With `read-state` after
-//! the address it instead pings the account in a muted channel of its test
-//! server, as the bot whose token is in `SUNBIRD_PROBE_BOT`, and checks that
-//! the client shows what the harness's Discord plays. With `read-all
-//! <read-all.wasm>` it installs the built `plugins/read-all`, pings the same
-//! way and presses the plugin's server list button, which must clear the
-//! ping.
+//! that is on started, and the rows of the client's cache the plugins read
+//! still parse as the rows the harness's Discord writes. It only reads, and
+//! exits 1 when one of them does not hold.
 //! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
 //! moment and fails on a place the client refused it or when Discord drew
 //! none of its decorations, which needs a channel with messages on screen.
@@ -37,10 +27,6 @@ use std::{
    collections::BTreeMap,
    env,
    fs,
-   io::{
-      self,
-      Read as _,
-   },
    num::NonZero,
    path::{
       Path,
@@ -71,31 +57,23 @@ use plugin_harness::{
    Host,
    Live,
    Paths,
-   Reply,
    Report,
    Session,
 };
 
-const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
-                     [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
-                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm> | buttons]\n       \
-                     plugin-harness serve <host:port>\n       plugin-harness live <host:port> <data folder> \
-                     <fake host:port> <client> <canary.wasm>\n       plugin-harness sign-in <data folder>";
+const USAGE: &str =
+   "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> [plugin]\n       \
+    plugin-harness probe <host:port> [canary <canary.wasm> | buttons]\n       plugin-harness \
+    serve <host:port>\n       plugin-harness live <host:port> <data folder> <fake host:port> \
+    <client> <canary.wasm>\n       plugin-harness sign-in <data folder>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
    match args.as_slice() {
-      [contract, command] if contract == "contract" => check(command),
       [probe, shell] if probe == "probe" => live(shell, &Probe::Shapes),
-      [probe, shell, rules] if probe == "probe" && rules == "read-state" => {
-         live(shell, &Probe::ReadState)
-      },
       [probe, shell, buttons] if probe == "probe" && buttons == "buttons" => {
          live(shell, &Probe::Buttons)
-      },
-      [probe, shell, plugin, wasm] if probe == "probe" && plugin == "read-all" => {
-         live(shell, &Probe::ReadAll(fs::read(wasm).with_context(|| wasm.clone())?))
       },
       [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
          live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
@@ -141,32 +119,9 @@ fn main() -> misstep::Result<ExitCode> {
    }
 }
 
-/// Checks the answer to `command` on stdin against the harness's reply.
-fn check(command: &str) -> misstep::Result<ExitCode> {
-   let reply = command.parse::<Reply>().ok().context(USAGE)?;
-   let mut answer = String::new();
-   io::stdin().read_to_string(&mut answer)?;
-
-   match reply.check(&answer) {
-      Ok(extra) => {
-         for field in extra {
-            println!("{command} also sends {field}");
-         }
-         Ok(ExitCode::SUCCESS)
-      },
-      Err(drift) => {
-         println!("{command} no longer fits: {drift}");
-         Ok(ExitCode::FAILURE)
-      },
-   }
-}
-
 /// What `probe` checks on a running client.
 enum Probe {
    Shapes,
-   ReadState,
-   /// With the built read-all plugin.
-   ReadAll(Vec<u8>),
    /// With the built canary plugin.
    Canary(Vec<u8>),
    /// Only on the harness's account, since the presses act as it.
@@ -177,11 +132,8 @@ enum Probe {
 fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
    let token = env::var("SUNBIRD_DEBUG_TOKEN").context("SUNBIRD_DEBUG_TOKEN is not set")?;
    let token = token.trim();
-   let bot = || env::var("SUNBIRD_PROBE_BOT").context("SUNBIRD_PROBE_BOT is not set");
    let report = match probe {
       Probe::Shapes => plugin_harness::probe(shell, token)?,
-      Probe::ReadState => plugin_harness::read_state(shell, token, bot()?.trim())?,
-      Probe::ReadAll(wasm) => plugin_harness::read_all(shell, token, bot()?.trim(), wasm)?,
       Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
       Probe::Buttons => plugin_harness::buttons(shell, token)?,
    };

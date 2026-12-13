@@ -27,6 +27,7 @@ use phoenix_sigs::{
    locate::folder_icon::{
       FIELDS,
       FOLDER,
+      FolderId,
       ID_BYTES,
       IdLayout,
       LAYER_BYTES,
@@ -112,7 +113,8 @@ struct Hooked {
    original:  usize,
    layer:     usize,
    source:    SourceFn,
-   folder_id: FolderIdFn,
+   /// `None` where the folder builds its id in place, keyed by the folder id.
+   folder_id: Option<FolderIdFn>,
    id:        IdLayout,
    image:     u16,
    /// Where the layer's fields start past its source.
@@ -151,7 +153,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let (source, folder_id) = unsafe {
       (
          std::mem::transmute::<usize, SourceFn>(found.source),
-         std::mem::transmute::<usize, FolderIdFn>(found.folder_id),
+         match found.folder_id {
+            FolderId::Ctor(ctor) => Some(std::mem::transmute::<usize, FolderIdFn>(ctor)),
+            FolderId::Inline => None,
+         },
       )
    };
    // SAFETY: runs before Discord's threads, and `grid` has the grid's native
@@ -201,9 +206,12 @@ pub fn remove(id: u64) {
 impl Hooked {
    /// The key in folder `folder`'s `ElementId`.
    fn key(&self, folder: u64) -> Option<u64> {
+      let Some(folder_id) = self.folder_id else {
+         return Some(folder);
+      };
       // SAFETY: `folder_id` builds an `ElementId` named by `FOLDER`, a static,
       // into a slot larger than any `ElementId`.
-      let id = unsafe { (self.folder_id)(FOLDER.as_ptr(), FOLDER.len(), folder) };
+      let id = unsafe { folder_id(FOLDER.as_ptr(), FOLDER.len(), folder) };
       let at = &self.id;
       if *id.0.get(at.tag_at)? != at.tag {
          return None;

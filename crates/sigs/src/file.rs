@@ -21,6 +21,7 @@ use object::{
    pe::{
       self,
       IMAGE_DIRECTORY_ENTRY_EXCEPTION,
+      IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
       IMAGE_FILE_MACHINE_AMD64,
       IMAGE_FILE_MACHINE_ARM64,
       IMAGE_SCN_MEM_EXECUTE,
@@ -179,6 +180,7 @@ impl<'a> ElfFile<'a> {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata: None,
+         guard_dispatch: None,
          pointer_width,
          function_starts: None,
          data_hits: DataHits::default(),
@@ -304,6 +306,7 @@ impl<'a> MachOFile<'a> {
          eh_frame_hdr:    None,
          arm_exidx:       None,
          pdata:           None,
+         guard_dispatch:  None,
          pointer_width:   8,
          function_starts: None,
          data_hits:       DataHits::default(),
@@ -498,21 +501,24 @@ impl<'a> PeFile<'a> {
          .flatten()
          .and_then(|info| BuildId::from_bytes(&info.guid()));
 
-      Ok(Self {
-         image: Image {
-            path: path.to_owned(),
-            format: Format::Pe,
-            build_id,
-            segments,
-            eh_frame_hdr: None,
-            arm_exidx: None,
-            pdata,
-            pointer_width: 8,
-            function_starts: None,
-            data_hits: DataHits::default(),
-         },
-         machine,
-      })
+      let mut image = Image {
+         path: path.to_owned(),
+         format: Format::Pe,
+         build_id,
+         segments,
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata,
+         guard_dispatch: None,
+         pointer_width: 8,
+         function_starts: None,
+         data_hits: DataHits::default(),
+      };
+      image.guard_dispatch = pe
+         .data_directory(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+         .and_then(|dir| usize::try_from(dir.virtual_address.get(LittleEndian)).ok())
+         .and_then(|rva| image.load_config_dispatch(image_base + rva));
+      Ok(Self { image, machine })
    }
 }
 

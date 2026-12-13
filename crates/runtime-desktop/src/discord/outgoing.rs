@@ -63,6 +63,7 @@ use phoenix_runtime::{
    },
    traffic,
 };
+use phoenix_sigs::locate::tokio;
 use phoenix_sigs::locate::http::{
    self,
    ERROR_AT,
@@ -214,6 +215,7 @@ static BROKEN: OnceLock<String> = OnceLock::new();
 /// `Handle::try_current` and `context::try_set_current` return 16 and 24 bytes through the result
 /// slot, which every Rust ABI also uses for this 24-byte return.
 type TryCurrentFn = unsafe fn() -> Slot;
+type ContextFn = unsafe fn() -> *const usize;
 type TrySetCurrentFn = unsafe fn(*const [usize; 2]) -> Slot;
 type ResponseDropFn = unsafe fn(*mut StreamedResult);
 
@@ -227,8 +229,20 @@ const NO_RUNTIME: usize = 2;
 /// `Option<SetCurrentGuard>`'s none.
 const NOT_ENTERED: usize = usize::MAX;
 
+/// How [`current_handle`] reads the calling thread's handle.
+enum Current {
+   Func(TryCurrentFn),
+   /// [`tokio::Current::Accessor`]: the context thread-local, read as the inlined
+   /// `try_current` does.
+   Accessor {
+      context:   ContextFn,
+      borrow_at: usize,
+      handle_at: usize,
+   },
+}
+
 struct Runtime {
-   try_current:      TryCurrentFn,
+   try_current:      Current,
    try_set_current:  TrySetCurrentFn,
    extras:           RequestExtras,
    send:             super::SendFn,
@@ -279,7 +293,22 @@ pub fn install(ix: &crate::located::LazyIndex<'_>, found: &http::HttpTransport) 
       // desktop target.
       let (try_current, try_set_current, response_drop) = unsafe {
          (
-            mem::transmute::<usize, TryCurrentFn>(plugin.context.try_current),
+            match plugin.context.try_current {
+               tokio::Current::Func(func) => {
+                  Current::Func(mem::transmute::<usize, TryCurrentFn>(func))
+               },
+               tokio::Current::Accessor {
+                  accessor,
+                  borrow_at,
+                  handle_at,
+               } => {
+                  Current::Accessor {
+                     context: mem::transmute::<usize, ContextFn>(accessor),
+                     borrow_at,
+                     handle_at,
+                  }
+               },
+            },
             mem::transmute::<usize, TrySetCurrentFn>(plugin.context.try_set_current),
             mem::transmute::<usize, ResponseDropFn>(plugin.response_drop),
          )
@@ -441,8 +470,39 @@ unsafe fn sensitive_names(map: &RawHeaderMap) -> Vec<String> {
 
 /// The handle of the runtime the calling thread is in, its `Arc` cloned.
 fn current_handle(runtime: &Runtime) -> Option<[usize; 2]> {
+   let try_current = match runtime.try_current {
+      Current::Func(func) => func,
+      Current::Accessor {
+         context,
+         borrow_at,
+         handle_at,
+      } => {
+         // SAFETY: the accessor takes nothing and returns this thread's context or null.
+         let context = unsafe { context() };
+         if context.is_null() {
+            return None;
+         }
+         // SAFETY: the live context's `RefCell`, whose layout `set_current` was read for. Only
+         // this thread touches it, and a negative count is a mutable borrow left for Discord.
+         let [borrow, tag, arc] = unsafe {
+            [
+               context.byte_add(borrow_at).read(),
+               context.byte_add(handle_at).read(),
+               context.byte_add(handle_at + 8).read(),
+            ]
+         };
+         if borrow.cast_signed() < 0 || tag == NO_RUNTIME {
+            return None;
+         }
+         // SAFETY: the handle's live `Arc`, whose strong count leads it, cloned as `try_current`
+         // clones it.
+         let strong = unsafe { &*ptr::with_exposed_provenance::<AtomicUsize>(arc) };
+         strong.fetch_add(1, Ordering::Relaxed);
+         return Some([tag, arc]);
+      },
+   };
    // SAFETY: `try_current` takes nothing and writes a `Result` through the slot.
-   let slot = unsafe { (runtime.try_current)() };
+   let slot = unsafe { try_current() };
    // SAFETY: the tag is always written, and `Ok` writes the handle's `Arc` after it.
    unsafe {
       let tag = slot.words[0].assume_init();

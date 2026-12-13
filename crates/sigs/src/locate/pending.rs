@@ -37,6 +37,9 @@ pub struct PendingDelete {
    /// `fn(store, channel: u64, message: u64)`, which takes a confirmed
    /// delete's message out of the store. The startup replay calls it too.
    pub remove: usize,
+   /// A copy of `remove` only the startup replay calls (macOS x86-64
+   /// 2.0.101557), with `remove`'s signature.
+   pub replay_remove: Option<usize>,
 }
 
 /// Locates [`PendingDelete`].
@@ -117,16 +120,87 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
       .collect::<Vec<_>>();
    removes.sort_unstable();
    removes.dedup();
+   if removes.is_empty() {
+      removes = confirmed_removes(ix, &replay, &replayed, &messages, &steps);
+   }
    let [remove] = removes[..] else {
       return Err(format!(
          "pending delete removal matched {} times",
          removes.len()
       ));
    };
+   let replay_remove = replay_copy(ix, &replay, &replayed, &messages, remove)?;
    Ok(PendingDelete {
       record: record.start,
       remove,
+      replay_remove,
    })
+}
+
+/// The removal where its confirm wrapper is inlined (macOS x86-64
+/// 2.0.101557): its callers are the startup replay, functions in the record's
+/// flow and the confirm paths, which that flow doesn't reach. The replay's
+/// other message operations are called only from the replay and that flow.
+fn confirmed_removes(
+   ix: &Index<'_>,
+   replay: &Func<'_>,
+   replayed: &[usize],
+   messages: &[usize],
+   steps: &[usize],
+) -> Vec<usize> {
+   let mut removes = replayed
+      .iter()
+      .copied()
+      .filter(|callee| messages.contains(callee))
+      .filter(|&callee| {
+         ix.func(callee).is_ok_and(|func| {
+            let callers = func.callers();
+            let others = callers
+               .iter()
+               .filter(|caller| caller.start != replay.start)
+               .collect::<Vec<_>>();
+            callers.iter().any(|caller| caller.start == replay.start)
+               && others.iter().any(|caller| steps.contains(&caller.start))
+               && others.iter().any(|caller| !steps.contains(&caller.start))
+         })
+      })
+      .collect::<Vec<_>>();
+   removes.sort_unstable();
+   removes.dedup();
+   removes
+}
+
+/// The replayed `messages.rs` function only the replay calls whose calls are
+/// `remove`'s with at most one left out, a second copy of the removal, or
+/// `None` when no function is.
+fn replay_copy(
+   ix: &Index<'_>,
+   replay: &Func<'_>,
+   replayed: &[usize],
+   messages: &[usize],
+   remove: usize,
+) -> Found<Option<usize>> {
+   let calls = ix.func(remove)?.calls();
+   let mut copies = replayed
+      .iter()
+      .copied()
+      .filter(|&callee| callee != remove && messages.contains(&callee))
+      .filter(|&callee| {
+         ix.func(callee).is_ok_and(|func| {
+            let theirs = func.calls();
+            func.callers().iter().all(|caller| caller.start == replay.start)
+               && theirs.len() + 1 >= calls.len()
+               && theirs.iter().all(|call| calls.contains(call))
+         })
+      })
+      .collect::<Vec<_>>();
+   copies.sort_unstable();
+   copies.dedup();
+   match copies[..] {
+      [] => Ok(None),
+      [copy] => Ok(Some(copy)),
+      _ => Err(format!("pending delete removal has {} replay copies", copies.len())),
+   }
 }
 
 /// The functions that load the storage key's first byte or a stored `&str` of

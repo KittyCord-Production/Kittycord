@@ -20,9 +20,11 @@ pub struct CallButtons {
    pub video: usize,
 }
 
-/// The one function loading the `PrivateChannelCallButton` literal, called
-/// from the header alone. Its no-button path writes an all-ones first word at
-/// each button through a copy of the return slot:
+/// The one function loading the `PrivateChannelCallButton` literal.
+///
+/// The header calls it, and since build 101557 one more view. Its no-button
+/// path writes an all-ones first word at each button through a copy of the
+/// return slot:
 ///
 /// ```text
 /// mov x19, x8; ...; mov x8, #-1; str x8, [x19]; str x8, [x19 + video]
@@ -31,7 +33,10 @@ pub fn call_buttons(ix: &Index<'_>) -> Found<CallButtons> {
    let func = ix
       .literal(b"PrivateChannelCallButton")
       .one("call buttons")?;
-   func.callers().one(&format!("caller of {func:?}"))?;
+   let callers = func.callers().len();
+   if !(1..=2).contains(&callers) {
+      return Err(format!("{func:?} has {callers} callers, not 1 or 2"));
+   }
    let mut slot = 1_u32 << ix.isa.sret();
    let mut ones = 0_u32;
    let mut none = Vec::new();

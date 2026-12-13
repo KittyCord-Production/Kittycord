@@ -373,6 +373,12 @@ struct Front {
    server_time_ms: u128,
 }
 
+#[derive(Serialize)]
+struct Prefs {
+   #[serde(rename = "desktop.main_account")]
+   main_account: String,
+}
+
 /// Makes the harness's account the one a client with the empty data folder
 /// `data` starts signed into.
 ///
@@ -397,7 +403,14 @@ pub fn sign_in(data: &Path) -> io::Result<()> {
          .duration_since(UNIX_EPOCH)
          .map_or(0, |since| since.as_millis()),
    };
-   fs::write(data.join("session.json"), serde_json::to_vec(&front)?)
+   fs::write(data.join("session.json"), serde_json::to_vec(&front)?)?;
+   // Sunbird runs commands on the main account's client. macOS starts a
+   // second client that never connects, and with no main account named
+   // Sunbird takes that one for the client in front.
+   let prefs = Prefs {
+      main_account: ACCOUNT.to_string(),
+   };
+   fs::write(data.join("device_prefs.json"), serde_json::to_vec(&prefs)?)
 }
 
 /// Serves a Discord with one server, a channel and a message in it on

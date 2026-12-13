@@ -501,7 +501,14 @@ $1"
 
    field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\", }]*\).*/\1/p"; }
    # Only Discord's own package host, so a bad manifest can't point anywhere else.
-   allowed() { case $1 in https://*.dl2.discordapp.net/distro/phoenix/*) ;; *) return 1 ;; esac; }
+   # The host is split off first, since a pattern's `*` also matches `?` or `#`.
+   allowed() {
+      case $1 in https://*) ;; *) return 1 ;; esac
+      allowed_host=${1#https://}
+      allowed_host=${allowed_host%%/*}
+      case $allowed_host in *[!A-Za-z0-9.-]* | '') return 1 ;; *.dl2.discordapp.net) ;; *) return 1 ;; esac
+      case ${1#https://"$allowed_host"} in /distro/phoenix/*) ;; *) return 1 ;; esac
+   }
 
    # Lines of `label|version|url|sha256|size`, the recommended build first.
    list=$(mktemp)

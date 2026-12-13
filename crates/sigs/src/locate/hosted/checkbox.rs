@@ -19,6 +19,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       gpui::anchored,
       gpui_layout::handler_store,
       hosted::{
@@ -134,6 +141,11 @@ fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
          (one && field < size).then_some(field)
       })
       .collect::<Vec<_>>();
+   let flag = if flag.is_empty() {
+      set_flag(ix, &calls[made + 1..], new.slot, size)
+   } else {
+      flag
+   };
    let [flag] = flag[..] else {
       return Err(format!("{} flag bytes between new and on_change", flag.len()));
    };
@@ -159,6 +171,8 @@ fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
    if on_change + 16 > size {
       return Err(format!("on_change at {on_change:#x} past a {size:#x}-byte Checkbox"));
    }
+   Abi::sret(&[Ptr, Scalar, Ptr, Scalar]).check(ix, "Checkbox::new", new.call.callee)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Checkbox::into_any", into_any)?;
    Ok(Some(Checkbox {
       new: new.call.callee,
       into_any,
@@ -166,6 +180,46 @@ fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
       flag,
       size,
    }))
+}
+
+/// The flag a setter stores from its bool argument into the Checkbox in its
+/// first argument, set to true by a call before `on_change`. macOS x86-64
+/// 2.0.101557 keeps the setter, which moves the Checkbox into its return slot
+/// as `memcpy` calls between also do.
+fn set_flag(ix: &Index<'_>, calls: &[Site], built: Val, size: usize) -> Vec<usize> {
+   let (Some(this), Some(value)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+      return Vec::new();
+   };
+   let mut holders = vec![built];
+   let mut found = Vec::new();
+   for site in calls {
+      if site.slot == Val::Unknown || !holders.contains(&site.call.args[0]) {
+         continue;
+      }
+      holders.push(site.slot);
+      if site.call.args[1] != Val::Imm(1) {
+         continue;
+      }
+      let Ok(setter) = ix.func(site.call.callee) else {
+         continue;
+      };
+      let steps = setter.steps();
+      let stores = steps.iter().take_while(|step| !matches!(step.op, Op::Call(_)));
+      found.extend(stores.filter_map(|step| {
+         let Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 1,
+         } = step.op
+         else {
+            return None;
+         };
+         let field = usize::try_from(offset).ok()?;
+         (reg == value && base == this && field < size).then_some(field)
+      }));
+   }
+   found
 }
 
 /// The calls in `steps` from `from` on, with their return slots.

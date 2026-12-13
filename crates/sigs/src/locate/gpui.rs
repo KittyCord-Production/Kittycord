@@ -27,6 +27,18 @@ use crate::{
          Val,
       },
    },
+   locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
+      ARG,
+      regs_of,
+      seeded_steps,
+   },
 };
 
 /// Drop glue and clone thunks run this short. The builders run 88 bytes
@@ -224,10 +236,9 @@ pub(crate) fn anchored<'ix>(
 
 /// The builders, read off the order of calls.
 ///
-/// - `div_new` is `#[track_caller]`, so its call before the row's literal loads
-///   a `Location`, and `flex` and `flex_col` follow it.
-/// - Past `Switch::new`, the i18n lookups pass keys from the page's literal
-///   blob and glue is short. The four calls left are the setters.
+/// - `div_new`, `flex` and `flex_col` come from the upload-logs row
+///   ([`div_builders`]).
+/// - `Switch::new` and its setters come from a settings row ([`switch_row`]).
 /// - `ActionRow` opens with `div_new` and `flex`. Its two blocks each end in
 ///   `div_child_div`, the first with the text column three calls before.
 /// - `div_style_mut` is the first call most style setters make.
@@ -236,71 +247,22 @@ pub(crate) fn anchored<'ix>(
 ///   (`None`) and then 0x19 (`Arc`).
 #[expect(clippy::too_many_lines, reason = "one block per builder")]
 pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
-   let (page, anchor, hit) = anchored(ix, b"set-devmodeDeveloper Mode")?;
-   let steps = page.steps();
-   let calls = page.calls_at();
-   let gap_loads = |at: usize| {
-      let previous = calls
-         .iter()
-         .map(|&(site, _)| site)
-         .take_while(|&site| site < at)
-         .last()
-         .unwrap_or(page.start);
-      steps
-         .iter()
-         .filter(move |step| (previous..at).contains(&step.at))
-         .filter_map(|step| pick_addr(step.op))
-   };
-   let split = calls.partition_point(|&(site, _)| site < anchor);
-   let (before, after) = calls.split_at(split);
+   let (logs, logs_anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
+   let (caller_loc, div_new, div_flex, div_flex_col) = div_builders(ix, &logs)?;
 
-   let (new_at, caller_loc) = before
-      .iter()
-      .enumerate()
-      .rev()
-      .find_map(|(at, &(site, _))| {
-         gap_loads(site)
-            .find(|&target| ix.location_at(target).is_some())
-            .map(|loc| (at, loc))
-      })
-      .ok_or("div_new Location not found")?;
-   let [(_, div_new), (_, div_flex), (_, div_flex_col), ..] = before[new_at..] else {
-      return Err("Developer Mode row has no flex column before it".to_owned());
-   };
-
-   let &[(_, switch_new), ref rest @ ..] = after else {
-      return Err("Developer Mode row makes no calls".to_owned());
-   };
-   let setters = rest
-      .iter()
-      .filter(|&&(site, callee)| {
-         ix.function(callee).is_some_and(|func| func.size() > GLUE)
-            && !ix.is_block_copy(callee)
-            && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
-      })
-      .map(|&(_, callee)| callee)
-      .collect::<Vec<usize>>();
-   let [
+   let SwitchRow {
+      switch_new,
       switch_label,
       switch_desc,
       switch_on_change,
       switch_into_div,
-      ..,
-   ] = setters[..]
-   else {
-      return Err(format!("{} Developer Mode row setters", setters.len()));
-   };
-   let alloc_or_oom = *ix
-      .func(switch_on_change)?
-      .calls()
-      .first()
-      .ok_or("alloc_or_oom not found in Switch::on_change")?;
+      alloc_or_oom,
+   } = first_switch_row(ix)?;
 
-   let (logs, anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
    let after_btn = logs
       .calls_at()
       .into_iter()
-      .filter(|&(site, _)| site > anchor)
+      .filter(|&(site, _)| site > logs_anchor)
       .map(|(_, callee)| callee)
       .collect::<Vec<usize>>();
    let button_new = *after_btn.first().ok_or("Button::new not found")?;
@@ -327,22 +289,25 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
             .func(callee)
             .is_ok_and(|func| func.size() == alloc.size() && func.calls() == alloc_calls)
    };
+   // 2.0.101557 boxes the click handler through an `Rc::new` that no longer
+   // calls `alloc_or_oom`, so the handler's store is what's left to find.
    let button_on_click = *after_btn[1..row_at]
       .iter()
       .find(|&&callee| {
-         ix.func(callee).is_ok_and(|func| {
-            func
-               .flat_steps()
-               .iter()
-               .filter_map(|step| {
-                  match step.op {
-                     Op::Call(target) => Some(target),
-                     _ => None,
-                  }
-               })
-               .take(3)
-               .any(allocates)
-         })
+         super::gpui_layout::handler_store(ix, callee).is_some()
+            || ix.func(callee).is_ok_and(|func| {
+               func
+                  .flat_steps()
+                  .iter()
+                  .filter_map(|step| {
+                     match step.op {
+                        Op::Call(target) => Some(target),
+                        _ => None,
+                     }
+                  })
+                  .take(3)
+                  .any(allocates)
+            })
       })
       .ok_or("Button::on_click not found before ActionRow")?;
    // The logs row goes into `div_child_div`, other rows into
@@ -480,6 +445,26 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       _ => None,
    };
 
+   Abi::sret(&[Ptr]).check(ix, "Div::new", div_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::flex", div_flex)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::flex_col", div_flex_col)?;
+   Abi::plain(&[Ptr]).check(ix, "Div::style_mut", div_style_mut)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Div>", div_child_div)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::into_any", div_into_any)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "text block", text_block)?;
+   Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", switch_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Switch into Div", switch_into_div)?;
+   Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "Button::new", button_new)?;
+   Abi::sret(&[Ptr, Ptr, Ptr]).check(ix, "action row", action_row)?;
+   Abi::plain(&[Scalar, Scalar]).check(ix, "alloc_or_oom", alloc_or_oom)?;
+   if let Some(func) = div_push_any {
+      Abi::plain(&[Ptr, Ptr]).check(ix, "Vec<AnyElement>::push", func)?;
+   }
+   if let Some(func) = str_into_any {
+      Abi::sret(&[Ptr]).check(ix, "SharedString::into_any", func)?;
+   }
+
    Ok(Gpui {
       caller_loc,
       div_new,
@@ -502,6 +487,252 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       switch_on_change,
       button_on_click,
    })
+}
+
+/// Settings rows that build a Mana `Switch` and then set its label,
+/// description and `on_change` and turn it into a `Div`, in that order.
+/// 2.0.101557 moved the Developer Mode row to a new component that builds no
+/// `Switch`.
+const SWITCH_ROWS: [&[u8]; 2] = [b"set-devmode", b"system-start-minimized"];
+
+/// The first of [`SWITCH_ROWS`] that builds a `Switch`.
+fn first_switch_row(ix: &Index<'_>) -> Found<SwitchRow> {
+   let mut why = Vec::new();
+   for needle in SWITCH_ROWS {
+      match switch_row(ix, needle) {
+         Ok(row) => return Ok(row),
+         Err(err) => why.push(err),
+      }
+   }
+   Err(why.join("; "))
+}
+
+/// `Switch::new`, its setters and the allocator `on_change` boxes its handler
+/// with.
+struct SwitchRow {
+   switch_new:       usize,
+   switch_label:     usize,
+   switch_desc:      usize,
+   switch_on_change: usize,
+   switch_into_div:  usize,
+   alloc_or_oom:     usize,
+}
+
+/// The `Switch` a settings row builds right after loading its id `needle`.
+///
+/// Past `Switch::new`, the i18n lookups pass keys from the row's literal blob
+/// and glue is short. The four calls left are the setters, which a row that
+/// builds no `Switch` repeats or shares with `Switch::new`.
+fn switch_row(ix: &Index<'_>, needle: &[u8]) -> Found<SwitchRow> {
+   let what = String::from_utf8_lossy(needle);
+   let (page, anchor, hit) = anchored(ix, needle)?;
+   let steps = page.steps();
+   let calls = page.calls_at();
+   let gap_loads = |at: usize| {
+      let previous = calls
+         .iter()
+         .map(|&(site, _)| site)
+         .take_while(|&site| site < at)
+         .last()
+         .unwrap_or(page.start);
+      steps
+         .iter()
+         .filter(move |step| (previous..at).contains(&step.at))
+         .filter_map(|step| pick_addr(step.op))
+   };
+   let after = &calls[calls.partition_point(|&(site, _)| site < anchor)..];
+   let &[(_, switch_new), ref rest @ ..] = after else {
+      return Err(format!("{what} row makes no calls"));
+   };
+   if !stores_id(ix, switch_new) {
+      return Err(format!("the {what} row's first call {switch_new:#x} builds no Switch"));
+   }
+   let page_regs = regs_of(ix, &steps);
+   let setters = rest
+      .iter()
+      .filter(|&&(site, callee)| {
+         ix.function(callee).is_some_and(|func| func.size() > GLUE)
+            && !ix.is_block_copy(callee)
+            && !copies(ix, &steps, &page_regs, site)
+            && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
+      })
+      .map(|&(_, callee)| callee)
+      .collect::<Vec<usize>>();
+   // macOS x86-64 2.0.101557 sets the Switch's disabled flag through a call
+   // that only copies the Switch, before `on_change`.
+   let boxes = |setter: usize| {
+      let func = ix.func(setter).ok()?;
+      let steps = func.steps();
+      let regs = regs_of(ix, &steps);
+      func
+         .calls_at()
+         .into_iter()
+         .find(|&(site, callee)| !ix.is_block_copy(callee) && !copies(ix, &steps, &regs, site))
+         .map(|(_, callee)| callee)
+   };
+   let [switch_label, switch_desc, ref later @ ..] = setters[..] else {
+      return Err(format!("{} {what} row setters", setters.len()));
+   };
+   let on = later
+      .iter()
+      .position(|&setter| boxes(setter).is_some())
+      .ok_or_else(|| format!("the {what} row sets no Switch::on_change"))?;
+   let [switch_on_change, switch_into_div, ..] = later[on..] else {
+      return Err(format!("the {what} row turns no Switch into a Div"));
+   };
+   let alloc_or_oom = alloc_or_oom(ix, switch_on_change)?;
+   let mut distinct = [switch_new, switch_label, switch_desc, switch_on_change, switch_into_div];
+   distinct.sort_unstable();
+   if distinct.windows(2).any(|pair| pair[0] == pair[1]) {
+      return Err(format!("{what} row builds no Switch"));
+   }
+   Ok(SwitchRow {
+      switch_new,
+      switch_label,
+      switch_desc,
+      switch_on_change,
+      switch_into_div,
+      alloc_or_oom,
+   })
+}
+
+/// `alloc_or_oom(align, size)`, which `Switch::on_change` boxes its handler
+/// with, its first call where x86 builds pass the constants through the stack.
+/// Since 2.0.101557 the handler is a ZST and `on_change`, or the `Rc::new` it
+/// calls, goes to `__rust_alloc(size, align)` directly, so the wrapper is the
+/// most called small caller of it that swaps its two arguments (several
+/// monomorphizations do, and the runtime needs one).
+fn alloc_or_oom(ix: &Index<'_>, on_change: usize) -> Found<usize> {
+   const ALIGN: u64 = 8;
+   const WRAPPER: usize = 0x80;
+   let (Some(arg0), Some(arg1)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let const_call = |func: &Func<'_>| {
+      let steps = func.steps();
+      let regs = regs_of(ix, &steps);
+      steps.iter().enumerate().find_map(|(at, step)| {
+         let Op::Call(callee) = step.op else {
+            return None;
+         };
+         match (regs[at][usize::from(arg0)], regs[at][usize::from(arg1)]) {
+            (Val::Imm(first), Val::Imm(second)) => Some((callee, first, second)),
+            _ => None,
+         }
+      })
+   };
+   let func = ix.func(on_change)?;
+   let found = const_call(&func).or_else(|| {
+      func.calls().into_iter().find_map(|callee| const_call(&ix.func(callee).ok()?))
+   });
+   let rust_alloc = match found {
+      Some((alloc, size, ALIGN)) if size > ALIGN => alloc,
+      Some((alloc, ALIGN, _)) => return Ok(alloc),
+      _ => {
+         return func
+            .calls()
+            .first()
+            .copied()
+            .ok_or_else(|| "alloc_or_oom not found in Switch::on_change".to_owned());
+      },
+   };
+   let swaps = |func: &Func<'_>| {
+      let steps = seeded_steps(ix, func.steps(), &[(arg0, 0), (arg1, 1)]);
+      let regs = regs_of(ix, &steps);
+      steps.iter().enumerate().any(|(at, step)| {
+         step.op == Op::Call(rust_alloc)
+            && regs[at][usize::from(arg0)] == Val::Stack(ARG + 1)
+            && regs[at][usize::from(arg1)] == Val::Stack(ARG)
+      })
+   };
+   let mut wrappers = ix
+      .funcs(ix.call_sites(rust_alloc))
+      .into_iter()
+      .filter(|func| func.size() <= WRAPPER && swaps(func))
+      .map(|func| (ix.call_sites(func.start).len(), func.start))
+      .collect::<Vec<(usize, usize)>>();
+   wrappers.sort_unstable_by(|a, b| b.cmp(a));
+   match wrappers[..] {
+      [(top, wrapper), (next, _), ..] if top > next => Ok(wrapper),
+      [(_, wrapper)] => Ok(wrapper),
+      _ => Err(format!("alloc_or_oom has no clear winner among {wrappers:x?}")),
+   }
+}
+
+/// Whether `ctor` keeps its id, the string it takes after its return slot, as
+/// `Switch::new` does when it builds the `ElementId` inline.
+fn stores_id(ix: &Index<'_>, ctor: usize) -> bool {
+   const HEAD: usize = 16;
+   // arm64 returns through x8, so the id comes first there.
+   let first = usize::from(ix.isa != Isa::Aarch64);
+   let (Some(ptr), Some(len)) = (ix.isa.arg(first), ix.isa.arg(first + 1)) else {
+      return false;
+   };
+   let Ok(func) = ix.func(ctor) else {
+      return false;
+   };
+   let mut kept = [false; 2];
+   for step in func.flat_steps().iter().take(HEAD) {
+      let stored: &[Reg] = match &step.op {
+         Op::Store { value: Value::Reg(reg), size: 8, .. } => std::slice::from_ref(reg),
+         Op::StorePair { values, size: 8, .. } => values,
+         _ => continue,
+      };
+      for (at, arg) in [ptr, len].into_iter().enumerate() {
+         kept[at] |= stored.contains(&arg);
+      }
+   }
+   kept == [true; 2]
+}
+
+/// Whether the call at `site` passes a constant third argument, the length of
+/// a `memcpy` that Windows x86-64 links statically and Mach-O reaches through
+/// a stub. Setters take a pointer there.
+fn copies(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], site: usize) -> bool {
+   let Some(len) = ix.isa.arg(2) else {
+      return false;
+   };
+   steps
+      .iter()
+      .position(|step| step.at == site)
+      .is_some_and(|at| matches!(regs[at][usize::from(len)], Val::Imm(_)))
+}
+
+/// `div_new`, `flex` and `flex_col` with the `Location` `div_new` takes, read
+/// off the upload-logs row, which opens both of its columns with them.
+///
+/// `div_new` is `#[track_caller]`, so its call loads a `Location`. The three
+/// calls repeat as a run there, where the Developer Mode row stopped building
+/// its own `Div` in 2.0.101557.
+fn div_builders(ix: &Index<'_>, logs: &Func<'_>) -> Found<(usize, usize, usize, usize)> {
+   let steps = logs.steps();
+   let calls = logs.calls_at();
+   let mut runs = HashMap::<[usize; 3], (usize, usize)>::new();
+   for (at, window) in calls.windows(3).enumerate() {
+      let previous = at.checked_sub(1).map_or(logs.start, |before| calls[before].0);
+      let Some(loc) = steps
+         .iter()
+         .filter(|step| (previous..window[0].0).contains(&step.at))
+         .filter_map(|step| pick_addr(step.op))
+         .find(|&target| ix.location_at(target).is_some())
+      else {
+         continue;
+      };
+      let run = [window[0].1, window[1].1, window[2].1];
+      runs.entry(run).or_insert((0, loc)).0 += 1;
+   }
+   let mut ranked = runs
+      .into_iter()
+      .filter(|&(_, (count, _))| count >= 2)
+      .collect::<Vec<([usize; 3], (usize, usize))>>();
+   match ranked[..] {
+      [([div_new, div_flex, div_flex_col], (_, loc))] => Ok((loc, div_new, div_flex, div_flex_col)),
+      [] => Err("upload-logs row repeats no Div::new, flex, flex_col run".to_owned()),
+      _ => {
+         ranked.sort_unstable();
+         Err(format!("upload-logs row repeats {} Div::new runs: {ranked:x?}", ranked.len()))
+      },
+   }
 }
 
 const fn pick_addr(op: Op) -> Option<usize> {
@@ -752,7 +983,7 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 /// `PlatformInput::KeyDown` as each platform's synthetic keystroke builds it:
 /// its tag, `keystroke.key` and `keystroke.key_char` as `(cap, ptr, len)`,
 /// the modifier bytes, and `is_held`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeyDown {
    pub tag:      u32,
    pub key:      usize,
@@ -766,7 +997,7 @@ pub struct KeyDown {
 
 /// The translated keyboard dispatcher, its owned `PlatformInput` destructor,
 /// and the key-down layout the locators matched.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeystrokeDispatch {
    pub dispatch:   usize,
    pub drop_event: usize,

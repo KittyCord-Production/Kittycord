@@ -24,6 +24,7 @@ type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
 
 static RECORD: OnceLock<RecordFn> = OnceLock::new();
 static REMOVE: OnceLock<RemoveFn> = OnceLock::new();
+static REPLAY_REMOVE: OnceLock<RemoveFn> = OnceLock::new();
 
 /// The first word of a delete's action, which an edit fills with its text.
 const DELETE: u64 = u64::MAX;
@@ -56,6 +57,20 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          "pending delete removal hook failed",
       )
    };
+   if let Some(copy) = found.replay_remove {
+      // SAFETY: as above, the copy taking the removal's arguments.
+      let hooked = unsafe {
+         crate::hook::<RemoveFn>(
+            image,
+            copy,
+            replay_remove_detour as *const () as usize,
+            "pending delete replay removal hook failed",
+         )
+      };
+      if let Some(hooked) = hooked {
+         let _ = REPLAY_REMOVE.set(hooked);
+      }
+   }
    if let Some(record) = record {
       let _ = RECORD.set(record);
    }
@@ -106,6 +121,17 @@ unsafe extern "C" fn remove_detour(store: *mut c_void, channel: u64, message: u6
    let orig = *REMOVE
       .get()
       .expect("the detour only runs once REMOVE is set");
+   if kept(channel, message) {
+      return;
+   }
+   // SAFETY: forwards the removal's own arguments.
+   unsafe { orig(store, channel, message) }
+}
+
+unsafe extern "C" fn replay_remove_detour(store: *mut c_void, channel: u64, message: u64) {
+   let orig = *REPLAY_REMOVE
+      .get()
+      .expect("the detour only runs once REPLAY_REMOVE is set");
    if kept(channel, message) {
       return;
    }

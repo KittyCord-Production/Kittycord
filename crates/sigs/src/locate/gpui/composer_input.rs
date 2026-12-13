@@ -63,12 +63,30 @@ pub struct ComposerInput {
    pub editor: usize,
    /// Window's `Rc<Cell<bool>>` observing OS window activation.
    pub active: usize,
-   /// `fn(&Entity<RichTextState>, &mut App, &String)`.
-   pub insert: usize,
+   pub insert: Insert,
    /// The render drawing the message box when the button row's render no
    /// longer does (2.0.101321), taking the same pane, channel, Window and
    /// Context.
    pub field:  Option<usize>,
+}
+
+/// How the runtime inserts text into the editor.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub enum Insert {
+   /// `fn(&Entity<RichTextState>, &mut App, &String)`, which copies the
+   /// String's bytes in.
+   Borrowed(usize),
+   /// `update(app, &entity, name, name_len, &mut closure, vtable)`, GPUI's
+   /// entity update, with a callback that only inserts its closure's
+   /// `&&str`. The closure is `[&&str, &Entity, &mut bool]`, the flag set
+   /// once the callback ran. 2.0.101557 inlines every borrowed insert into
+   /// its caller this way.
+   Update {
+      update:   usize,
+      name:     usize,
+      name_len: usize,
+      vtable:   usize,
+   },
 }
 
 /// The caret observes both focus within the editor and window activation.
@@ -303,6 +321,8 @@ struct Update {
    editor:   Expr,
    app:      Expr,
    capture:  Expr,
+   name:     usize,
+   vtable:   usize,
    callback: usize,
    target:   usize,
 }
@@ -343,6 +363,8 @@ fn updates(ix: &Index<'_>, f: &Func<'_>, mut visit: impl FnMut(Update)) {
          editor,
          app: argument(ix, regs, 0),
          capture: regs.load(regs.load(closure, 0, 8), 0, 8),
+         name,
+         vtable,
          callback,
          target,
       });
@@ -379,6 +401,14 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
       });
    });
    unique(found, "author mention editor update")
+}
+
+/// Whether `value` is the editor's address in a pane a register was reloaded
+/// with from the frame. Windows arm64 2.0.101557 spills a pane argument on
+/// each of two paths and reloads it into one register after they join,
+/// which the trace cannot follow, so the reads after the clone decide.
+fn spilled_pane(value: &Expr, editor: isize) -> bool {
+   matches!(value, Expr::Offset(base, offset) if *offset == editor && matches!(**base, Expr::Arg(_)))
 }
 
 /// The editable branch clones the editor from the saved pane argument, then
@@ -455,49 +485,36 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
          },
          _ => None,
       };
+      let window = &body[at..body.len().min(at + 20)];
       let mut clone = None;
+      let mut cloned = false;
       let mut read = None;
-      trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
+      trace(ix, window, |s, regs| {
          if let Op::Call(target) = s.op {
             if let Some(out) = clone.take()
                && argument(ix, regs, 0) == out
             {
                read = Some(target);
-            } else if saved.contains(&regs.get(pane)) || reloaded.as_ref() == Some(&regs.get(pane))
+            } else if saved.contains(&regs.get(pane))
+               || reloaded.as_ref() == Some(&regs.get(pane))
+               || spilled_pane(&regs.get(pane), offset)
             {
                clone = Some(regs.get(slot));
+               cloned = true;
             }
          }
       });
       read
          .and_then(|target| ix.func(target).ok())
-         .is_some_and(|get| {
-            steps(ix, &get).iter().any(|s| {
-               matches!(s.op, Op::Addr { target, .. }
-            if ix.image.read(target, RICH.len()) == Some(RICH))
-            })
-         })
+         .is_some_and(|get| names_rich(ix, &steps(ix, &get)))
+         || cloned && reads_inline(ix, &body, window)
    })
 }
 
-/// The native update wrapper does all entity leasing and Context management.
-///
-/// Its only capture is its third argument, a borrowed String. Verify that
-/// the callback reads exactly its pointer and length for the mention edit.
-pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
-   let (editor, update_entity, insert_text) = mention(ix)?;
-   let view = current_view(ix)?;
-   // The pane's channel comes after it only while the Window is the fourth.
-   let draws = |render: &Func<'_>| {
-      render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
-         && draws_editor(ix, render, editor)
-   };
-   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
-   let field = if draws(&bar) {
-      None
-   } else {
-      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
-   };
+/// Each update wrapper whose only capture is its third argument, a borrowed
+/// String, and whose callback reads exactly its pointer and length for the
+/// mention edit.
+fn borrowed_inserts(ix: &Index<'_>, update_entity: usize, insert_text: usize) -> Found<Vec<usize>> {
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
@@ -541,10 +558,135 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
          });
       });
    }
+   Ok(wrappers)
+}
+
+/// The update callbacks some caller of `update_entity` passes that insert
+/// the `&str` behind their closure's first word and touch the editor's state
+/// with no other call. They clone the entity from the closure's second word
+/// and set the flag behind its third. The lowest vtable wins, since any of
+/// them inserts the same way.
+fn update_insert(ix: &Index<'_>, update_entity: usize, insert_text: usize) -> Found<Insert> {
+   let closure = parameter(ix, 0);
+   let text = closure.clone().field(0, 8);
+   let mut found = Vec::new();
+   for caller in ix.func(update_entity)?.callers().iter() {
+      updates(ix, caller, |update| {
+         if update.target != update_entity {
+            return;
+         }
+         let Ok(callback) = ix.func(update.callback) else {
+            return;
+         };
+         let (mut inserts, mut others, mut clones, mut flagged) = (0, 0, 0, false);
+         trace(ix, &callback_steps(ix, &callback), |step, regs| {
+            if let Op::Store {
+               base,
+               offset: 0,
+               size: 1,
+               value,
+            } = step.op
+               && regs.get(base) == closure.clone().field(16, 8)
+               && match value {
+                  Value::Imm(one) => one == 1,
+                  Value::Reg(reg) => regs.get(reg) == Expr::Imm(1),
+               }
+            {
+               flagged = true;
+            }
+            // The closure's `&str` is two words, read nowhere past them.
+            match step.op {
+               Op::Load { base, offset, .. } | Op::LoadPair { base, offset, .. }
+                  if regs.get(base) == text && !matches!(offset, 0 | 8) =>
+               {
+                  others += 1;
+               },
+               _ => {},
+            }
+            let Op::Call(target) = step.op else { return };
+            let args = [0, 1, 2].map(|n| argument(ix, regs, n));
+            let state = parameter(ix, 1);
+            // A panic's location leaves the state in its stale second register.
+            let touches = |arg: &Expr| matches!(arg, Expr::Offset(base, _) if **base == state);
+            if target == insert_text {
+               let ours = args[0] == parameter(ix, 1)
+                  && args[1] == text.clone().field(0, 8)
+                  && args[2] == text.clone().field(8, 8);
+               if ours {
+                  inserts += 1;
+               } else {
+                  others += 1;
+               }
+            } else if args[0] == state || args.iter().any(touches) {
+               others += 1;
+            } else if args[..2].contains(&closure.clone().field(8, 8)) {
+               // arm64 returns the clone through x8, so its source comes first.
+               clones += 1;
+            }
+         });
+         if inserts == 1 && others == 0 && clones == 1 && flagged {
+            found.push((update.vtable, update.name));
+         }
+      });
+   }
+   let (vtable, name) = found
+      .into_iter()
+      .min()
+      .ok_or("no update callback only inserts a borrowed str")?;
+   Ok(Insert::Update {
+      update: update_entity,
+      name,
+      name_len: RICH.len(),
+      vtable,
+   })
+}
+
+/// Whether `run` loads the `RichTextState` type name.
+fn names_rich(ix: &Index<'_>, run: &[Step]) -> bool {
+   run.iter().any(|s| {
+      matches!(s.op, Op::Addr { target, .. }
+      if ix.image.read(target, RICH.len()) == Some(RICH))
+   })
+}
+
+/// Whether `window` branches to a panic naming `RichTextState`, where builds
+/// that inline `Entity::read` look the editor's clone up in place.
+fn reads_inline(ix: &Index<'_>, body: &[Step], window: &[Step]) -> bool {
+   window.iter().any(|s| {
+      let Op::Branch(to) = s.op else { return false };
+      body
+         .iter()
+         .position(|s| s.at == to)
+         .is_some_and(|from| names_rich(ix, &body[from..body.len().min(from + 4)]))
+   })
+}
+
+/// The native update wrapper does all entity leasing and Context management,
+/// or where builds inline it, the entity update it wraps.
+pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
+   let (editor, update_entity, insert_text) = mention(ix)?;
+   let view = current_view(ix)?;
+   // The pane's channel comes after it only while the Window is the fourth.
+   let draws = |render: &Func<'_>| {
+      render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
+         && draws_editor(ix, render, editor)
+   };
+   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
+   let field = if draws(&bar) {
+      None
+   } else {
+      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+   };
+   let wrappers = borrowed_inserts(ix, update_entity, insert_text)?;
+   let insert = if wrappers.is_empty() {
+      update_insert(ix, update_entity, insert_text)?
+   } else {
+      Insert::Borrowed(unique(wrappers, "borrowed composer insert")?)
+   };
    Ok(ComposerInput {
       editor,
       active: active_window(ix)?,
-      insert: unique(wrappers, "borrowed composer insert")?,
+      insert,
       field,
    })
 }

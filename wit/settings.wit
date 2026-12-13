@@ -46,6 +46,24 @@ interface settings {
       kind: kind,
    }
 
+   /// Keys held with Ctrl or Alt, as `ui.shortcut` takes them.
+   record keys {
+      key: string,
+      ctrl: bool,
+      shift: bool,
+      alt: bool,
+   }
+
+   /// A keyboard shortcut the user can change on the plugin's settings page.
+   record shortcut {
+      /// Where the user's keys are saved, and what `settings-handler.on-press` gets when they
+      /// are pressed. Shares its names with the plugin's settings.
+      key: string,
+      title: string,
+      description: option<string>,
+      default: keys,
+   }
+
    variant value {
       switch(bool),
       text(string),
@@ -56,6 +74,10 @@ interface settings {
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
    get: func(key: string) -> value;
+   /// Listens for each shortcut while Discord is focused, with the keys the user picked or its
+   /// default, and lists it on the plugin's settings page to change. Calling it again replaces
+   /// them. Desktop only: phones neither list nor press them.
+   define-shortcuts: func(shortcuts: list<shortcut>);
    /// Offers to restart Discord once the user leaves Sunbird's settings, for a change that
    /// applies only after a restart. A plugin whose every change does declares `restart` instead.
    request-restart: func();

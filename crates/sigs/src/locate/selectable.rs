@@ -34,6 +34,13 @@ use crate::{
       },
    },
    layout,
+   locate::abi::{
+      Abi,
+      Arg::{
+         Ptr,
+         Scalar,
+      },
+   },
 };
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::selectable::SelectableText";
@@ -178,6 +185,8 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
       .ok_or("no Location in selectable.rs")?
       .file
       .slot;
+   Abi::plain(&[Ptr, Ptr, Scalar]).check(ix, "SelectableText::into_any", into_any.start)?;
+   Abi::plain(&[Ptr, Ptr, Ptr]).check(ix, "SelectableRegion::new", region_new.start)?;
    Ok(Selectable {
       text_into_any: into_any.start,
       text,
@@ -413,7 +422,11 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
    let mut dangling = Vec::new();
    let mut zeroed = Vec::new();
    let mut text = None;
-   for ((step, outs), callers) in steps.iter().zip(outs).zip(callers) {
+   // From 101557 the text is built in a local and moved in word by word.
+   let mut moved = Vec::new();
+   let mut regs = Vec::with_capacity(steps.len());
+   flow::walk(ix.isa, &steps, |_, _, held| regs.push(*held));
+   for (((step, outs), callers), held) in steps.iter().zip(outs).zip(callers).zip(&regs) {
       let into_out = |base: Reg| outs & 1 << base != 0;
       match step.op {
          Op::Store {
@@ -434,10 +447,28 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
             offset,
             size: 8,
          } if into_out(base) => zeroed.push(offset),
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size: 8,
+         } if into_out(base) && held[usize::from(value)] == Val::Imm(0) => zeroed.push(offset),
+         Op::Store {
+            value: Value::Reg(_),
+            base,
+            offset,
+            ..
+         } if into_out(base) => moved.push(offset),
          Op::Offset { reg, base, offset } if reg == out && into_out(base) && offset > 0 => {
             text = text.or(Some(offset));
          },
          Op::Other => {
+            moved.extend(
+               accesses(ix, step)
+                  .into_iter()
+                  .filter(|access| access.write && access.size == 16 && into_out(access.base))
+                  .map(|access| access.offset),
+            );
             zeroed.extend(
                zeroes(ix, step)
                   .filter(|&(base, _)| into_out(base))
@@ -463,7 +494,7 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
       key_tag:    field(key_tag)?,
       key:        field(key)?,
       highlights: field(highlights)?,
-      text:       field(text?)?,
+      text:       field(text.or_else(|| moved.into_iter().min())?)?,
       caller:     field(caller)?,
    })
 }
@@ -770,6 +801,27 @@ fn copied_head(insn: &iced_x86::Instruction, regs: &[Val]) -> Option<ScopeStore>
    })
 }
 
+/// The registers holding a word loaded from the handle before each step. From
+/// 101557 the scope constructor clones the handle inline, loading its words
+/// into registers it stores into the frame.
+fn handle_words(steps: &[Step], handles: &[u32]) -> Vec<u32> {
+   let mut words = 0_u32;
+   steps
+      .iter()
+      .zip(handles)
+      .map(|(step, &held)| {
+         let before = words;
+         words &= !step.writes;
+         if let Op::Load { reg, base, .. } = step.op
+            && held & 1 << base != 0
+         {
+            words |= 1 << reg;
+         }
+         before
+      })
+      .collect()
+}
+
 /// What the scope constructor stores in its frame and into the scope.
 #[expect(
    clippy::cast_possible_truncation,
@@ -788,6 +840,7 @@ fn scope_stores(
       holders(ix.isa, &steps, handle),
       holders(ix.isa, &steps, key),
    );
+   let words_held = handle_words(&steps, &handles);
    let (mut frame, mut stores) = (Vec::new(), Vec::new());
    // The frame slot each register last loaded.
    let mut loaded = Vec::<(Register, isize)>::new();
@@ -846,7 +899,16 @@ fn scope_stores(
          return;
       }
       let size = insn.memory_size().size();
-      let field = stored(&insn, keys[index]);
+      let field = match stored(&insn, keys[index]) {
+         Field::Other
+            if insn.op1_kind() == OpKind::Register
+               && insn.op1_register().is_gpr64()
+               && words_held[index] & 1 << insn.op1_register().number() != 0 =>
+         {
+            Field::Handle
+         },
+         field => field,
+      };
       if into_scope && let Ok(at) = usize::try_from(insn.memory_displacement64() as i64) {
          let copied = (moves && insn.op1_kind() == OpKind::Register)
             .then(|| {
@@ -1036,9 +1098,13 @@ fn region_new<'ix>(ix: &'ix Index<'ix>, scope_news: &[Func<'ix>]) -> Found<Func<
    crate::one("selection region constructor", &named)
 }
 
+/// The region builder methods macOS x64 calls from 101557 between the
+/// region's constructor and its `into_any_element`.
+const REGION_SETTERS: usize = 2;
+
 /// The region's `into_any_element`: the first call each caller of the region
-/// constructor makes after it, a single call that reads a whole region from
-/// its second argument.
+/// constructor makes after it, past its builder methods, a single call that
+/// reads a whole region from its second argument.
 fn region_into_any(ix: &Index<'_>, region_new: &Func<'_>, region_size: usize) -> Found<usize> {
    let source = arg(ix, 1)?;
    let mut found = region_new
@@ -1055,14 +1121,15 @@ fn region_into_any(ix: &Index<'_>, region_new: &Func<'_>, region_size: usize) ->
                }
             })
             .skip_while(|&target| target != region_new.start)
-            .nth(1)
-      })
-      .filter(|&start| {
-         ix.func(start).is_ok_and(|func| {
-            func.size() <= SHORT
-               && func.calls().len() == 1
-               && copies(ix, &func, source) == region_size
-         })
+            .skip(1)
+            .take(REGION_SETTERS + 1)
+            .find(|&start| {
+               ix.func(start).is_ok_and(|func| {
+                  func.size() <= SHORT
+                     && func.calls().len() == 1
+                     && copies(ix, &func, source) == region_size
+               })
+            })
       })
       .collect::<Vec<usize>>();
    found.sort_unstable();

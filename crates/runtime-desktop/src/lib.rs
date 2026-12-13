@@ -14,7 +14,7 @@ mod call_buttons;
 mod call_idle;
 mod channel_gate;
 mod channels;
-mod client_commands;
+mod clients;
 mod commands;
 mod completions;
 mod composer;
@@ -30,7 +30,11 @@ mod discord_pins;
 mod discord_version;
 #[cfg(x86_desktop)]
 mod dm_tag;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "../../inject/src/distro.rs"]
+mod distro;
 mod edge_scroll;
+mod elements;
 mod double_click;
 mod emoji;
 #[cfg(x86_desktop)]
@@ -72,6 +76,8 @@ mod onboarding;
 mod os;
 mod pending_delete;
 mod reactions;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod read_state;
 mod ready;
 mod recovery;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -96,6 +102,7 @@ mod super_reactions;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+mod unread_badge;
 mod user_link;
 mod user_panel;
 #[cfg(windows)]
@@ -122,7 +129,10 @@ use std::{
       Mutex,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -131,6 +141,7 @@ use phoenix_runtime::{
    ButtonStyle,
    ChoiceSpec,
    Decoration,
+   DiscordBuild,
    Error,
    Here,
    Holding,
@@ -488,8 +499,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gif_menu", || gif_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
-   feature("client_commands", || client_commands::install(&image, &ix));
-   feature("builtin_commands", || builtins::install(&image, &ix));
+   feature("clients", || clients::install(&image, &ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("mark_read", || read_state::install(&ix));
+   if std::env::var_os("KITTYCORD_PLUGIN_COMMANDS").is_some() {
+      feature("builtin_commands", || builtins::install(&image, &ix));
+   }
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
@@ -497,11 +512,11 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
-      feature("message", || message::install(&ix));
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
    }
+   feature("unread_badge", || unread_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
@@ -545,6 +560,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   feature("element_rules", || elements::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "macos")]
@@ -583,8 +599,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       });
       feature("pending_delete", || pending_delete::install(&image, &ix));
    }
-   #[cfg(arm64_desktop)]
-   feature("message_writer", || message::writer::install(&ix));
+   feature("message", || message::install(&ix));
    health::log_summary();
    located::save();
    // The indexes are tens of MB and nothing reads them after startup.
@@ -693,17 +708,31 @@ fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 
 /// Makes `client_access::enforced` answer false, so no check drops message
 /// alerts for a gated account, notifications and their sounds included.
+/// Builds that inline it get each inlined test's branch rewritten instead.
 fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   use phoenix_sigs::locate::{RETURN_FALSE, X86_RETURN_FALSE};
+   use phoenix_sigs::locate::{RETURN_FALSE, X86_RETURN_FALSE, apply_all};
    let answer: &[u8] = if X86_CODE { &X86_RETURN_FALSE } else { &RETURN_FALSE };
    let enforced = located::get("locate::access_enforced", || {
       phoenix_sigs::locate::access_enforced(ix).map(|func| func.start)
    });
-   // SAFETY: as for the access function in `open_access_gate`.
-   match enforced.map(|at| unsafe { image.write_code(at, answer) }) {
-      Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
-      Ok(Err(err)) => log::error!("access gate: {err}"),
-      Err(err) => log::warn!("access gate: {err}, message alerts stay off"),
+   let written = enforced.map_or_else(
+      |_| {
+         located::get("locate::access_enforced_inline", || {
+            phoenix_sigs::locate::access_enforced_inline(ix)
+         })
+         .map_err(|err| format!("{err}, message alerts stay off"))
+         // SAFETY: each patch rewrites one branch, and a thread at it takes
+         // either path, both of which Discord runs.
+         .and_then(|patches| {
+            unsafe { apply_all(image, &patches, true) }.map_err(|err| err.to_string())
+         })
+      },
+      // SAFETY: as for the access function in `open_access_gate`.
+      |at| unsafe { image.write_code(at, answer) }.map_err(|err| err.to_string()),
+   );
+   match written {
+      Ok(()) => log::info!("access gate: not enforced, message alerts are on"),
+      Err(err) => log::warn!("access gate: {err}"),
    }
 }
 
@@ -712,18 +741,30 @@ fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 /// `LIBDISCORD_MAC_PAGES_OVER_FRAME`).
 #[cfg(target_os = "macos")]
 fn keep_pages_over_frame(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   let func = match located::get("macos::pages_under_frame", || {
+   use phoenix_sigs::locate::macos::PagesGate;
+
+   let gate = match located::get("macos::pages_under_frame", || {
       phoenix_sigs::locate::macos::pages_under_frame(ix)
    }) {
-      Ok(func) => func,
+      Ok(gate) => gate,
       Err(err) => {
          log::warn!("webview pages_under_frame: {err}, leaving it");
          return;
       },
    };
-   // SAFETY: Discord's own code, written from the constructor before it runs.
-   match unsafe { image.write_code(func, &phoenix_sigs::locate::RETURN_FALSE) } {
-      Ok(()) => log::info!("webview: pages_under_frame disabled @ {func:#x}"),
+   let written = match &gate {
+      // SAFETY: Discord's own code, written from the constructor before it runs.
+      PagesGate::Func(func) => unsafe {
+         image.write_code(*func, &phoenix_sigs::locate::RETURN_FALSE)
+      },
+      PagesGate::Loads(loads) => loads.iter().try_for_each(|load| {
+         let zero = (0x5280_0000_u32 | u32::from(load.reg)).to_le_bytes();
+         // SAFETY: as above, `mov w{reg}, #0` in place of the gate byte's `ldrb`.
+         unsafe { image.write_code(load.at, &zero) }
+      }),
+   };
+   match written {
+      Ok(()) => log::info!("webview: pages_under_frame disabled @ {gate:x?}"),
       Err(err) => log::error!("webview pages_under_frame: {err}"),
    }
 }
@@ -803,23 +844,9 @@ impl Platform for Desktop {
       discord::authorize(request)
    }
 
-   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
-      client_commands::run(request).map_err(|err| {
-         match err {
-            client_commands::Error::Unavailable => DiscordError::NoCommands,
-            client_commands::Error::Pending => {
-               DiscordError::CommandPending {
-                  name: name.to_owned(),
-               }
-            },
-            client_commands::Error::Reply => {
-               DiscordError::Command {
-                  name:    name.to_owned(),
-                  message: "the reply is not UTF-8".to_owned(),
-               }
-            },
-         }
-      })
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
+      read_state::mark_read(guilds)
    }
 
    fn front_account(&self) -> FrontAccount {
@@ -1321,6 +1348,10 @@ impl Platform for Desktop {
       unsafe { staff::apply(store) };
    }
 
+   fn deliver(&self, event: &str, data: &str, expires: Instant) {
+      gateway_send::inject_raw(event, data, expires);
+   }
+
    fn started(&self, _first_run: bool, _plugins: &[String]) {
       // The start thread usually gets here before Discord's first frame, so a
       // hidden saved theme doesn't flash.
@@ -1522,8 +1553,11 @@ impl Platform for Desktop {
       managed::loader().updates()
    }
 
-   fn discord_build(&self) -> Option<String> {
-      discord_version::installed()
+   fn discord_build(&self) -> Option<DiscordBuild> {
+      discord_version::installed().map(|build| DiscordBuild {
+         build,
+         distro: discord_pins::KEY,
+      })
    }
 
    fn update_loader(
@@ -1564,9 +1598,6 @@ impl Platform for Desktop {
                modal_rendered: modal::rendered(),
             }))
          },
-         // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
-         // for developing plugins. Like `/eval`, it acts as the account.
-         ("POST", "/commands") => Some(command_route(&request.body)),
          ("GET", "/themes/tokens") => {
             let names = remote::query_param(&request.query, "names").and_then(|raw| {
                let list: Vec<String> = raw
@@ -1636,6 +1667,7 @@ impl Platform for Desktop {
                Err(err) => Some(remote::err("409 Conflict", &err)),
             }
          },
+         (m, p) if p.starts_with("/themes/elements") => elements_route(m, p, &request.body),
          #[cfg(all(target_os = "macos", debug_assertions))]
          ("GET", "/ui/screen") => Some(screen()),
          #[cfg(all(target_os = "macos", debug_assertions))]
@@ -1646,12 +1678,15 @@ impl Platform for Desktop {
 
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
+          GET /themes/elements, POST /themes/elements, POST /themes/elements/light, \
+          POST /themes/reload, GET /themes/quick-css, \
+          POST /themes/quick-css, GET /ui/screen, POST /ui/input"
       } else {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
+          GET /themes/elements, POST /themes/elements, POST /themes/elements/light, \
+          POST /themes/reload, GET /themes/quick-css, \
+          POST /themes/quick-css"
       }
    }
 
@@ -1954,6 +1989,45 @@ fn start_shell() -> String {
    remote::dashboard_url()
 }
 
+/// The debug shell's `/themes/elements` routes.
+fn elements_route(method: &str, path: &str, body: &[u8]) -> Option<remote::Reply> {
+   match (method, path) {
+      ("GET", "/themes/elements") => Some(remote::ok_json(&elements::recorded())),
+      ("POST", "/themes/elements") => Some(record_elements(body)),
+      ("POST", "/themes/elements/light") => Some(light_elements(body)),
+      _ => None,
+   }
+}
+
+/// Starts or stops recording the IDs of the containers Discord lays out.
+fn record_elements(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct RecordBody {
+      record: bool,
+      #[serde(default)]
+      reset:  bool,
+   }
+   let Ok(body) = serde_json::from_slice::<RecordBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"record\": true, \"reset\": false}",
+      );
+   };
+   remote::ok_json(&elements::record(body.record, body.reset))
+}
+
+/// Paints over the containers at an ID path, or stops with none.
+fn light_elements(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct LightBody {
+      path: Option<Vec<String>>,
+   }
+   let Ok(body) = serde_json::from_slice::<LightBody>(body) else {
+      return remote::err("400 Bad Request", "expected JSON body {\"path\": [\"id\", ...] or null}");
+   };
+   remote::ok_json(&elements::light(body.path))
+}
+
 fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
    let Ok(request) = serde_json::from_slice::<DialogRequest>(body) else {
       return remote::err("400 Bad Request", "expected a JSON dialog request");
@@ -2107,17 +2181,4 @@ fn install_update(
          failed_plugins.join("; ")
       )
    })
-}
-
-/// Runs the JSON command in `body` for the debug shell's `POST /commands`.
-fn command_route(body: &[u8]) -> remote::Reply {
-   match client_commands::run(&String::from_utf8_lossy(body)) {
-      Ok(reply) => {
-         serde_json::from_str::<serde_json::Value>(&reply).map_or_else(
-            |_| remote::err("502 Bad Gateway", "the command answered with invalid JSON"),
-            |reply| remote::ok_json(&reply),
-         )
-      },
-      Err(err) => remote::err("409 Conflict", &format!("{err:?}")),
-   }
 }

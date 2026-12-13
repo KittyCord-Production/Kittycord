@@ -31,7 +31,9 @@ impl<'js> IntoJs<'js> for Control {
    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
       match self {
          Self::Switch(on) => on.into_js(ctx),
-         Self::Text(text) | Self::Secret(text) => text.into_js(ctx),
+         Self::Text(text) | Self::Secret(text) | Self::Shortcut { keys: text, .. } => {
+            text.into_js(ctx)
+         },
          Self::Select { chosen, .. } => chosen.into_js(ctx),
          Self::Multi { chosen, .. } => chosen.into_js(ctx),
          Self::Number(number) => number.into_js(ctx),
@@ -230,7 +232,7 @@ fn redact_secrets(registry: &Registry<'_>) {
          })
       })
       .collect::<Vec<String>>();
-   crate::console::redact(secrets);
+   crate::console::redact(crate::console::Owner::Js, secrets);
 }
 
 /// The kind of setting `key` that `spec` describes.

@@ -1,5 +1,5 @@
 //! The Themes tab: the themes folder's files with a switch each, and the
-//! buttons that import, delete and reveal them. One theme shows at a time, as
+//! buttons that import, edit, delete and reveal them. One theme shows at a time, as
 //! `themes.json` keeps one, so turning one on turns the others off. A theme
 //! with `@param` tags gets a gear, whose dialog saves what is picked in
 //! `themes.json`.
@@ -10,6 +10,7 @@ use std::{
    sync::{
       Arc,
       Mutex,
+      OnceLock,
       PoisonError,
       atomic::{
          AtomicBool,
@@ -120,7 +121,7 @@ pub(super) fn toggle(file: String, on: bool) {
    });
 }
 
-pub(super) fn delete(file: String) {
+fn delete(file: String) {
    std::thread::spawn(move || {
       if looks::active_file().as_deref() == Some(file.as_str()) {
          looks::clear_theme();
@@ -234,6 +235,57 @@ fn download(url: &str) -> Result<String, String> {
       return Err(format!("Downloading the theme: HTTP {}", response.status));
    }
    save(url, &response.body)
+}
+
+const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                          d=\"M4 16.5 L15.5 5 L19 8.5 L7.5 20 H4Z M16.9 3.6 L18.3 2.2 A1.4 1.4 0 \
+                          0 1 20.3 2.2 L21.8 3.7 A1.4 1.4 0 0 1 21.8 5.7 L20.4 7.1Z\"/></svg>";
+
+const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                         d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \
+                         15.4 22 H8.6 A2 2 0 0 1 6.6 20.2Z\"/></svg>";
+
+/// Asks before deleting `file`: only importing it again brings it back.
+pub(super) fn confirm_delete(file: String) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    format!("Delete {file}?"),
+      sections: vec![
+         ModalSection::Text {
+            title: None,
+            text:  "The file is removed from the themes folder. Import it again to get it back."
+               .to_owned(),
+         },
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Delete".to_owned(),
+            danger:   true,
+            primary:  false,
+            on_press: Arc::new(move || {
+               if let Some(&id) = close_id.get() {
+                  crate::modal::close_page(id);
+               }
+               delete(file.clone());
+            }),
+         }]),
+      ],
+   });
+   let _ = page_id.set(id);
+}
+
+/// The theme watcher applies what the editor saves to the theme in effect.
+pub(super) fn edit(file: String) {
+   if !phoenix_themes::valid_theme_file(&file) {
+      return;
+   }
+   let path = looks::themes_dir().join(file);
+   std::thread::spawn(move || gpui_theme::edit_file(&path));
 }
 
 pub(super) fn open_folder() {
@@ -826,14 +878,14 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    {
       controls = b.push_div(controls, gear);
    }
-   controls = b.push_button(
-      controls,
-      &format!("sunbird-theme-delete-{}", theme.file),
-      "Delete",
-      BtnVariant::Critical,
-      BtnSize::Small,
-      Action::DeleteTheme(theme.file.clone()),
-   );
+   for (svg, fallback, color, action) in [
+      (PENCIL_SVG, "Edit", b.theme.muted, Action::EditTheme(theme.file.clone())),
+      (TRASH_SVG, "Delete", b.theme.danger, Action::DeleteTheme(theme.file.clone())),
+   ] {
+      if let Some(icon) = b.tinted_icon_button(svg, fallback, color, action) {
+         controls = b.push_div(controls, icon);
+      }
+   }
    if supported {
       controls = b.push_div(
          controls,

@@ -1,18 +1,17 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
+use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler;
 use sunbird::plugin::{
-   discord_write::command,
    gateway::{
       Filter,
       Payload,
       Subscription,
       subscribe,
    },
-   json::Value,
+   stores::{
+      Cell,
+      sql,
+   },
    types::{
       Icon,
       Place,
@@ -30,6 +29,8 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Event,
    Slot,
+   USER_SETTINGS,
+   UserSettings,
 };
 
 // Vencord's gameActivityToggle icon.
@@ -43,10 +44,6 @@ enum Hook {
 }
 
 thread_local! {
-   /// None until Discord's value is read, and while a write is in flight.
-   static SHOWN: Cell<Option<bool>> = const { Cell::new(None) };
-   /// Bumped by each write, so a read that started before one is dropped.
-   static WRITES: Cell<u32> = const { Cell::new(0) };
    static STATE: RefCell<Option<(Node, Mounted, Vec<Subscription>)>> = const { RefCell::new(None) };
 }
 
@@ -68,23 +65,17 @@ fn button(shown: bool) -> Component {
    })
 }
 
-/// Redraws from Discord's own copy of the setting.
+/// Redraws from the copy of the setting in Discord's cache.
 async fn refresh() {
-   let writes = WRITES.get();
-   let Ok(settings) = command("get_settings".to_owned(), "{}".to_owned()).await else {
+   let Ok(rows) = sql(USER_SETTINGS.to_owned(), Vec::new()).await else {
       return;
    };
-   // Commands run off-thread and can finish out of order.
-   if WRITES.get() != writes {
-      return;
-   }
-   let Some(shown) = Value::parse(&settings)
-      .and_then(|settings| settings.get("show_current_game"))
-      .and_then(|shown| shown.boolean())
-   else {
+   let Some(Cell::Blob(proto)) = rows.rows.first().and_then(|row| row.first()) else {
       return;
    };
-   SHOWN.set(Some(shown));
+   let shown = UserSettings::new(proto)
+      .shows_current_game()
+      .unwrap_or(true);
    STATE.with_borrow(|state| {
       if let Some((node, ..)) = state {
          let _ = node.update(&button(shown));
@@ -95,9 +86,9 @@ async fn refresh() {
 struct GameActivityToggle;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write, gateway],
+   grants: [gateway],
    description: "Adds a game activity button next to Mute button (Desktop)",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "yeongaori",
    platform: "desktop",
    tags: Hook,
@@ -129,18 +120,8 @@ impl Plugin for GameActivityToggle {
       if !matches!(event, ui_handler::Event::Press) {
          return;
       }
-      // Unknown until the first read, and taken until this write is reread.
-      let Some(shown) = SHOWN.take() else {
-         return;
-      };
-      WRITES.set(WRITES.get().wrapping_add(1));
-      let args = format!(r#"{{"key":"status.show_current_game","value":{}}}"#, !shown);
-      match command("set_setting".to_owned(), args).await {
-         Ok(_) => refresh().await,
-         Err(err) => {
-            SHOWN.set(Some(shown));
-            toast(&format!("Could not change game activity ({err})"));
-         },
-      }
+      // Discord changes the setting only from its Activity Privacy page,
+      // through the page's own entity.
+      toast("Change game activity in Settings, Activity Privacy");
    }
 }

@@ -23,9 +23,12 @@ use super::{
    Builder,
    CatalogGroup,
    DesktopCompat,
+   Installed,
    RawDiv,
+   SWITCH_FN_VTBL,
    UiState,
    matches_query,
+   register_action,
 };
 
 /// The filters, the user's repositories, then the site's plugins and theirs
@@ -58,17 +61,17 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let mut actions = b.h_row(6.0, false);
-   actions = b.push_button(
-      actions,
+   let mut buttons = b.h_row(6.0, false);
+   buttons = b.push_button(
+      buttons,
       "sunbird-catalog-add-repo",
       "+ Repository",
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::AddRepository,
    );
-   actions = b.push_button(
-      actions,
+   buttons = b.push_button(
+      buttons,
       "sunbird-catalog-refresh",
       "Refresh",
       BtnVariant::Secondary,
@@ -81,6 +84,9 @@ pub(super) fn render_tab(
       "Plugin Catalog",
       "Plugins you can install with one click, from Kittycord and repositories you add.",
    );
+   let mut actions = b.h_row(12.0, false);
+   actions = hide_installed(b, actions, ui.catalog_installed);
+   actions = b.push_div(actions, buttons);
    let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
 
    repos::fetch_all(false);
@@ -111,14 +117,50 @@ pub(super) fn render_tab(
             .is_none_or(|group| CatalogGroup::of(item) == group)
             && matches_query(&item.name, Some(&item.description), &query)
       })
-      .map(|item| {
+      .filter_map(|item| {
          let ours = installed.contains(&item.name) && sources.get(&item.name) == item.repo.as_ref();
-         item_card(b, item, ours)
+         (!ours || ui.catalog_installed == Installed::Shown).then(|| item_card(b, item, ours))
       })
       .collect();
    b.push_div(
       root,
       super::plugins::grid(b, cards, "No plugins match the current filters."),
+   )
+}
+
+/// Adds the Hide Installed tick box to `row`, or on a build without
+/// Discord's `Checkbox` a button that does the same.
+fn hide_installed(b: &Builder, row: RawDiv, installed: Installed) -> RawDiv {
+   const ID: &str = "sunbird-catalog-hide-installed";
+   let (hidden, press) = match installed {
+      Installed::Shown => (false, Action::SetCatalogInstalled(Installed::Hidden)),
+      Installed::Hidden => (true, Action::SetCatalogInstalled(Installed::Shown)),
+   };
+   if b.sym.div_push_any.is_some()
+      && let Some(mut tick) = super::hosted::checkbox(
+         ID,
+         "Hide Installed",
+         hidden,
+         &raw const SWITCH_FN_VTBL,
+         register_action(press.clone()),
+      )
+   {
+      let mut wrap = b.h_row(0.0, false);
+      if b.push_any(&mut wrap, &mut tick) {
+         return b.push_div(row, wrap);
+      }
+   }
+   b.push_button(
+      row,
+      ID,
+      if hidden {
+         "Show Installed"
+      } else {
+         "Hide Installed"
+      },
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      press,
    )
 }
 

@@ -363,6 +363,41 @@ pub enum Change {
    Ignored { user: u64 },
    /// The account no longer blocks or ignores `user`.
    Forgiven { user: u64 },
+   /// The rest of the session arrives, with the presences of the friends
+   /// [`User::befriend`] made.
+   Presences,
+   /// The account's settings change, as [`App::hide_game_activity`] makes
+   /// them.
+   Settings,
+}
+
+#[derive(Serialize)]
+struct SettingsProto {
+   #[serde(rename = "type")]
+   kind:  u8,
+   proto: &'static str,
+}
+
+#[derive(Serialize)]
+struct SettingsUpdate {
+   settings: SettingsProto,
+   partial:  bool,
+}
+
+#[derive(Serialize)]
+struct Presence {
+   user_id: String,
+   status:  &'static str,
+}
+
+#[derive(Serialize)]
+struct Merged {
+   friends: Vec<Presence>,
+}
+
+#[derive(Serialize)]
+struct Supplemental {
+   merged_presences: Merged,
 }
 
 #[derive(Serialize)]
@@ -494,6 +529,33 @@ impl Change {
          Self::Blocked { user } => ("RELATIONSHIP_ADD", relationship(user, 2, false)),
          Self::Ignored { user } => ("RELATIONSHIP_ADD", relationship(user, 0, true)),
          Self::Forgiven { user } => ("RELATIONSHIP_REMOVE", relationship(user, 0, false)),
+         Self::Presences => {
+            let friends = RECORDER
+               .discord(|discord| discord.online_friends())
+               .into_iter()
+               .map(|user| {
+                  Presence {
+                     user_id: user.to_string(),
+                     status:  "online",
+                  }
+               })
+               .collect();
+            let supplemental = Supplemental {
+               merged_presences: Merged { friends },
+            };
+            ("READY_SUPPLEMENTAL", serde_json::to_string(&supplemental))
+         },
+         Self::Settings => {
+            // The plugins read the settings from the cache, not the frame.
+            let update = SettingsUpdate {
+               settings: SettingsProto {
+                  kind:  1,
+                  proto: "",
+               },
+               partial:  false,
+            };
+            ("USER_SETTINGS_PROTO_UPDATE", serde_json::to_string(&update))
+         },
       };
       let data = data.expect("a change's fields are strings, numbers and bools");
       format!(r#"{{"t":"{event}","d":{data}}}"#)
@@ -1032,6 +1094,11 @@ impl App {
    #[must_use]
    pub fn shows_game_activity(&self) -> bool {
       RECORDER.discord(|discord| discord.shows_game())
+   }
+
+   /// Hides what the account plays from others, as Discord's own setting does.
+   pub fn hide_game_activity(&self) {
+      RECORDER.discord(Discord::hide_game);
    }
 
    /// A new DM.

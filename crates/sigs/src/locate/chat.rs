@@ -67,18 +67,32 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
       .max_by_key(|func| func.flat_callers().iter().count())
       .copied()
       .ok_or("message command runner has no callers")?;
-   let callbacks = shim.flat_callers();
-   let callback = |command| {
-      let found = callbacks
+   // 101557 also runs reply from a second closure, so the menu's item picks
+   // between them.
+   let callback = |via: usize, command, id: &[u8]| {
+      let mut found = ix
+         .func(via)?
+         .flat_callers()
          .iter()
-         .filter(|func| passes(ix, func, shim.start, command))
+         .filter(|func| passes(ix, func, via, command))
+         .copied()
          .collect::<Vec<_>>();
+      if found.len() > 1 {
+         found.retain(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)));
+      }
       match found.as_slice() {
-         [func] => Ok(**func),
+         [func] => Ok(*func),
          funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
       }
    };
-   let (reply, edit) = (callback(REPLY)?, callback(EDIT)?);
+   let both = |via: usize| {
+      Ok::<_, String>((
+         callback(via, REPLY, b"reply")?,
+         callback(via, EDIT, b"edit")?,
+      ))
+   };
+   // 101557 inlines the shim, so each callback calls the runner itself.
+   let (reply, edit) = both(shim.start).or_else(|err| both(runner.start).map_err(|_| err))?;
    let pane_type = pane_type(ix, &edit)?;
    if pane_type != self::pane_type(ix, &reply)? {
       return Err("reply and edit check different pane types".to_owned());
@@ -262,7 +276,16 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
       }
       case = Some(target);
    }
-   let block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
+   let mut block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
+   // macOS x86-64 2.0.101557 jumps from each case to a shared `pop rbp; ret`.
+   if let Some(jump) = block.iter().take(8).position(|step| matches!(step.op, Op::Jump(_)))
+      && !block[..jump].iter().any(|step| step.op == Op::Ret)
+      && let Op::Jump(tail) = block[jump].op
+      && (func.start..func.end).contains(&tail)
+   {
+      block.truncate(jump);
+      block.extend(crate::index::op::decode(ix.image, ix.isa, tail, func.end));
+   }
    let ret = block.iter().take(8).position(|step| step.op == Op::Ret)?;
    let regs = crate::locate::regs_of(ix, &block[..=ret]);
    // A `&str` comes back in the first two return registers.

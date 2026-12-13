@@ -314,11 +314,11 @@ unsafe fn push(
          unsafe { free_string(label, dealloc) };
          break;
       };
-      // SAFETY: the locator checks the complete AutocompleteItem layout and stride.
-      // Zero gives an absent id and color, User kind and false flags. Each
-      // nullable String and the optional server avatar have a verified absent
-      // niche. Padding is ignored. Publish length only after both owned Strings
-      // and every niche are initialized.
+      // SAFETY: the locator reads every owned field off the item's drop glue,
+      // and the stride off the builder. Zero leaves the id, color, flags and
+      // kind as plain values the drop never frees. Each nullable String and the
+      // optional server avatar have a verified absent niche. Publish length
+      // only after both owned Strings and every niche are initialized.
       unsafe {
          let next = data.add((len + index) * size);
          next.write_bytes(0, size);

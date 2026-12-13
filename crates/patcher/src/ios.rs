@@ -50,6 +50,9 @@ const FRAMEWORKS: &str = "Payload/Discord.app/Frameworks/";
 const LOADER: &str = "libphoenix.dylib";
 /// The path [`EXECUTABLE`] loads [`LOADER`] from.
 const LOADER_PATH: &str = "@executable_path/Frameworks/libphoenix.dylib";
+/// Discord 358.0 asks for iOS 18.0 in its `Info.plist`, but every Mach-O in
+/// the app is built for 16.0 and weak-links the newer frameworks.
+const MINIMUM_OS: &str = "16.0";
 
 /// A piece of the patched IPA, in file order.
 pub enum Part<'a> {
@@ -154,7 +157,10 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          Target::Framework => patch_framework(&record.name, &mut data)?,
          Target::Bundle => offer_switch(&mut data),
          Target::Executable => load_weak(&record.name, &mut data, LOADER_PATH)?,
-         Target::InfoPlist => strip_supported_devices(&mut data),
+         Target::InfoPlist => {
+            strip_supported_devices(&mut data);
+            lower_minimum_os(&mut data);
+         },
          Target::Aliases => {
             if let Some(restored) =
                icon_aliases::restore(&data, icon_aliases::Format::Ios { shared: &shared })
@@ -367,6 +373,29 @@ fn strip_supported_devices(data: &mut Vec<u8>) {
       remove_end += 1;
    }
    data.drain(line_start..remove_end);
+}
+
+/// Sets `MinimumOSVersion` in an XML `Info.plist` to [`MINIMUM_OS`] when it
+/// asks for a newer iOS.
+fn lower_minimum_os(data: &mut Vec<u8>) {
+   let Ok(text) = std::str::from_utf8(data) else {
+      return;
+   };
+   let Some(key_at) = text.find("<key>MinimumOSVersion</key>") else {
+      return;
+   };
+   let Some(open) = text[key_at..].find("<string>").map(|pos| key_at + pos + "<string>".len())
+   else {
+      return;
+   };
+   let Some(close) = text[open..].find("</string>").map(|pos| open + pos) else {
+      return;
+   };
+   let major = |version: &str| version.split('.').next()?.trim().parse::<u32>().ok();
+   if major(&text[open..close]) <= major(MINIMUM_OS) {
+      return;
+   }
+   data.splice(open..close, MINIMUM_OS.bytes());
 }
 
 #[cfg(test)]

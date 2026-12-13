@@ -65,6 +65,27 @@ pub fn stream_quality(ix: &Index<'_>) -> Found<StreamQuality> {
    })
 }
 
+/// Whether `func` holds the 10 MiB and 1 GiB upload limits, itself or in
+/// a small callee as macOS x86-64 2.0.101557 does.
+fn holds_limits(ix: &Index<'_>, func: Func<'_>) -> bool {
+   const LIMITS: [u64; 2] = [0x00A0_0000, 0x4000_0000];
+   const SMALL: usize = 0x80;
+   let callees = func
+      .calls()
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .filter(|callee| callee.size() <= SMALL);
+   let steps = std::iter::once(func)
+      .chain(callees)
+      .flat_map(|func| func.steps())
+      .collect::<Vec<_>>();
+   LIMITS.iter().all(|&imm| {
+      steps
+         .iter()
+         .any(|step| matches!(step.op, Op::Imm { value, .. } if value == imm))
+   })
+}
+
 fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
    let steps = func.steps();
    imms.iter().all(|&imm| {
@@ -194,7 +215,7 @@ fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
       .flat_map(|func| func.calls())
       .filter(|&at| {
          ix.func(at)
-            .is_ok_and(|func| has_imms(func, &[0x00A0_0000, 0x4000_0000]))
+            .is_ok_and(|func| holds_limits(ix, func))
       })
       .collect();
    let mut ranked = builders

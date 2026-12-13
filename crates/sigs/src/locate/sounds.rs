@@ -58,6 +58,19 @@ pub fn play(ix: &Index<'_>) -> Found<usize> {
          found.push(inner);
       }
    }
+   // 2.0.101557 inlines the thunk, so the player is a direct callee.
+   if found.is_empty() {
+      found = notify
+         .calls()
+         .into_iter()
+         .filter(|&callee| {
+            ix.func(callee)
+               .is_ok_and(|player| volume(ix, &player) == Volume::Saved)
+         })
+         .collect();
+      found.sort_unstable();
+      found.dedup();
+   }
    match found[..] {
       [inner] => Ok(inner),
       [] => Err(format!("{notify:?} passes no volume to a sound player")),

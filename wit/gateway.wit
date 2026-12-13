@@ -43,6 +43,10 @@ interface gateway {
    /// SDK's `Event` names. Names stay strings so a new one never changes this interface, and a
    /// name the running build's registry lacks is `not-in-this-build`.
    subscribe: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
+
+   /// How many friends are online, idle or busy, from READY_SUPPLEMENTAL and the friend presence
+   /// updates since. `none` before READY_SUPPLEMENTAL.
+   online-friends: func() -> option<u32>;
 }
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.

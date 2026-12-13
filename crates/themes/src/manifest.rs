@@ -89,6 +89,7 @@ impl From<ThemeManifest> for ThemeSpec {
          radius_scale: manifest.radius_scale.filter(|v| (0.0..=2.5).contains(v)),
          has_shader:   manifest.shaders.contains_key("background"),
          picked:       params::Picked::new(),
+         source:       vec![String::new()],
       }
    }
 }

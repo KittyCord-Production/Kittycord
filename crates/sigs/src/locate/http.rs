@@ -402,6 +402,53 @@ impl RequestWalk {
       }
    }
 
+   /// Whether `step` copies the request's headers out whole: a `rep movs` of
+   /// [`HEADER_MAP_SIZE`] bytes, or a call `memcpy(_, req, HEADER_MAP_SIZE)`.
+   fn copies_headers(&self, image: &Image<'_>, step: &Step, [req, len]: [Reg; 2]) -> bool {
+      const RCX: Reg = 1;
+      const RSI: Reg = 6;
+      let copies = |from: Reg, count: Reg, width: usize| {
+         self.reg(from) == Some(Held::Field(0))
+            && self.reg(count) == Some(Held::Imm((HEADER_MAP_SIZE / width) as u64))
+      };
+      rep_width(image, step).is_some_and(|width| copies(RSI, RCX, width))
+         || (flow::calls(step) && copies(req, len, 1))
+   }
+
+   /// The field and empty tag of a niche-decoded tag an arm64 compare in `step`
+   /// tests.
+   fn tests_niche(&self, step: &Step) -> Option<(usize, u64)> {
+      match step.native {
+         Native::Arm64(Insn::CmpImm { rn: tested, .. } | Insn::Cbz { rt: tested, .. }) => {
+            match self.reg(tested)? {
+               Held::Less(at, by) => Some((at, by)),
+               _ => None,
+            }
+         },
+         _ => None,
+      }
+   }
+
+   /// Marks the 16-byte pieces of the request's start a vector load in `step`
+   /// copies.
+   fn copies_vector(&self, image: &Image<'_>, step: &Step, copied: &mut [bool]) {
+      let Some(moved) = vector_move(image, step).filter(|moved| moved.load) else {
+         return;
+      };
+      let Some(Held::Field(from)) = self.reg(moved.base).and_then(|held| held.offset(moved.offset))
+      else {
+         return;
+      };
+      if !from.is_multiple_of(16) {
+         return;
+      }
+      for piece in (from..from + moved.len).step_by(16) {
+         if let Some(slot) = copied.get_mut(piece / 16) {
+            *slot = true;
+         }
+      }
+   }
+
    fn step(&mut self, isa: Isa, step: &Step) {
       let before = self.regs;
       let sp = isa.sp();
@@ -644,6 +691,7 @@ fn vector_move(image: &Image<'_>, step: &Step) -> Option<VectorMove> {
             _ if word & 0xFFE0_0C00 == 0x3C80_0000 => (false, unscaled, 16),
             _ if word & 0xFFE0_0C00 == 0x3CC0_0000 => (true, unscaled, 16),
             _ if word & 0xFFC0_0000 == 0xAD00_0000 => (false, pair, 32),
+            _ if word & 0xFFC0_0000 == 0xAD40_0000 => (true, pair, 32),
             _ => return None,
          };
          Some(VectorMove {
@@ -656,6 +704,18 @@ fn vector_move(image: &Image<'_>, step: &Step) -> Option<VectorMove> {
       },
       _ => None,
    }
+}
+
+/// The element width of an x86 `rep movs` string copy.
+fn rep_width(image: &Image<'_>, step: &Step) -> Option<usize> {
+   let width = match step.native {
+      Native::X86(iced_x86::Mnemonic::Movsb) => 1,
+      Native::X86(iced_x86::Mnemonic::Movsq) => 8,
+      _ => return None,
+   };
+   x86_insn(image, step)
+      .is_some_and(|insn| insn.has_rep_prefix())
+      .then_some(width)
 }
 
 fn x86_insn(image: &Image<'_>, step: &Step) -> Option<iced_x86::Instruction> {
@@ -690,10 +750,10 @@ fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
 /// Where `send` keeps its request's fields. It moves the headers out whole
 /// right after the call that starts the `reqwest` request from the method and
 /// URL, and dispatches on the body's tag through a jump table, indexed by the
-/// tag itself or, on 2.0.100825, by the tag less the empty body's.
+/// tag itself or, on 2.0.100825, by the tag less the empty body's. 2.0.101557
+/// copies the headers with `rep movsq` or vector loads, and its arm64 builds
+/// compare the tag in a chain with no jump table.
 fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
-   const RCX: Reg = 1;
-   const RSI: Reg = 6;
    let isa = ix.isa;
    let (Some(req), Some(len), Some(method_arg), Some(url_arg)) =
       (isa.arg(1), isa.arg(2), isa.slot_arg(1), isa.slot_arg(2))
@@ -711,19 +771,17 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    let mut last_call = None;
    let mut method_url = None;
    let mut dispatches = Vec::new();
+   let mut compared = Vec::new();
+   let mut copied = [false; HEADER_MAP_SIZE / 16];
    for (at, step) in steps.iter().enumerate() {
-      let copies_headers = |from: Reg, bytes: Reg| {
-         walk.reg(from) == Some(Held::Field(0))
-            && walk.reg(bytes) == Some(Held::Imm(HEADER_MAP_SIZE as u64))
-      };
-      let rep_movsb = matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
-         && x86_insn(ix.image, step).is_some_and(|insn| insn.has_rep_prefix());
+      walk.copies_vector(ix.image, step, &mut copied);
       let headers =
-         (rep_movsb && copies_headers(RSI, RCX)) || (flow::calls(step) && copies_headers(req, len));
+         walk.copies_headers(ix.image, step, [req, len]) || copied.iter().all(|&piece| piece);
       if headers && method_url.is_none() {
          method_url = Some(last_call);
       }
       if flow::calls(step) {
+         copied = [false; HEADER_MAP_SIZE / 16];
          last_call = Some((walk.stands_for(method_arg), walk.stands_for(url_arg)));
          if !flow::probes_stack(isa, steps, at) {
             walk.call(isa);
@@ -739,6 +797,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
             }
          }));
       }
+      compared.extend(walk.tests_niche(step));
       if let Some(moved) = vector_move(ix.image, step) {
          walk.vector(moved);
       }
@@ -754,6 +813,9 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
          "the request call takes {method_url:x?}, not a method and URL"
       ));
    };
+   if dispatches.is_empty() {
+      dispatches = compared;
+   }
    dispatches.sort_unstable();
    dispatches.dedup();
    let [(body, empty_tag)] = dispatches[..] else {
@@ -1061,12 +1123,15 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
    let (_, end) = image
       .function_bounds(alloc)
       .ok_or("__rust_alloc has no bounds")?;
-   // Windows links a range extension thunk between the two.
-   let after = if thunk_target(image, end).is_some() {
-      end + 12
-   } else {
-      end
-   };
+   // Windows links range extension thunks between the two, two of them and
+   // alignment padding on arm64 2.0.101557.
+   let mut after = end;
+   while thunk_target(image, after).is_some() {
+      after += 12;
+   }
+   while after % 16 != 0 && image.read(after, 4) == Some(&[0; 4]) {
+      after += 4;
+   }
    if let Some((next, next_end)) = image.function_bounds(after)
       && next == after
       && frees(next, next_end)
@@ -1179,8 +1244,8 @@ fn x86_allocator(ix: &Index<'_>, send: &Func<'_>, boxer: usize) -> (Option<usize
       x86_dealloc(ix, send).or_else(|| alloc.and_then(|alloc| dealloc_sharing(ix, alloc)));
    match (alloc, dealloc) {
       (Some(alloc), Some(dealloc))
-         if allocator_static(ix, alloc).is_none()
-            || allocator_static(ix, alloc) != allocator_static(ix, dealloc) =>
+         if allocator_static(ix, dealloc)
+            .is_none_or(|global| !allocator_statics(ix, alloc).contains(&global)) =>
       {
          (None, None)
       },
@@ -1258,13 +1323,14 @@ fn x86_alloc(ix: &Index<'_>, boxer: usize) -> Option<usize> {
 
 /// Whether the first call in `func` is followed by `test al, al`. Linux
 /// builds since 2026-11-26 put a one-byte `ret` shim right before
-/// `__rust_alloc`, so the read stops at the function's end.
+/// `__rust_alloc`, so the read stops at the function's end, and 2.0.101557
+/// loads the allocator's state before that call, which lands it at +0x20.
 fn checks_allocator(ix: &Index<'_>, func: usize) -> bool {
    let end = ix
       .image
       .function_bounds(func)
-      .map_or(func + 0x20, |(_, end)| end.min(func + 0x20));
-   let Some(call) = op::decode_head(ix.image, ix.isa, func, end, 12)
+      .map_or(func + 0x30, |(_, end)| end.min(func + 0x30));
+   let Some(call) = op::decode_head(ix.image, ix.isa, func, end, 16)
       .into_iter()
       .find(flow::calls)
    else {
@@ -1330,13 +1396,14 @@ fn x86_dealloc(ix: &Index<'_>, send: &Func<'_>) -> Option<usize> {
 /// not reach. `alloc` hands the global allocator static to its implementation
 /// in the first argument, and so does `__rust_dealloc`, without `alloc`'s
 /// set-up check and counting the freed bytes down after. Linux build 2233
-/// emits the two 0x45 bytes apart, later builds 0x2ce8.
+/// emits the two 0x45 bytes apart, later builds 0x2ce8. Windows 2.0.101557
+/// inlines it into hundreds of callers, where the shim itself is the function
+/// right after `alloc`.
 fn dealloc_sharing(ix: &Index<'_>, alloc: usize) -> Option<usize> {
-   let global = allocator_static(ix, alloc)?;
    let arg0 = ix.isa.arg(0)?;
-   let mut found = ix
-      .loads_of(global..global + 1)
+   let mut found = allocator_statics(ix, alloc)
       .into_iter()
+      .flat_map(|global| ix.loads_of(global..global + 1))
       .filter(|&(site, _)| {
          op::decode_head(ix.image, ix.isa, site, site + 15, 1)
             .first()
@@ -1347,25 +1414,40 @@ fn dealloc_sharing(ix: &Index<'_>, alloc: usize) -> Option<usize> {
          func != alloc && !checks_allocator(ix, func) && counts_down(ix, func, func + 0x40)
       })
       .collect::<Vec<_>>();
+   found.sort_unstable();
    found.dedup();
-   match found[..] {
-      [dealloc] => Some(dealloc),
-      _ => None,
+   if let [dealloc] = found[..] {
+      return Some(dealloc);
    }
+   let (_, end) = ix.image.function_bounds(alloc)?;
+   found
+      .into_iter()
+      .find(|&func| (end..=end.next_multiple_of(16)).contains(&func))
 }
 
 /// The global allocator static an allocator shim hands its implementation:
 /// the first address it loads into the first argument register.
 fn allocator_static(ix: &Index<'_>, shim: usize) -> Option<usize> {
-   let arg0 = ix.isa.arg(0)?;
-   op::decode(ix.image, ix.isa, shim, shim + 0x40)
-      .iter()
-      .find_map(|step| {
-         match step.op {
-            Op::Addr { reg, target } if reg == arg0 => Some(target),
-            _ => None,
-         }
-      })
+   allocator_statics(ix, shim).first().copied()
+}
+
+/// Every address an allocator shim loads into the first argument register.
+/// 2.0.101557's `__rust_alloc` hands its set-up check one static before the
+/// allocator its `__rust_dealloc` shares.
+fn allocator_statics(ix: &Index<'_>, shim: usize) -> Vec<usize> {
+   let Some(arg0) = ix.isa.arg(0) else {
+      return Vec::new();
+   };
+   let mut statics = Vec::new();
+   for step in op::decode(ix.image, ix.isa, shim, shim + 0x40) {
+      if let Op::Addr { reg, target } = step.op
+         && reg == arg0
+         && !statics.contains(&target)
+      {
+         statics.push(target);
+      }
+   }
+   statics
 }
 
 /// What plugin requests sent through Discord's transport need beside the transport itself.
@@ -1445,11 +1527,25 @@ pub fn transport_error(ix: &Index<'_>) -> Found<usize> {
          let Some(into) = into.filter(|_| message && length) else {
             return false;
          };
+         let builds_kind = |builder: &Func<'_>| {
+            let steps = seeded_steps(ix, builder.flat_steps(), &[(into, at)]);
+            let regs = regs_of(ix, &steps);
+            stores_kind(&steps, &regs, 0)
+         };
+         // 2.0.101557 tail-calls a builder shared by every kind, passing the kind.
+         let shared = |builder: &Func<'_>| {
+            builder.steps().iter().find_map(|step| {
+               match step.op {
+                  Op::Jump(target) if !(builder.start..builder.end).contains(&target) => {
+                     small(ix, target, 0x100)
+                  },
+                  _ => None,
+               }
+            })
+         };
          stores_kind(&steps, &regs, index + 1)
             || small(ix, builder, 0x100).is_some_and(|builder| {
-               let steps = seeded_steps(ix, builder.flat_steps(), &[(into, at)]);
-               let regs = regs_of(ix, &steps);
-               stores_kind(&steps, &regs, 0)
+               builds_kind(&builder) || shared(&builder).is_some_and(|shared| builds_kind(&shared))
             })
       });
       if built {
@@ -1646,6 +1742,25 @@ fn drops_response(ix: &Index<'_>, glue: &Func<'_>, arg: Reg) -> Option<Vec<(usiz
    }
    let has = |field: usize| offsets.iter().any(|(at, _)| *at == field);
    (offsets.len() >= 3 && has(STREAMED_HEADERS) && has(STREAMED_BODY)).then_some(offsets)
+}
+
+/// `Client::new`'s future poll, the one function naming the tokio runtime
+/// `Client::new` insists on.
+///
+/// It is `poll(self, cx) -> Poll<Result<Client, E>>` with Rust's ABI: the
+/// variant (0 `Ok`, 1 `Err`, 2 pending) and the client's `Arc` or the
+/// error in two registers.
+pub fn client_new(ix: &Index<'_>) -> Found<usize> {
+   let named = ix.literal(b"Client::new must run on a tokio runtime");
+   // macOS x86-64 2.0.101557 drops the message. The poll still reads the
+   // status page variable and panics in `construct.rs`.
+   let found = if named.is_empty() {
+      ix.literal(b"DISCORD_DESKTOP_STATUS_PAGE_URL")
+         .and(&ix.source("client/src/client/construct.rs"))
+   } else {
+      named
+   };
+   found.one("Client::new").map(|func| func.start)
 }
 
 #[cfg(test)]

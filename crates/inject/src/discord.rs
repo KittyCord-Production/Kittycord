@@ -249,7 +249,7 @@ unsafe extern "system" {
 /// old ones for a rollback and never replacing one already there. Build 2498
 /// saves `<user id>:token.com.discord.libdiscord.storage`, and 2.0.100825 reads
 /// only that name plus `.integrated`, so updating alone signs people out.
-fn carry_login() -> misstep::Result<()> {
+pub fn carry_login() -> misstep::Result<()> {
    const OLD: &str = ":token.com.discord.libdiscord.storage";
    const NEW: &str = ".integrated";
 

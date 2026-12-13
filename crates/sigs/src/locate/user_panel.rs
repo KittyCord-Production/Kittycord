@@ -8,6 +8,9 @@
 //! is a later child that would paint over them, so the runtime also takes the
 //! render's last call, which wraps the finished stack into the element it
 //! returns, and moves them to just before the account row there.
+//!
+//! From 2.0.101321 the stack is built outside GPUI, and the render that hosts
+//! it names its own div `user-panels-host`, which the runtime marks instead.
 
 use crate::{
    Found,
@@ -17,16 +20,37 @@ use crate::{
       Op,
       Reg,
       Step,
-      Value,
       flow,
    },
 };
 
+/// The div id the render gives the div plugin panels join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Anchor {
+   /// `user-panels`, the panel stack itself.
+   Stack,
+   /// `user-panels-host`, the div around the stack.
+   Host,
+}
+
+impl Anchor {
+   #[must_use]
+   pub const fn id(self) -> &'static [u8] {
+      match self {
+         Self::Stack => b"user-panels",
+         Self::Host => b"user-panels-host",
+      }
+   }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UserPanel {
-   /// The render, which takes five arguments and returns its element through
-   /// the return slot.
+   /// The render, which returns its element through the return slot and takes
+   /// `&mut App` last.
    pub render:  usize,
+   /// How many arguments the render takes, the return slot included.
+   pub args:    usize,
+   pub anchor:  Anchor,
    /// The render's call that wraps the finished stack `Div` into the returned
    /// element, which x86 builds redirect.
    pub wrap:    usize,
@@ -35,23 +59,45 @@ pub struct UserPanel {
    pub wrapper: usize,
 }
 
-/// The user panel render: the one function naming both the `user-panels` stack
-/// and the `user-panel-avatar`, with one caller (the user panel view), so a
-/// shared helper is never taken.
+/// The user panel render: the one function naming the `user-panels-host` div,
+/// else the one naming the `user-panels` stack, with one caller (the user
+/// panel view), so a shared helper is never taken.
 pub fn user_panels(ix: &Index<'_>) -> Found<UserPanel> {
-   let render = ix.literal(b"user-panels").one("user panel render")?;
+   let (render, anchor) = match ix.literal(Anchor::Host.id()).one("user panel host") {
+      Ok(render) => (render, Anchor::Host),
+      Err(_) => {
+         (
+            ix.literal(Anchor::Stack.id()).one("user panel render")?,
+            Anchor::Stack,
+         )
+      },
+   };
    let callers = render.callers();
    let count = callers.iter().count();
    if count != 1 {
-      return Err(format!("user panel render {render:?} has {count} callers, not 1"));
+      return Err(format!(
+         "user panel render {render:?} has {count} callers, not 1"
+      ));
    }
    let (wrap, target) = wrap_call(ix.isa, &render.flat_steps())
       .map_err(|err| format!("user panel render {render:?}: {err}"))?;
    let wrapper = render
       .through_outlined(target)
       .ok_or_else(|| format!("the wrap call at {wrap:#x} reaches no function"))?;
+   // arm64 passes every argument in registers, where no stack read counts them.
+   let args = crate::locate::stack_arity(ix, &render).unwrap_or(match anchor {
+      Anchor::Stack => 5,
+      Anchor::Host => 7,
+   });
+   if args > MOST_ARGS {
+      return Err(format!(
+         "user panel render {render:?} takes {args} arguments"
+      ));
+   }
    Ok(UserPanel {
       render: render.start,
+      args,
+      anchor,
       wrap,
       wrapper,
    })
@@ -60,26 +106,27 @@ pub fn user_panels(ix: &Index<'_>) -> Found<UserPanel> {
 /// The frame pointer Windows builds address the render's locals from, where
 /// ELF builds use the stack pointer.
 const RBP: Reg = 5;
-/// How many steps into the render the prologue saves the return slot. Newer
-/// macOS builds save it 252 steps in, counting the stubs they outline.
+/// How many steps into the render the prologue copies `sp`. Newer macOS
+/// builds set up their frame 252 steps in, counting the stubs they outline.
 const PROLOGUE: usize = 320;
 /// A `call rel32` or `call [rip + slot]`, the calls `hook_call` redirects.
 const CALL_LENS: [u8; 2] = [5, 6];
 /// How many steps before the wrap call set up its arguments.
 const SETUP: usize = 8;
+/// The most arguments the runtime's detour forwards.
+pub const MOST_ARGS: usize = 8;
 
-/// The one call that takes the render's return slot (reloaded from where the
-/// prologue saved it) and two of the render's locals, the stack `Div` and the
-/// `Rc`, as its arguments, set up by the steps just before it.
+/// The one call that takes the render's return slot and two of the render's
+/// locals, the stack `Div` and the `Rc`, as its arguments, set up by the steps
+/// just before it.
 fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
    let (Some(slot_reg), Some(div_reg), Some(rc_reg)) =
       (isa.slot(), isa.slot_arg(0), isa.slot_arg(1))
    else {
       return Err("no argument registers".to_owned());
    };
-   // The prologue keeps the slot in the frame, on arm64 by way of a
-   // callee-saved register. Windows arm64 frames over a page address their
-   // locals from a copy of `sp` taken after `__chkstk`.
+   // Windows arm64 frames over a page address their locals from a copy of
+   // `sp` taken after `__chkstk`.
    let prologue = &steps[..steps.len().min(PROLOGUE)];
    let sp_copy = prologue.iter().find_map(|step| {
       match step.op {
@@ -87,25 +134,19 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          _ => None,
       }
    });
-   let mut saves = Vec::new();
-   flow::follow(isa, prologue, slot_reg, |step, holds| {
-      if let Op::Store {
-         value: Value::Reg(reg),
-         base,
-         offset,
-         size: 8,
-      } = step.op
-         && holds(reg)
-         && (base == isa.sp()
-            || Some(base) == sp_copy
-            || isa == (Isa::X86_64 { win64: true }) && base == RBP)
-      {
-         saves.push((base, offset));
-      }
+   let frames = [
+      Some(isa.sp()),
+      sp_copy,
+      (isa == (Isa::X86_64 { win64: true })).then_some(RBP),
+   ];
+   // Where the slot is in `slot_reg`, kept in a callee-saved register or
+   // spilled to the frame and reloaded.
+   let mut held = vec![false; steps.len()];
+   let mut at = 0;
+   flow::follow(isa, steps, slot_reg, |_, holds| {
+      held[at] = holds(slot_reg);
+      at += 1;
    });
-   let [(frame, slot)] = saves[..] else {
-      return Err(format!("{} saves of the return slot, not 1", saves.len()));
-   };
    // The steps setting up the call at `at`: those after the previous call.
    let setup = |at: usize| {
       let from = at.saturating_sub(SETUP);
@@ -128,29 +169,10 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       let mut steps = steps;
       loop {
          match last_write(steps, reg) {
-            Some((_, Op::Offset { base, .. })) if base == frame => return true,
+            Some((_, Op::Offset { base, .. })) if frames.contains(&Some(base)) => return true,
             Some((at, Op::Offset { base, .. })) if base == reg => steps = &steps[..at],
             _ => return false,
          }
-      }
-   };
-   // Whether the setup leaves `reg` reloaded from the saved slot, directly or
-   // through a callee-saved register Windows arm64 reloads it into earlier.
-   let reloads = |before: &[Step], setup: &[Step], reg: Reg| {
-      let reload = |reg| {
-         Op::Load {
-            reg,
-            base: frame,
-            offset: slot,
-            size: 8,
-         }
-      };
-      match last_write(setup, reg).map(|(_, op)| op) {
-         Some(op) if op == reload(reg) => true,
-         Some(Op::Move { src, .. }) if isa == Isa::Aarch64 => {
-            last_write(before, src).map(|(_, op)| op) == Some(reload(src))
-         },
-         _ => false,
       }
    };
    let sites = steps
@@ -160,7 +182,7 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          let setup = setup(at);
          matches!(call.op, Op::Call(_))
             && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
-            && reloads(&steps[..at], setup, slot_reg)
+            && held[at]
             && local(setup, div_reg)
             && local(setup, rc_reg)
       })

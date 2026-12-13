@@ -73,8 +73,6 @@ pub struct Paths {
    /// success word out of their code.
    pub stand_in: PathBuf,
    /// What `sigscan <binary> events` printed for the Discord build to play.
-   /// A `.commands` file beside it, what `sigscan <binary> commands` printed,
-   /// limits the libdiscord commands that build answers.
    pub events:   PathBuf,
    /// The folder of built `<name>.wasm` plugins.
    pub plugins:  PathBuf,
@@ -153,10 +151,6 @@ impl Session {
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
       RECORDER.run_as(host).map_err(Error::Calls)?;
-      let commands = paths.events.with_extension("commands");
-      if commands.is_file() {
-         RECORDER.pin_commands(&String::from_utf8_lossy(&read(&commands)?));
-      }
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
@@ -243,6 +237,37 @@ impl Drop for Session {
    }
 }
 
+/// Loads the library at `path` for good.
+#[cfg(unix)]
+fn library(path: &CStr) -> Result<*mut c_void, String> {
+   // SAFETY: `path` is NUL-terminated, and the library stays loaded.
+   let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+   if handle.is_null() {
+      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
+      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
+      return Err(message.into_owned());
+   }
+   Ok(handle)
+}
+
+/// The stand-in is built for the hosts the plugin tests run on. On Windows
+/// the harness only drives a real client.
+#[cfg(not(unix))]
+fn library(_path: &CStr) -> Result<*mut c_void, String> {
+   Err("the stand-in does not load on this system".to_owned())
+}
+
+#[cfg(unix)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { libc::dlsym(library, name.as_ptr()) }
+}
+
+#[cfg(not(unix))]
+const fn exported(_library: *mut c_void, _name: &CStr) -> *mut c_void {
+   std::ptr::null_mut()
+}
+
 /// Loads the stand-in with one registry record per line of `names`.
 fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegistry), Error> {
    let failed = |message: String| {
@@ -256,16 +281,9 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
       .map_err(|err| failed(err.to_string()))?;
    let name =
       CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| failed(err.to_string()))?;
-   // SAFETY: `name` is a NUL-terminated path, and the library stays loaded.
-   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-   if handle.is_null() {
-      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
-      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
-      return Err(failed(message.into_owned()));
-   }
+   let handle = library(&name).map_err(failed)?;
    let symbol = |name: &CStr| {
-      // SAFETY: `handle` is a loaded library and `name` is NUL-terminated.
-      let symbol = unsafe { libc::dlsym(handle, name.as_ptr()) };
+      let symbol = exported(handle, name);
       (!symbol.is_null())
          .then_some(symbol)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))

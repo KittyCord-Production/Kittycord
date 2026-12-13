@@ -34,6 +34,7 @@ use crate::{
          Val,
       },
    },
+   locate::gpui_layout::DivLayout,
 };
 
 /// Callers passing `img(&str)` an asset path, 26 to 30 on Windows, Linux and
@@ -65,14 +66,14 @@ pub struct ImgBuilders {
    pub takes_cx:  bool,
 }
 
-/// Finds `img(&str)` and `Img::into_any_element`. `interactivity` is the size
-/// of `gpui::Interactivity`, which every element builder copies in.
-pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> {
+/// Finds `img(&str)` and `Img::into_any_element`. Every element builder
+/// copies in a `gpui::Interactivity` the size `div` gives.
+pub fn img_builders(ix: &Index<'_>, div: &DivLayout) -> Found<ImgBuilders> {
    let isa = ix.isa;
    let out = isa.slot().ok_or("no return slot register")?;
    let ptr = isa.slot_arg(0).ok_or("no first argument register")?;
    let second = isa.slot_arg(1).ok_or("no second argument register")?;
-   let (new, callers) = img_new(ix, interactivity)?;
+   let (new, callers) = img_new(ix, div.interactivity_size)?;
 
    let mut votes = HashMap::<usize, usize>::new();
    let mut boxes = HashMap::<usize, usize>::new();
@@ -134,7 +135,7 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
       ended.sort_unstable();
       ended.dedup();
       for callee in ended {
-         if copies_element(ix, callee, interactivity).is_some() {
+         if copies_element(ix, callee, div.interactivity_size).is_some() {
             *votes.entry(callee).or_default() += 1;
          }
       }
@@ -144,7 +145,7 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
       takers.dedup();
       for into_any in takers
          .into_iter()
-         .filter_map(|taker| inlined_into_any(ix, taker, interactivity))
+         .filter_map(|taker| inlined_into_any(ix, taker, div.interactivity_size))
       {
          *votes.entry(into_any).or_default() += 1;
       }
@@ -155,23 +156,22 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
    if count < MIN_ANY_SITES || ranked.get(1).is_some_and(|&(_, next)| next == count) {
       return Err(format!("Img::into_any_element votes: {ranked:x?}"));
    }
-   let size = copies_element(ix, into_any, interactivity).ok_or("Img size not found")?;
+   let size = copies_element(ix, into_any, div.interactivity_size).ok_or("Img size not found")?;
    let mut box_votes = boxes
       .into_iter()
       .filter(|&(offset, _)| offset + 8 <= size)
       .collect::<Vec<_>>();
    box_votes.sort_unstable_by_key(|&(_, count)| std::cmp::Reverse(count));
-   // The style box led 10 to 3 on Linux x86-64 and 11 to 2 on Windows.
-   let style_box = match box_votes[..] {
-      [(offset, _)] => offset,
-      [(offset, count), (_, next), ..] if count > 2 * next => offset,
-      _ => return Err(format!("Img style box votes: {box_votes:x?}")),
-   };
+   // 2.0.101557's x86-64 setters also write through a second box, 5 to 3.
+   // `Img` and `Div` share `Interactivity`, so the box is the one `Div` reads.
+   if !box_votes.iter().any(|&(offset, _)| offset == div.base_style) {
+      return Err(format!("no Img setter writes the base style box: {box_votes:x?}"));
+   }
    Ok(ImgBuilders {
       new,
       into_any,
       size,
-      style_box,
+      style_box: div.base_style,
       takes_cx: takes_cx(ix, new)?,
    })
 }
@@ -258,7 +258,12 @@ fn takes_cx(ix: &Index<'_>, new: usize) -> Found<bool> {
 /// `App` to an `img` that doesn't take it is harmless and leaving it out of
 /// one that does crashes, so an instruction this can't read, which writes
 /// `reg` and may read it too, counts as reading it.
-fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg: Reg) -> bool {
+pub(super) fn reads_before_writing(
+   isa: Isa,
+   image: Option<&Image<'_>>,
+   steps: &[Step],
+   reg: Reg,
+) -> bool {
    for (index, step) in steps.iter().enumerate() {
       let reads = match step.op {
          Op::Move { src, .. } => src == reg,
@@ -282,6 +287,14 @@ fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg
                Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }) if rt == reg
             )
          },
+         Op::Select { if_true, if_false, .. } => {
+            isa.zero() != Some(reg) && (if_true == reg || if_false == reg)
+         },
+         Op::Test { lhs, rhs, .. } | Op::Logic { lhs, src: rhs, .. } => {
+            isa.zero() != Some(reg) && (lhs == reg || rhs == Value::Reg(reg))
+         },
+         Op::LogicMem { dst, base, .. } => dst == reg || base == reg,
+         Op::Other if matches!(step.native, Native::Arm64(Insn::Cset { .. })) => false,
          Op::Other => {
             step.writeback.is_some_and(|(base, _)| base == reg)
                || image
@@ -290,6 +303,7 @@ fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg
          },
          Op::Call(_)
          | Op::Jump(_)
+         | Op::SetCond { .. }
          | Op::Addr { .. }
          | Op::Global { .. }
          | Op::VecGlobal { .. }

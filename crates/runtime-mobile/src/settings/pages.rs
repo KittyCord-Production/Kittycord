@@ -13,6 +13,7 @@ use phoenix_wire::Value;
 
 use crate::settings::{
    Field,
+   ICON_CHECK,
    ICON_CONSOLE,
    ICON_FILE,
    ICON_PLUGIN,
@@ -317,8 +318,9 @@ fn discord_item() -> Option<Tree> {
 }
 
 /// The site's plugins, each with an Install button, or Uninstall once
-/// downloaded. One bundled in the APK cannot go.
-fn listed_rows(plugins: &[PluginInfo], installing: &[String]) -> Vec<Tree> {
+/// downloaded, under a switch that leaves out the ones already installed when
+/// `hide_installed`. One bundled in the APK cannot go.
+fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bool) -> Vec<Tree> {
    let listed = match phoenix_runtime::update::catalog() {
       Catalog::Unfetched | Catalog::Loading => {
          return vec![button_row(
@@ -338,34 +340,51 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String]) -> Vec<Tree> {
       },
       Catalog::Loaded(listed) => listed,
    };
-   listed
-      .iter()
-      .enumerate()
-      .map(|(index, plugin)| {
-         let present = plugins.iter().find(|other| other.name == plugin.name);
-         if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
-            return value_row(&plugin.name, "Unsupported");
-         }
-         let subtitle = plugin.warning.as_ref().map_or_else(
-            || plugin.description.clone(),
-            |warning| format!("{} \u{26A0} {warning}", plugin.description),
-         );
-         let trailing = match present {
-            None if installing.contains(&plugin.name) => {
-               label("Installing...", 14.0, 600, Color::Muted.argb())
-            },
-            None => pill("Install", Press::Listed(index)),
-            Some(other) if other.installed => {
-               let mut button = pill("Uninstall", Press::Listed(index));
-               button.set(prop!("background"), Some(Value::I64(RED)));
-               button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
-               button
-            },
-            Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
-         };
-         listed_row(&plugin.name, &subtitle, trailing)
-      })
-      .collect()
+   let mut rows = vec![switch_row(
+      None,
+      "Hide installed plugins",
+      None,
+      hide_installed,
+      Press::ToggleHideInstalled,
+      Press::ToggleHideInstalled,
+   )];
+   // A row keeps its index in the catalog, which its press names it by.
+   rows.extend(listed.iter().enumerate().filter_map(|(index, plugin)| {
+      let present = plugins.iter().find(|other| other.name == plugin.name);
+      if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
+         return Some(value_row(&plugin.name, "Unsupported"));
+      }
+      if present.is_some() && hide_installed {
+         return None;
+      }
+      let subtitle = plugin.warning.as_ref().map_or_else(
+         || plugin.description.clone(),
+         |warning| format!("{} \u{26A0} {warning}", plugin.description),
+      );
+      let trailing = match present {
+         None if installing.contains(&plugin.name) => {
+            label("Installing...", 14.0, 600, Color::Muted.argb())
+         },
+         None => pill("Install", Press::Listed(index)),
+         Some(other) if other.installed => {
+            let mut button = pill("Uninstall", Press::Listed(index));
+            button.set(prop!("background"), Some(Value::I64(RED)));
+            button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
+            button
+         },
+         Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+      };
+      Some(listed_row(&plugin.name, &subtitle, trailing))
+   }));
+   if hide_installed && rows.len() == 1 {
+      rows.push(button_row(
+         "Every listed plugin is installed",
+         ICON_CHECK,
+         None,
+         false,
+      ));
+   }
+   rows
 }
 
 /// A switch row's layout with `trailing` in the switch's place.
@@ -417,13 +436,15 @@ fn debug_section() -> Tree {
    section("Debug", debug_rows)
 }
 
+/// The URL field and the outcome of the last install come first: under the
+/// plugin list the keyboard covers the field, and the outcome is off screen.
 pub fn install_sections(
    status: Option<&(String, i64)>,
    plugins: &[PluginInfo],
    installing: &[String],
+   hide_installed: bool,
 ) -> Vec<Tree> {
    let mut sections = vec![
-      section("From Kittycord", listed_rows(plugins, installing)),
       section("From a URL", vec![text_field(
          Field::Install,
          Some(ICON_PLUGIN),
@@ -445,5 +466,6 @@ pub fn install_sections(
       line.set(Prop::LINE_HEIGHT, Some(Value::F64(18.0)));
       sections.push(section("", vec![line]));
    }
+   sections.push(section("From Kittycord", listed_rows(plugins, installing, hide_installed)));
    sections
 }

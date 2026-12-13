@@ -80,6 +80,7 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
    let pages = ix.func(into_any)?.flat_callers();
    let mut news = Vec::new();
    let mut fills = Vec::new();
+   let mut forwards = Vec::new();
    for page in pages.iter() {
       let steps = page.flat_steps();
       let regs = regs_of(ix, &steps);
@@ -106,6 +107,15 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
          callees = next;
       }
       news.extend(found);
+      if let Some(arg) = forwarded(ix, &steps[..end]) {
+         for caller in page.flat_callers().iter() {
+            let steps = caller.flat_steps();
+            let regs = regs_of(ix, &steps);
+            if let Some(end) = steps.iter().position(|step| step.op == Op::Call(page.start)) {
+               forwards.push((steps, regs, end, arg));
+            }
+         }
+      }
       fills.push((steps, regs, end));
    }
    news.sort_unstable_by_key(|(new, _)| *new);
@@ -120,10 +130,16 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
       }
       return Err(format!("{} TextBadge::new candidates", news.len()));
    };
-   let background = fills
+   let this = ix.isa.slot_arg(0).ok_or("no into_any_element argument register")?;
+   let mut background = fills
       .iter()
-      .filter_map(|(steps, regs, end)| filled(ix, steps, regs, *end, layout.colors))
+      .map(|(steps, regs, end)| (steps, regs, end, this))
+      .chain(forwards.iter().map(|(steps, regs, end, arg)| (steps, regs, end, *arg)))
+      .filter_map(|(steps, regs, end, badge)| filled(ix, steps, regs, *end, badge, layout.colors))
       .collect::<Vec<_>>();
+   if background.is_empty() {
+      background = set_colors(ix, new, layout.colors)?;
+   }
    let background = crate::only(background, "TextBadge background")?;
    let text_color = layout
       .colors
@@ -314,6 +330,81 @@ fn cleared(ix: &Index<'_>, steps: &[Step], regs: &[Regs], end: usize) -> bool {
    tags >= 2
 }
 
+/// The argument a small wrapper passes on as `into_any_element`'s badge at
+/// the end of `steps`. macOS arm64 builds since 2.0.101557 fill the badge in
+/// the wrapper's callers.
+fn forwarded(ix: &Index<'_>, steps: &[Step]) -> Option<Reg> {
+   const MOST: usize = 24;
+   let this = ix.isa.slot_arg(0)?;
+   if steps.len() > MOST {
+      return None;
+   }
+   let mut origin: [Option<Reg>; 32] = std::array::from_fn(|reg| Reg::try_from(reg).ok());
+   for step in steps {
+      match step.op {
+         Op::Move { dst, src } => origin[usize::from(dst)] = origin[usize::from(src)],
+         _ if flow::calls(step) => return None,
+         _ => {
+            for (reg, held) in origin.iter_mut().enumerate() {
+               if step.writes & 1 << reg != 0 {
+                  *held = None;
+               }
+            }
+         },
+      }
+   }
+   let arg = origin[usize::from(this)]?;
+   (0..8).filter_map(|at| ix.isa.arg(at)).find(|&reg| reg == arg)
+}
+
+/// The colors set to `Some` on a badge straight from `new` by a setter leaf
+/// (`self` in the first argument, the color after it), which macOS x86-64
+/// builds since 2.0.101557 keep as functions of their own.
+fn set_colors(ix: &Index<'_>, new: usize, colors: [usize; 2]) -> Found<Vec<usize>> {
+   let (Some(slot), Some(this)) = (ix.isa.slot(), ix.isa.slot_arg(0)) else {
+      return Err("no TextBadge setter argument registers".to_owned());
+   };
+   let mut set = Vec::new();
+   for page in ix.func(new)?.flat_callers().iter() {
+      let steps = page.flat_steps();
+      let regs = regs_of(ix, &steps);
+      let mut badge = None;
+      for (step, regs) in steps.iter().zip(&regs) {
+         let Op::Call(target) = step.op else {
+            continue;
+         };
+         if target == new {
+            badge = Some(regs[usize::from(slot)]).filter(|val| matches!(val, Val::Stack(_)));
+            continue;
+         }
+         if badge.is_none() || badge != Some(regs[usize::from(this)]) {
+            continue;
+         }
+         let Some(body) = ix.x86_leaf(target) else {
+            continue;
+         };
+         set.extend(body.iter().filter_map(|step| {
+            let Op::Store {
+               value: Value::Imm(1),
+               base,
+               offset,
+               size: 4,
+            } = step.op
+            else {
+               return None;
+            };
+            colors
+               .into_iter()
+               .find(|&color| base == this && usize::try_from(offset) == Ok(color))
+         }));
+         badge = None;
+      }
+   }
+   set.sort_unstable();
+   set.dedup();
+   Ok(set)
+}
+
 /// The color tag a caller sets to `Some` right before handing the badge to
 /// `into_any_element` at `end`, when it sets only that one and leaves the
 /// other `None`. Discord's "New" badge does, for its fill.
@@ -322,9 +413,10 @@ fn filled(
    steps: &[Step],
    regs: &[Regs],
    end: usize,
+   arg: Reg,
    colors: [usize; 2],
 ) -> Option<usize> {
-   let Val::Stack(badge) = regs[end][usize::from(ix.isa.slot_arg(0)?)] else {
+   let Val::Stack(badge) = regs[end][usize::from(arg)] else {
       return None;
    };
    let from = steps[..end].iter().rposition(flow::calls).map_or(0, |at| at + 1);

@@ -162,6 +162,9 @@ pub fn set(button: Button) {
    let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
    // A new label can wrap to another line, so Home's height changes too.
    if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id) {
+      if known.label == button.label {
+         return;
+      }
       *known = button;
    } else {
       buttons.push(button);

@@ -13,8 +13,7 @@
 # crates/runtime-desktop/src/discord_update.rs unpacks it. Needs jq, curl,
 # brotli, tar and python3. Exits 1 when a locator misses on either build.
 # With <events>, each build that passes leaves its gateway event names in
-# <events>/<version>.events and its libdiscord command names in
-# <events>/<version>.commands, which plugin-harness starts the plugins with.
+# <events>/<version>.events, which plugin-harness starts the plugins with.
 set -eu
 
 platform=${1:?usage: $0 <platform> <sigscan> [<cache> [<events>]]}
@@ -60,7 +59,7 @@ for which in pin previous; do
    # shellcheck disable=SC2016 # $p is jq's, from --arg
    filter='.distros[$p] // empty'
    [ "$which" = previous ] && filter="$filter | .previous // empty"
-   entry=$(jq -c --arg p "$platform" "$filter" "$here/web/discord.json")
+   entry=$(jq -c --arg p "$platform" "$filter" "${DISCORD_PINS:-$here/web/discord.json}")
    if [ -z "$entry" ]; then
       echo "web/discord.json has no $which for $platform"
       continue
@@ -120,16 +119,12 @@ for which in pin previous; do
       continue
    fi
    echo "checking ${exe#"$work/app/files/"}"
-   if ! "$sigscan" "$exe" check; then
+   [ -z "$events" ] || mkdir -p "$events"
+   if ! "$sigscan" "$exe" check ${events:+"$events/$version"}; then
       echo "::endgroup::"
       echo "::error::$platform $which $version: a locator missed"
       missed=1
       continue
-   fi
-   if [ -n "$events" ]; then
-      mkdir -p "$events"
-      "$sigscan" "$exe" events >"$events/$version.events"
-      "$sigscan" "$exe" commands >"$events/$version.commands"
    fi
    echo "::endgroup::"
 done

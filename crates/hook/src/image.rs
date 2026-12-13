@@ -214,6 +214,11 @@ pub struct Image<'a> {
    pub arm_exidx:       Option<(usize, usize)>,
    /// PE64 exception directory, the function table on Windows.
    pub pdata:           Option<Pdata>,
+   /// The PE load config's CFG dispatch slot, which every guarded indirect
+   /// call goes through with its target in `rax`. A file's slot holds a
+   /// `jmp rax` in the image, and the loader of a process with CFG on points
+   /// it into ntdll.
+   pub guard_dispatch:  Option<usize>,
    /// Width of a pointer in this image, 4 for 32-bit and 8 for 64-bit. A file
    /// parsed offline keeps the target's width, not the host's.
    pub pointer_width:   usize,
@@ -418,6 +423,7 @@ impl Image<'static> {
                eh_frame_hdr: None,
                arm_exidx: None,
                pdata: None,
+               guard_dispatch: None,
                pointer_width: size_of::<usize>(),
                function_starts,
                data_hits: DataHits::default(),
@@ -785,6 +791,7 @@ impl Image<'static> {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            guard_dispatch: None,
             pointer_width: size_of::<usize>(),
             function_starts: None,
             data_hits: DataHits::default(),
@@ -1065,7 +1072,7 @@ impl Image<'static> {
          });
       }
 
-      Some(Self {
+      let mut image = Self {
          path,
          format: Format::Pe,
          build_id: None,
@@ -1073,10 +1080,18 @@ impl Image<'static> {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata,
+         guard_dispatch: None,
          pointer_width,
          function_starts: None,
          data_hits: DataHits::default(),
-      })
+      };
+      // The load config is data directory 10 of a PE32+.
+      image.guard_dispatch = opt
+         .get(192..196)
+         .filter(|_| magic == 0x020B)
+         .and_then(|dir| usize::try_from(u32::from_le_bytes(dir.try_into().ok()?)).ok())
+         .and_then(|rva| image.load_config_dispatch(base + rva));
+      Some(image)
    }
 
    /// Writes each `(slot, value)` pair into this module's mapped memory and
@@ -1831,6 +1846,18 @@ impl Image<'_> {
       usize::try_from(u64::from_le_bytes(word)).ok()
    }
 
+   /// `GuardCFDispatchFunctionPointer` of the PE64 load config at `config`,
+   /// when its size reaches that field.
+   #[must_use]
+   pub fn load_config_dispatch(&self, config: usize) -> Option<usize> {
+      const DISPATCH: usize = 0x78;
+      let size = usize::try_from(self.read_u32(config)?).ok()?;
+      if size < DISPATCH + 8 {
+         return None;
+      }
+      self.read_usize(config + DISPATCH).filter(|&slot| slot != 0)
+   }
+
    #[must_use]
    pub fn read_u32(&self, addr: usize) -> Option<u32> {
       Some(u32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
@@ -2284,6 +2311,7 @@ mod tests {
             eh_frame_hdr:    None,
             arm_exidx:       None,
             pdata:           None,
+            guard_dispatch:  None,
             pointer_width:   8,
             function_starts: None,
             data_hits:       DataHits::default(),
@@ -2325,6 +2353,7 @@ mod tests {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata: None,
+         guard_dispatch: None,
          pointer_width: 8,
          function_starts: None,
          data_hits: DataHits::default(),
@@ -2370,6 +2399,7 @@ mod tests {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            guard_dispatch: None,
             pointer_width: 8,
             function_starts: None,
             data_hits: DataHits::default(),
@@ -2411,6 +2441,7 @@ mod tests {
          eh_frame_hdr:    Some(0x1000),
          arm_exidx:       None,
          pdata:           None,
+         guard_dispatch:  None,
          pointer_width:   8,
          function_starts: None,
          data_hits:       DataHits::default(),

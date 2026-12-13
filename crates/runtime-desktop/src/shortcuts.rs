@@ -18,6 +18,21 @@ static KEYS: Mutex<Vec<(Shortcut, usize)>> = Mutex::new(Vec::new());
 static WORKER: OnceLock<mpsc::Sender<Shortcut>> = OnceLock::new();
 /// The wasm plugins' shortcuts by their ids.
 static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
+/// Takes the next shortcut pressed instead of its handlers while a settings
+/// page records one, and says whether it did.
+type Recorder = Box<dyn FnOnce(&Shortcut) -> bool + Send>;
+static RECORDING: Mutex<Option<Recorder>> = Mutex::new(None);
+
+/// Hands the next key pressed with Ctrl or Alt to `then` instead of its
+/// handlers, unless `then` declines it.
+pub fn record(then: impl FnOnce(&Shortcut) -> bool + Send + 'static) {
+   *RECORDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(then));
+}
+
+/// Stops a [`record`] that has caught no key yet.
+pub fn stop_recording() {
+   RECORDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+}
 
 /// Holds `shortcut` for wasm shortcut `id`.
 pub fn hold_wasm(id: u64, shortcut: Shortcut) {
@@ -100,6 +115,22 @@ pub struct Modifiers {
 
 /// Matches GPUI's key name without allocating or waiting for a plugin.
 pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
+   // A modifier pressed alone comes as a key of its own name.
+   const MODIFIERS: [&str; 7] = ["control", "shift", "alt", "platform", "cmd", "super", "fn"];
+   if !held && !MODIFIERS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+      let recording = RECORDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+      if let Some(then) = recording {
+         let pressed = Shortcut {
+            key:   key.to_ascii_lowercase().into(),
+            ctrl:  mods.ctrl,
+            shift: mods.shift,
+            alt:   mods.alt,
+         };
+         if then(&pressed) {
+            return true;
+         }
+      }
+   }
    let shortcut = KEYS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)

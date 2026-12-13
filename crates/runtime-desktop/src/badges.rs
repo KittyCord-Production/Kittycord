@@ -39,11 +39,12 @@ struct RawPinnedFuture {
 /// Rust-ABI signature of `libdiscord_media::fetch`:
 /// `fn(this, url_ptr, url_len, max_bytes) -> Pin<Box<dyn Future>>` in
 /// `RAX:RDX`. The Linux build takes two more words in `R8`/`R9` (8 and 0 at
-/// its one call site) and returns the box in `RAX` alone, so the detour
-/// forwards six words. On Win64 the last two are caller stack slots the
-/// original ignores.
+/// its one call site) and returns the box in `RAX` alone, and from 2.0.101557
+/// a seventh on the stack that the future keeps, so the detour forwards seven
+/// words. Where the original takes fewer, the rest are caller stack slots it
+/// ignores.
 type MediaFetchFn =
-   unsafe fn(*const c_void, *const u8, usize, usize, usize, usize) -> RawPinnedFuture;
+   unsafe fn(*const c_void, *const u8, usize, usize, usize, usize, usize) -> RawPinnedFuture;
 
 static ORIG_MEDIA_FETCH: OnceLock<MediaFetchFn> = OnceLock::new();
 
@@ -105,6 +106,7 @@ unsafe fn media_fetch_detour(
    max_bytes: usize,
    extra0: usize,
    extra1: usize,
+   extra2: usize,
 ) -> RawPinnedFuture {
    let orig = ORIG_MEDIA_FETCH
       .get()
@@ -138,11 +140,12 @@ unsafe fn media_fetch_detour(
             max_bytes,
             extra0,
             extra1,
+            extra2,
          )
       };
    }
    // SAFETY: forward untouched arguments to original `libdiscord_media::fetch`.
-   unsafe { orig(this, url_ptr, url_len, max_bytes, extra0, extra1) }
+   unsafe { orig(this, url_ptr, url_len, max_bytes, extra0, extra1, extra2) }
 }
 
 #[cfg(test)]

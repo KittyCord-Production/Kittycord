@@ -51,7 +51,10 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::{
    Found,
    index::Isa,
-   locate::settings as locate,
+   locate::{
+      settings as locate,
+      vec_push::VecPush,
+   },
 };
 
 use crate::gpui::{
@@ -61,6 +64,7 @@ use crate::gpui::{
    Scratch,
    SharedString,
    Tab,
+   VecPusher,
 };
 
 /// The last flag-gated settings page, `Other -> Phoenix` (24 up to 2.0.100825,
@@ -88,6 +92,29 @@ type RenderFn = unsafe extern "C" fn(
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement;
+
+/// `host::section` inlined into its profiler span's closure, the shape
+/// [`locate::SectionArgs::Packed`] names.
+type PackedRenderFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   span: u32,
+   args: *const PackedArgs,
+) -> *mut RawAnyElement;
+
+#[repr(C)]
+struct PackedArgs {
+   host_state:  *mut c_void,
+   host_data:   *mut c_void,
+   host_vtable: *const c_void,
+   window:      *mut c_void,
+   cx:          *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+enum OrigSection {
+   Direct(RenderFn),
+   Packed(PackedRenderFn),
+}
 
 /// The settings sidebar render takes no host vtable, so `window` is the fourth
 /// slot and `cx` is the fifth.
@@ -241,6 +268,9 @@ struct Group {
    separator: u32,
    icons:     [u16; 5],
    clicks:    [RcFnVtbl; 5],
+   /// The inlined push and the `Vec`'s offset from the category entry, where
+   /// the sidebar has no push to hook.
+   inline:    Option<(VecPusher, isize)>,
 }
 
 pub fn has_sidebar_pages() -> bool {
@@ -259,7 +289,7 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 /// Whether the Sunbird entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
-static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
+static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
 static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
@@ -352,9 +382,17 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 /// Shows the last gated page and records it as [`PHOENIX_PAGE`]. False when
 /// the guard is not found, since the page is unknown then.
 fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
-   let Some(guards) = found(crate::located::get("locate::settings_visibility", || {
+   let guards = crate::located::get("locate::settings_visibility", || {
       locate::settings_visibility(ix)
-   })) else {
+   });
+   if guards.is_err()
+      && let Ok(tree) = crate::located::get("locate::settings_visibility_tree", || {
+         locate::settings_visibility_tree(ix)
+      })
+   {
+      return show_tree_page(image, &tree);
+   }
+   let Some(guards) = found(guards) else {
       return false;
    };
    // Lowering the span by one leaves the last page out of the gated switch,
@@ -392,18 +430,47 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
    true
 }
 
+/// [`patch_page_visibility`] for an `is_page_visible` compiled as a compare
+/// tree, whose branches past the last gated page's test now always reach
+/// "visible".
+fn show_tree_page(image: &Image<'static>, tree: &locate::VisibilityTree) -> bool {
+   PHOENIX_PAGE.store(tree.page, Ordering::Release);
+   // SAFETY: each patch is one aligned arm64 branch, written from `prepare`
+   // before Discord's threads run.
+   match unsafe { phoenix_sigs::locate::apply_all(image, &tree.patches, true) } {
+      Ok(()) => log::info!("desktop settings: page {} visible", tree.page),
+      Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
+   }
+   true
+}
+
 /// Hooks `host::section` and returns the active page's offset in its state.
 fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Option<usize> {
+   const FAILED: &str = "desktop settings: section hook failed";
    let section = found(section)?;
-   // SAFETY: runs from `prepare` before Discord's threads; `section_detour`
-   // matches `host::section`'s 6-argument sret ABI.
+   // SAFETY: runs from `prepare` before Discord's threads, and each detour
+   // matches the ABI the locator read off the render.
    let orig = unsafe {
-      crate::hook_sret::<RenderFn>(
-         image,
-         section.func,
-         section_detour as *const () as usize,
-         "desktop settings: section hook failed",
-      )
+      match section.args {
+         locate::SectionArgs::Direct => {
+            crate::hook_sret::<RenderFn>(
+               image,
+               section.func,
+               section_detour as *const () as usize,
+               FAILED,
+            )
+            .map(OrigSection::Direct)
+         },
+         locate::SectionArgs::Packed => {
+            crate::hook_sret::<PackedRenderFn>(
+               image,
+               section.func,
+               packed_section_detour as *const () as usize,
+               FAILED,
+            )
+            .map(OrigSection::Packed)
+         },
+      }
    }?;
    let _ = ORIG_SECTION.set(orig);
    PAGE_OFFSET.store(section.page_offset, Ordering::Release);
@@ -452,6 +519,8 @@ fn sidebar_group(
       separator: group.separator,
       icons: group.icons,
       clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
+      // SAFETY: the push the locator decoded in this image.
+      inline: group.list.map(|list| (unsafe { VecPusher::new(rows.push) }, list)),
    })
 }
 
@@ -473,10 +542,10 @@ fn install_entry(
    ) else {
       return false;
    };
-   if rows.entry_size > MAX_ENTRY {
+   if rows.push.size() > MAX_ENTRY {
       log::warn!(
          "desktop settings: sidebar entries are {:#x} bytes",
-         rows.entry_size
+         rows.push.size()
       );
       return false;
    }
@@ -491,8 +560,12 @@ fn install_entry(
       log::warn!("desktop settings: Log Out's click captures {size:#x} bytes");
       return false;
    }
-   let (Some(_), Some(_), Some(row), Some(pages)) = (
-      found(ix.hookable(rows.push)),
+   let push = match rows.push {
+      VecPush::Function { push, .. } => found(ix.hookable(push)).map(|_| Some(push)),
+      VecPush::Inline { .. } => Some(None),
+   };
+   let (Some(push), Some(_), Some(row), Some(pages)) = (
+      push,
       found(ix.hookable(changed)),
       found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
       found(crate::located::get("locate::settings_page_select", || {
@@ -504,6 +577,10 @@ fn install_entry(
    // SAFETY: the setter the locator decoded, `fn(state, page, cx)`.
    let _ = SETTER.set(unsafe { std::mem::transmute::<usize, SetterFn>(pages.setter) });
    let group = sidebar_group(image, ix, &rows, size, align);
+   if push.is_none() && group.as_ref().is_none_or(|group| group.inline.is_none()) {
+      log::warn!("desktop settings: the sidebar inlines its push and its categories don't decode");
+      return false;
+   }
    let _ = ROWS.set(Rows {
       // SAFETY: the constructor the locator decoded, called with its out
       // pointer first as `RowFn` has it.
@@ -528,20 +605,22 @@ fn install_entry(
    };
    let _ = ORIG_PAGE_CHANGED.set(orig);
    hook_select(image, ix, pages.select);
-   // SAFETY: as above; the detour has the push's `fn(list, entry)` ABI.
-   let Some(orig) = (unsafe {
-      crate::hook::<PushFn>(
-         image,
-         rows.push,
-         push_detour as *const () as usize,
-         "desktop settings: sidebar push hook failed",
-      )
-   }) else {
-      return false;
-   };
-   let _ = ORIG_PUSH.set(orig);
+   if let Some(push) = push {
+      // SAFETY: as above; the detour has the push's `fn(list, entry)` ABI.
+      let Some(orig) = (unsafe {
+         crate::hook::<PushFn>(
+            image,
+            push,
+            push_detour as *const () as usize,
+            "desktop settings: sidebar push hook failed",
+         )
+      }) else {
+         return false;
+      };
+      let _ = ORIG_PUSH.set(orig);
+   }
    log::info!(
-      "desktop settings: hooked sidebar push @ {:#x}, page changes @ {changed:#x}",
+      "desktop settings: sidebar push {:x?}, page changes @ {changed:#x}",
       rows.push
    );
    if !hook_unselect(image, ix, &rows) {
@@ -928,11 +1007,19 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
    };
    // SAFETY: forwards the host's live descriptor and return slot unchanged.
    let result = unsafe { orig(out, heading) };
-   if let Some(group) = ROWS.get().and_then(|rows| rows.group.as_ref()) {
+   if let Some(rows) = ROWS.get()
+      && let Some(group) = &rows.group
+   {
       if heading as usize == group.after {
          AFTER_EXPERIENCE.set(true);
       } else if AFTER_EXPERIENCE.replace(false) {
-         NEXT_CATEGORY.set(out);
+         match group.inline {
+            Some((push, list)) => {
+               let list = out.wrapping_offset(list).cast::<c_void>();
+               let _ = std::panic::catch_unwind(|| push_sunbird(push, list, rows));
+            },
+            None => NEXT_CATEGORY.set(out),
+         }
       }
    }
    result
@@ -961,7 +1048,7 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
          }) == rows.click_vtable
       };
       if insert {
-         let _ = std::panic::catch_unwind(|| push_sunbird(orig, list, rows));
+         let _ = std::panic::catch_unwind(|| push_sunbird(VecPusher::Function(orig), list, rows));
       }
    }
    // SAFETY: forwards both arguments verbatim to the original push.
@@ -970,7 +1057,7 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
 
 /// Uses the host's category and row constructors so Sunbird follows its sidebar
 /// styling.
-fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
+fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
    if let Some(group) = &rows.group {
       let mut entry = Scratch::<MAX_ENTRY>::zeroed();
       let heading = Heading {
@@ -985,7 +1072,7 @@ fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
       // label data.
       unsafe {
          (group.heading)(entry.as_mut_ptr(), &raw const heading);
-         push(list, entry.as_mut_ptr());
+         push.push(list, entry.as_mut_ptr());
       }
       // Each click selects its tab by position in `ALL`, so a hidden tab is
       // skipped only after the zip.
@@ -998,13 +1085,20 @@ fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
       separator.put(0, group.separator);
       // SAFETY: push moves the entry.
-      unsafe { push(list, separator.as_mut_ptr()) };
+      unsafe { push.push(list, separator.as_mut_ptr()) };
    } else {
       push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
    }
 }
 
-fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
+fn push_page(
+   push: VecPusher,
+   list: *mut c_void,
+   rows: &Rows,
+   tab: Tab,
+   icon: u16,
+   click: &RcFnVtbl,
+) {
    let id = tab.id();
    let mut entry = Scratch::<MAX_ENTRY>::zeroed();
    let closure = Scratch::<MAX_CLOSURE>::zeroed();
@@ -1026,7 +1120,7 @@ fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, 
          closure.as_ptr(),
       );
       entry.put(rows.click_offset, ptr::from_ref(click));
-      push(list, entry.as_mut_ptr());
+      push.push(list, entry.as_mut_ptr());
    }
 }
 
@@ -1075,6 +1169,54 @@ unsafe extern "C" fn section_detour(
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement {
+   // SAFETY: Discord's arguments for this render call.
+   if unsafe { render_section(sret, host_state, window, cx) } {
+      return sret;
+   }
+   let Some(OrigSection::Direct(orig)) = ORIG_SECTION.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original `host::section`.
+   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+}
+
+unsafe extern "C" fn packed_section_detour(
+   sret: *mut RawAnyElement,
+   span: u32,
+   args: *const PackedArgs,
+) -> *mut RawAnyElement {
+   if !args.is_null() {
+      // SAFETY: `args` points at the closure's live captures for this call.
+      let PackedArgs {
+         host_state,
+         window,
+         cx,
+         ..
+      } = unsafe { &*args };
+      // SAFETY: Discord's arguments for this render call.
+      if unsafe { render_section(sret, *host_state, *window, *cx) } {
+         return sret;
+      }
+   }
+   let Some(OrigSection::Packed(orig)) = ORIG_SECTION.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original closure.
+   unsafe { orig(sret, span, args) }
+}
+
+/// Draws Sunbird's page into `sret` when it is the one shown, telling whether
+/// it did.
+///
+/// # Safety
+///
+/// The arguments are a live `host::section` call's on the UI thread.
+unsafe fn render_section(
+   sret: *mut RawAnyElement,
+   host_state: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> bool {
    let app = if cx.is_null() {
       ptr::null_mut()
    } else {
@@ -1102,16 +1244,9 @@ unsafe extern "C" fn section_detour(
          None => false,
       };
       if show {
-         let rendered = std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
+         return std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
             .unwrap_or(false);
-         if rendered {
-            return sret;
-         }
       }
    }
-   let Some(orig) = ORIG_SECTION.get().copied() else {
-      return sret;
-   };
-   // SAFETY: forwards all arguments verbatim to the original `host::section`.
-   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+   false
 }

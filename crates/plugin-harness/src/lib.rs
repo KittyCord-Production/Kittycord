@@ -38,18 +38,13 @@ pub use app::{
    UserAction,
    run,
 };
-pub use discord::{
-   Device,
-   Reply,
-};
+pub use discord::Device;
 pub use live::Live;
 pub use probe::{
    Report,
    buttons,
    canary,
    probe,
-   read_all,
-   read_state,
 };
 pub use recorder::Host;
 pub use server::{

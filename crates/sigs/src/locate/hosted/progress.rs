@@ -11,13 +11,22 @@ use crate::{
       Op,
       flow::Val,
    },
-   locate::hosted::{
-      Stored,
-      anchored_calls,
-      extent,
-      inlined,
-      is_addr,
-      slot_stores,
+   locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
+      hosted::{
+         Stored,
+         anchored_calls,
+         extent,
+         inlined,
+         is_addr,
+         slot_stores,
+      },
    },
 };
 
@@ -104,6 +113,8 @@ pub fn progress(ix: &Index<'_>) -> Found<Option<Progress>> {
                matches!(step.op, Op::Cmp { value: NONE, .. })
                   || matches!(step.op, Op::Load { offset, size: 1, .. }
                      if usize::try_from(offset) == Ok(text))
+                  || matches!(step.op, Op::CmpMem { offset, size: 1, value: NONE, .. }
+                     if usize::try_from(offset) == Ok(text))
             })
          })
       })
@@ -129,6 +140,8 @@ pub fn progress(ix: &Index<'_>) -> Found<Option<Progress>> {
    {
       return Err(format!("fields past a {size:#x}-byte ProgressBar"));
    }
+   Abi::sret(&[Ptr, Scalar, Ptr, Ptr]).check(ix, "ProgressBar::new", new)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "ProgressBar::into_any", into_any)?;
    Ok(Some(Progress {
       new,
       value_text,

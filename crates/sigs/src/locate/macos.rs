@@ -42,18 +42,37 @@ pub fn relaunch(ix: &Index<'_>) -> Found<Relaunch> {
    .map(Relaunch::Helper)
 }
 
+/// What keeps webview pages under the window's frame.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PagesGate {
+   /// `pages_under_frame`, a `bool` function.
+   Func(usize),
+   /// From 2.0.101557 its lazy static's byte, which each caller reads inline
+   /// with `ldrb w{reg}, [..]; tbz w{reg}, #0, ...`.
+   Loads(Vec<GateLoad>),
+}
+
+/// One inline read of the lazy gate's byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GateLoad {
+   pub at:  usize,
+   pub reg: u8,
+}
+
 /// `discord_desktop_platform::webview::pages_under_frame`.
 ///
 /// Release builds ignore `LIBDISCORD_MAC_PAGES_OVER_FRAME`, so callers of the
 /// helper that logs `"webview: ordered under the window's frame"` gate it with
-/// `bl pages_under_frame; tbz w0, #0, ...`.
-pub fn pages_under_frame(ix: &Index<'_>) -> Found<usize> {
+/// `bl pages_under_frame; tbz w0, #0, ...`, or test its lazy static's byte.
+pub fn pages_under_frame(ix: &Index<'_>) -> Found<PagesGate> {
    const LOOKBACK: usize = 8;
 
    let helper = ix
       .literal(b"webview: ordered under the window's frame")
       .one("webview under-frame helper")?;
-   let mut found = Vec::new();
+   let mut funcs = Vec::new();
+   let mut loads = Vec::new();
+   let mut sites = 0;
    for site in ix.call_sites(helper.start) {
       let Some(steps) = ix.function(site).map(|caller| caller.steps()) else {
          continue;
@@ -64,33 +83,90 @@ pub fn pages_under_frame(ix: &Index<'_>) -> Found<usize> {
       else {
          continue;
       };
-      let gate = steps[call.saturating_sub(LOOKBACK)..call]
-         .windows(2)
-         .rev()
-         .find_map(|pair| {
-            let Op::Call(target) = pair[0].op else {
-               return None;
-            };
-            let on_false = matches!(
-               pair[1].native,
-               Native::Arm64(
-                  Insn::Tbz {
-                     rt: 0,
-                     bit: 0,
-                     nonzero: false,
-                     ..
-                  } | Insn::Cbz {
-                     rt: 0,
-                     nonzero: false,
-                     ..
-                  }
-               )
-            );
-            (on_false && ix.func(target).is_ok()).then_some(target)
-         });
-      found.extend(gate);
+      sites += 1;
+      let window = &steps[call.saturating_sub(LOOKBACK)..call];
+      let gate = window.windows(2).rev().find_map(|pair| {
+         let Op::Call(target) = pair[0].op else {
+            return None;
+         };
+         let on_false = matches!(
+            pair[1].native,
+            Native::Arm64(
+               Insn::Tbz {
+                  rt: 0,
+                  bit: 0,
+                  nonzero: false,
+                  ..
+               } | Insn::Cbz {
+                  rt: 0,
+                  nonzero: false,
+                  ..
+               }
+            )
+         );
+         (on_false && ix.func(target).is_ok()).then_some(target)
+      });
+      if let Some(gate) = gate {
+         funcs.push(gate);
+         continue;
+      }
+      loads.extend(
+         window
+            .windows(2)
+            .rev()
+            .find_map(|pair| lazy_load(ix, pair, site)),
+      );
    }
-   found.sort_unstable();
-   found.dedup();
-   one("pages_under_frame", &found)
+   funcs.sort_unstable();
+   funcs.dedup();
+   if loads.is_empty() {
+      return one("pages_under_frame", &funcs).map(PagesGate::Func);
+   }
+   let globals = loads
+      .iter()
+      .map(|&(_, global)| global)
+      .collect::<std::collections::BTreeSet<_>>();
+   if !funcs.is_empty() || loads.len() != sites || globals.len() != 1 {
+      return Err(format!(
+         "pages_under_frame: {funcs:x?} and lazy reads {loads:x?} gate {sites} calls"
+      ));
+   }
+   Ok(PagesGate::Loads(
+      loads.into_iter().map(|(load, _)| load).collect(),
+   ))
+}
+
+/// `ldrb w{reg}, [global]; tbz w{reg}, #0, past` skipping the helper call at
+/// `site`, as the read and the byte's address.
+fn lazy_load(
+   ix: &Index<'_>,
+   pair: &[crate::index::Step],
+   site: usize,
+) -> Option<(GateLoad, usize)> {
+   const LDRB: u32 = 0x3940_0000;
+   let Op::Global {
+      target,
+      store: false,
+   } = pair[0].op
+   else {
+      return None;
+   };
+   let word = u32::from_le_bytes(ix.image.read(pair[0].at, 4)?.try_into().ok()?);
+   let reg = u8::try_from(word & 0x1F).ok()?;
+   let Native::Arm64(Insn::Tbz {
+      rt,
+      bit: 0,
+      nonzero: false,
+      target: past,
+   }) = pair[1].native
+   else {
+      return None;
+   };
+   (word & 0xFFC0_0000 == LDRB && usize::from(rt) == usize::from(reg) && past > site).then_some((
+      GateLoad {
+         at: pair[0].at,
+         reg,
+      },
+      target,
+   ))
 }

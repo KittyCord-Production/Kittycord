@@ -596,7 +596,7 @@ unsafe extern "C" fn dm_child_detour(
 }
 
 /// The box member rows built from nodes give each icon, in px, as the DM row's
-/// GPUI pieces do. The header's 24 px box drew a full-height glyph 18 px tall
+/// GPUI pieces do. A 24 px box drew a full-height glyph 18 px tall
 /// next to a 12 px name on 100825; this one draws it level with the name and
 /// Discord's own badges.
 const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);

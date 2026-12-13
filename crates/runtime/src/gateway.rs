@@ -124,23 +124,55 @@ pub fn call_handler_through(handler: usize, trampoline: usize) {
       }
    }
 }
-/// Events plugins fed Phoenix from outside a hook. They run on the store
-/// thread ahead of the next event Phoenix handles, since only a handler call
-/// carries the store.
+/// Events plugins fed Phoenix from outside a hook. Each runs ahead of the next
+/// handler call on any store its injected frame has not reached yet.
 static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
 static QUEUED: AtomicBool = AtomicBool::new(false);
+static NEXT_QUEUED_ID: AtomicU64 = AtomicU64::new(1);
 /// How long a queued event waits for each signed-in account's store. Desktop
 /// keeps one store and one gateway per account, and nothing here tells which
 /// account an event was meant for, so every store that handles an event in
 /// that time gets it once, and stores without its channel or message ignore it.
 const QUEUE_TTL: Duration = Duration::from_secs(60);
+/// How long a platform may deliver an injected frame for a queued event: short
+/// so a frame queued while no socket is open cannot land on the next one's
+/// handshake, and strictly shorter than [`QUEUE_TTL`] so a late frame still
+/// finds its entry.
+const DELIVER_WINDOW: Duration = Duration::from_secs(10);
+const _: () = assert!(QUEUE_TTL.as_secs() > DELIVER_WINDOW.as_secs() + 30);
 
 struct Queued {
-   event: EventId,
-   data:  String,
-   at:    Instant,
+   id:       u64,
+   event:    EventId,
+   data:     String,
+   at:       Instant,
    /// The stores it already ran on.
-   done:  Vec<usize>,
+   done:     Vec<usize>,
+   /// The stores whose injected frame for this entry already reached
+   /// [`run_detour`].
+   mirrored: Vec<usize>,
+}
+
+/// The key [`mark`] puts first in an injected frame's payload. Discord never
+/// sends it, so a payload carrying it is ours whatever else it holds.
+const MARK: &str = "\"sunbird_queued\":";
+
+/// `data` with the queued entry's id as its first key, so [`marked`] can tell
+/// the injected frame from a real event with the same payload.
+fn mark(id: u64, data: &str) -> Option<String> {
+   let rest = data.trim().strip_prefix('{')?;
+   Some(if rest.trim_start().starts_with('}') {
+      format!("{{{MARK}{id}}}")
+   } else {
+      format!("{{{MARK}{id},{rest}")
+   })
+}
+
+/// The id [`mark`] put in `data`.
+fn marked(data: &str) -> Option<u64> {
+   let rest = data.trim_start().strip_prefix('{')?.strip_prefix(MARK)?;
+   let end = rest.find([',', '}'])?;
+   rest[..end].parse().ok()
 }
 
 // identify (2) and resume (6) carry session creds, never expose them to plugins
@@ -515,6 +547,23 @@ pub fn intercept(event: EventId, data: &str) -> Option<String> {
    replaced
 }
 
+/// Runs plugin `after` hooks on `data` for an event Phoenix's session applies
+/// without the registry where no rewrite reaches it, like `READY_SUPPLEMENTAL`.
+pub fn observe(event: EventId, data: &str) {
+   let Some(gateway) = GATEWAY.get() else {
+      return;
+   };
+   let owners = gateway.owners(event);
+   if owners == 0 || IN_JS.get() {
+      return;
+   }
+   let Some(state) = STATE.get() else {
+      return;
+   };
+   let name = &gateway.registry.entry(event).name;
+   after_all(state, owners, event, name, data, true, None);
+}
+
 /// Whether a plugin hooks `event`.
 pub fn listened(event: EventId) -> bool {
    GATEWAY
@@ -522,36 +571,104 @@ pub fn listened(event: EventId) -> bool {
       .is_some_and(|gateway| gateway.hooked[event.index()].load(Ordering::Acquire) != 0)
 }
 
-/// Runs `data` through Phoenix's own handler for `event` ahead of the next
-/// event Phoenix handles, once in each signed-in account's store.
+/// Runs `data` through Phoenix's own handler for `event`, once in each
+/// signed-in account's store, right away where the platform can inject it.
 pub fn enqueue(event: EventId, data: String) {
-   QUEUE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(Queued {
-         event,
-         data,
-         at: Instant::now(),
-         done: Vec::new(),
-      });
+   let id = NEXT_QUEUED_ID.fetch_add(1, Ordering::Relaxed);
+   let delivery = GATEWAY
+      .get()
+      .map(|gateway| gateway.registry.entry(event).name.as_str())
+      .zip(crate::platform())
+      .zip(mark(id, &data));
+   let at = Instant::now();
+   let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+   queue.push(Queued {
+      id,
+      event,
+      data,
+      at,
+      done: Vec::new(),
+      mirrored: Vec::new(),
+   });
+   // Under the lock, so a flush racing this cannot clear it afterwards.
    QUEUED.store(true, Ordering::Release);
+   drop(queue);
+   if let Some(((name, platform), marked)) = delivery {
+      platform.deliver(name, &marked, at + DELIVER_WINDOW);
+   }
 }
 
-/// Runs what `store` has not had yet of the queue.
-fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; REST_WORDS]) {
-   let due = {
+/// How an event arriving at [`run_detour`] relates to [`QUEUE`] for this store.
+#[derive(Debug, PartialEq, Eq)]
+enum Arrival {
+   /// The injected frame of a queued event that has not run on this store
+   /// yet, with the payload it was queued with.
+   Queued(String),
+   /// An injected frame whose event already ran on this store, ahead of an
+   /// earlier event, or whose entry expired.
+   Spent,
+   /// A gateway event Discord sent.
+   Other,
+}
+
+fn drain_queue(
+   queue: &mut Vec<Queued>,
+   incoming: Option<(EventId, &str)>,
+   store: usize,
+   now: Instant,
+) -> (Arrival, Vec<(EventId, String)>) {
+   queue.retain(|queued| now.saturating_duration_since(queued.at) < QUEUE_TTL);
+
+   let (arrival, flush_len) = match incoming.and_then(|(event, data)| Some((event, marked(data)?)))
+   {
+      None => (Arrival::Other, queue.len()),
+      Some((event, id)) => {
+         let Some((index, queued)) = queue
+            .iter_mut()
+            .enumerate()
+            .find(|(_, queued)| queued.id == id && queued.event == event)
+         else {
+            return (Arrival::Spent, Vec::new());
+         };
+         let spent = queued.mirrored.contains(&store) || queued.done.contains(&store);
+         queued.mirrored.push(store);
+         if spent {
+            return (Arrival::Spent, Vec::new());
+         }
+         queued.done.push(store);
+         // Only flush entries enqueued ahead of a matched frame so later queued
+         // events keep FIFO order and run on their own injected frames.
+         (Arrival::Queued(queued.data.clone()), index)
+      },
+   };
+
+   let due = queue[..flush_len]
+      .iter_mut()
+      .filter(|queued| !queued.done.contains(&store))
+      .map(|queued| {
+         queued.done.push(store);
+         (queued.event, queued.data.clone())
+      })
+      .collect();
+
+   (arrival, due)
+}
+
+/// Runs what `store` has not had yet of the queue ahead of `incoming`, and
+/// reports whether `incoming` itself came from the queue.
+fn flush(
+   gateway: &Gateway,
+   store: *mut c_void,
+   ctx: *mut c_void,
+   rest: [u64; REST_WORDS],
+   incoming: Option<(EventId, &str)>,
+) -> Arrival {
+   let (arrival, due) = {
       let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
-      queue.retain(|queued| queued.at.elapsed() < QUEUE_TTL);
+      let result = drain_queue(&mut queue, incoming, store.addr(), Instant::now());
       // Under the lock, so an enqueue racing this always leaves it set.
       QUEUED.store(!queue.is_empty(), Ordering::Release);
-      queue
-         .iter_mut()
-         .filter(|queued| !queued.done.contains(&store.addr()))
-         .map(|queued| {
-            queued.done.push(store.addr());
-            (queued.event, queued.data.clone())
-         })
-         .collect::<Vec<_>>()
+      result
    };
    for (event, data) in due {
       let name = &gateway.registry.entry(event).name;
@@ -574,6 +691,7 @@ fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; RE
       }
       log::warn!("Phoenix rejected a queued {name}");
    }
+   arrival
 }
 
 /// The plugin engine a gateway hook belongs to.
@@ -713,6 +831,18 @@ unsafe extern "C" fn detour_with_fallback(
    unsafe { run_detour(store, event, ctx, fallback) }
 }
 
+/// Records gateway event `name` in the debug event log while the shell
+/// listens.
+fn trace(name: &str, data: Option<&str>) {
+   if crate::remote::listening() {
+      crate::remote::record(&crate::remote::Trace::Gateway {
+         event: name,
+         bytes: data.map_or(0, str::len),
+         about: data.map_or_else(crate::remote::About::default, crate::remote::About::of),
+      });
+   }
+}
+
 unsafe fn run_detour(
    store: *mut c_void,
    event: *const GatewayEvent,
@@ -729,14 +859,21 @@ unsafe fn run_detour(
    if let Some(platform) = crate::platform() {
       platform.gateway(store);
    }
-   if QUEUED.load(Ordering::Acquire) {
-      flush(gateway, store, ctx, event.rest);
-   }
    // SAFETY: name is a borrowed string that outlives the call.
    let name = unsafe { text(event.name) };
    // SAFETY: data is a borrowed string that outlives the call.
    let data = || unsafe { text(event.data) };
-   let Some((id, name)) = name.and_then(|name| Some((gateway.registry.id(name)?, name))) else {
+   let resolved = name.and_then(|name| Some((gateway.registry.id(name)?, name)));
+   let incoming = resolved.and_then(|(id, _)| Some((id, data()?)));
+   // A frame of ours that outlived its entry still has to be dropped.
+   let arrival = if QUEUED.load(Ordering::Acquire)
+      || incoming.is_some_and(|(_, data)| marked(data).is_some())
+   {
+      flush(gateway, store, ctx, event.rest, incoming)
+   } else {
+      Arrival::Other
+   };
+   let Some((id, name)) = resolved else {
       if let Some(fallback) = fallback {
          log::warn!("gateway event without a registry entry, forwarding to original handler");
          // SAFETY: `fallback` is the trampoline for the directly hooked handler.
@@ -745,15 +882,33 @@ unsafe fn run_detour(
       log::error!("gateway event without a registry entry, dropped");
       return HandlerResult::ok(gateway.ok);
    };
-   if crate::remote::enabled() {
-      crate::remote::record(&crate::remote::Trace::Gateway {
-         event: name,
-         bytes: data().map_or(0, str::len),
-      });
-   }
    let original = fallback.unwrap_or_else(|| gateway.original(id));
    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
+   match arrival {
+      Arrival::Queued(json) => {
+         let queued = GatewayEvent {
+            data: RawStr {
+               ptr: json.as_ptr(),
+               len: json.len(),
+            },
+            ..*event
+         };
+         return call(&queued);
+      },
+      Arrival::Spent => {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         record_rewrite(name, event, ObserverAction::Drop);
+         return HandlerResult::ok(gateway.ok);
+      },
+      Arrival::Other => {},
+   }
+   trace(name, data());
+   match (name, data()) {
+      ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
+      ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
+      _ => {},
+   }
 
    let owners = gateway.owners(id);
    let (true, Some(state), false) = (owners != 0, STATE.get(), IN_JS.get()) else {
@@ -860,4 +1015,104 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
    outcome
       .inspect_err(|_| log::error!("a gateway hook panicked, the event went through unmodified"))
       .ok()
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_sigs::registry::GatewayEntry;
+
+   use super::*;
+
+   fn event_ids() -> (EventId, EventId) {
+      let entry = |name: &str| {
+         GatewayEntry {
+            name:    name.to_owned(),
+            slots:   Vec::new(),
+            handler: 0,
+         }
+      };
+      let registry =
+         GatewayRegistry::from_entries(vec![entry("MESSAGE_DELETE"), entry("MESSAGE_CREATE")]);
+      (
+         registry.id("MESSAGE_DELETE").unwrap(),
+         registry.id("MESSAGE_CREATE").unwrap(),
+      )
+   }
+
+   fn queued(id: u64, event: EventId, data: &str, at: Instant) -> Queued {
+      Queued {
+         id,
+         event,
+         data: data.to_owned(),
+         at,
+         done: Vec::new(),
+         mirrored: Vec::new(),
+      }
+   }
+
+   #[test]
+   fn mark_round_trips_and_leaves_real_payloads_unmarked() {
+      assert_eq!(mark(7, r#"{"id":"1"}"#).as_deref(), Some(r#"{"sunbird_queued":7,"id":"1"}"#));
+      assert_eq!(mark(7, " {} ").as_deref(), Some(r#"{"sunbird_queued":7}"#));
+      assert_eq!(mark(7, "[]"), None);
+      assert_eq!(marked(&mark(42, r#"{"id":"1"}"#).unwrap()), Some(42));
+      assert_eq!(marked(&mark(42, "{}").unwrap()), Some(42));
+      assert_eq!(marked(r#"{"id":"1","sunbird_queued":3}"#), None);
+   }
+
+   #[test]
+   fn real_event_with_a_queued_payload_runs_normally() {
+      let (delete, _) = event_ids();
+      let now = Instant::now();
+      let mut queue = vec![queued(1, delete, r#"{"id":"1"}"#, now)];
+
+      let (arrival, due) = drain_queue(&mut queue, Some((delete, r#"{"id":"1"}"#)), 10, now);
+      assert_eq!(arrival, Arrival::Other);
+      assert_eq!(due, vec![(delete, r#"{"id":"1"}"#.to_owned())]);
+
+      let (arrival, due) = drain_queue(&mut queue, Some((delete, r#"{"id":"1"}"#)), 10, now);
+      assert_eq!(arrival, Arrival::Other);
+      assert_eq!(due, Vec::new());
+   }
+
+   #[test]
+   fn injected_frame_runs_once_per_store_with_its_queued_payload() {
+      let (delete, create) = event_ids();
+      let now = Instant::now();
+      let frame = mark(2, r#"{"id":"2"}"#).unwrap();
+      let mut queue = vec![
+         queued(1, create, r#"{"id":"1"}"#, now),
+         queued(2, delete, r#"{"id":"2"}"#, now),
+      ];
+
+      let (arrival, due) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
+      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned()));
+      assert_eq!(due, vec![(create, r#"{"id":"1"}"#.to_owned())]);
+
+      let (arrival, due) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
+      assert_eq!(arrival, Arrival::Spent);
+      assert_eq!(due, Vec::new());
+
+      let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 20, now);
+      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned()));
+   }
+
+   #[test]
+   fn frame_after_a_flush_or_expiry_is_spent() {
+      let (delete, create) = event_ids();
+      let now = Instant::now();
+      let frame = mark(1, r#"{"id":"1"}"#).unwrap();
+      let mut queue = vec![queued(1, delete, r#"{"id":"1"}"#, now)];
+
+      let (arrival, due) = drain_queue(&mut queue, Some((create, r#"{"id":"9"}"#)), 10, now);
+      assert_eq!(arrival, Arrival::Other);
+      assert_eq!(due, vec![(delete, r#"{"id":"1"}"#.to_owned())]);
+
+      let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
+      assert_eq!(arrival, Arrival::Spent);
+
+      let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 20, now + QUEUE_TTL);
+      assert_eq!(arrival, Arrival::Spent);
+      assert!(queue.is_empty());
+   }
 }

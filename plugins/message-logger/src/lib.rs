@@ -976,15 +976,17 @@ fn redraw(id: u64) {
 /// Takes a kept copy of a deleted message out of Phoenix's store. The plugin
 /// dropped the delete that would have done it, and a queued one reaches no
 /// plugin, so it is not kept again.
-fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) {
+fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let Some(channel) = channel else {
-      return;
+      return false;
    };
    let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
    let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
-   if enqueue(Event::MessageDelete.name(), &delete).is_err() {
+   let queued = enqueue(Event::MessageDelete.name(), &delete).is_ok();
+   if !queued {
       write(Level::Warn, "Could not take down a kept message");
    }
+   queued
 }
 
 /// What [`forget`] found for a message.
@@ -1017,8 +1019,9 @@ fn forget(id: u64) -> Forgotten {
       Forgotten::Nothing => {},
       Forgotten::Live => redraw(id),
       Forgotten::Deleted { channel, guild } => {
-         redraw(id);
-         take_down(id, channel, guild);
+         if !take_down(id, channel, guild) {
+            redraw(id);
+         }
       },
    }
    forgotten
@@ -1200,7 +1203,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.15",
+   version: "0.4.16",
    author: "amaanq",
    tags: Hook,
    settings: Options,

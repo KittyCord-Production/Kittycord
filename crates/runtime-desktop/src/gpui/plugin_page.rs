@@ -30,6 +30,9 @@ use crate::modal::{
    SettingField,
 };
 
+/// The plugin and shortcut key waiting for keys on a plugin's page.
+static RECORDING: Mutex<Option<(String, String)>> = Mutex::new(None);
+
 /// The page the last gear or info icon opened and its plugin, rebuilt after
 /// each change on it.
 static PLUGIN_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
@@ -54,6 +57,7 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
       return;
    }
    crate::modal::refill_page_fields();
+   stop_recording();
    {
       let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
       open.opened += 1;
@@ -264,6 +268,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
             })],
          }
       },
+      Control::Shortcut { keys, default } => shortcut_section(plugin, key, setting, keys, default),
       Control::Notice { danger } => {
          ModalSection::Notice {
             title:  setting.title.clone(),
@@ -321,6 +326,69 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
          }
       },
    }
+}
+
+/// A shortcut as Discord's keybind field: Edit Keybind records the next keys
+/// pressed with Ctrl or Alt, Stop Recording gives up, and Reset goes back to
+/// the default.
+fn shortcut_section(
+   plugin: String,
+   key: String,
+   setting: &phoenix_runtime::Setting,
+   keys: &str,
+   default: &str,
+) -> ModalSection {
+   let recording = RECORDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|(owner, held)| *owner == plugin && *held == key);
+   let on_edit: crate::modal::OnPress = if recording {
+      let owner = plugin.clone();
+      Arc::new(move || {
+         stop_recording();
+         refresh(&owner);
+      })
+   } else {
+      let (owner, held) = (plugin.clone(), key.clone());
+      Arc::new(move || {
+         *RECORDING.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((owner.clone(), held.clone()));
+         let (recorder, held) = (owner.clone(), held.clone());
+         crate::shortcuts::record(move |pressed| {
+            let owner = recorder;
+            // A recording left behind by a page that closed takes nothing.
+            let shown = crate::modal::is_open() && page_id(&owner).is_some();
+            RECORDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if shown {
+               phoenix_runtime::set_setting(&owner, &held, Chosen::Text(pressed.label()));
+               refresh(&owner);
+            }
+            shown
+         });
+         refresh(&owner);
+      })
+   };
+   let on_reset: Option<crate::modal::OnPress> = (keys != default && !recording).then(|| {
+      let default = default.to_owned();
+      Arc::new(move || {
+         phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(default.clone()));
+         refresh(&plugin);
+      }) as crate::modal::OnPress
+   });
+   ModalSection::Keybind {
+      label: setting.title.clone(),
+      description: setting.description.clone(),
+      keys: keys.to_owned(),
+      recording,
+      on_edit,
+      on_reset,
+   }
+}
+
+fn stop_recording() {
+   RECORDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+   crate::shortcuts::stop_recording();
 }
 
 /// What a select (one value) or multiselect (any number) setting holds.

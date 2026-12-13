@@ -3,7 +3,8 @@
 //! image beside a title over a subtitle, a progress bar and a row of buttons.
 //!
 //! The detour on the user panel render only marks the thread while the render
-//! runs. The render names its panel stack `user-panels` through `Div::id`, and
+//! runs. The render names its panel stack `user-panels` through `Div::id` (from
+//! 2.0.101321 the div around it, `user-panels-host`), and
 //! the composer's `Div::id` detour hands that div to [`join`], which puts a
 //! spacer per panel first in it. The account area's background is a later
 //! child that paints over the whole stack, so the panels themselves go in at
@@ -30,6 +31,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::user_panel::{
+   Anchor,
+   MOST_ARGS,
+};
 
 use crate::{
    accessories,
@@ -55,8 +60,10 @@ use crate::{
    modal,
 };
 
-/// The id the user panel render gives its panel stack.
-pub const ANCHOR: &[u8] = b"user-panels";
+/// The id of the div the plugin panels join, set with the hook.
+static ANCHOR: OnceLock<Anchor> = OnceLock::new();
+/// Where among the render's arguments `&mut App` is, its last.
+static APP_ARG: OnceLock<usize> = OnceLock::new();
 
 /// A button on a plugin panel: its icon, else its label.
 pub struct Button {
@@ -88,7 +95,10 @@ pub struct Panel {
 
 static PANELS: Mutex<Vec<Panel>> = Mutex::new(Vec::new());
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize;
+/// The render with as many arguments as it may take. Forwarding more than it
+/// reads only fills registers and stack slots it ignores.
+type RenderFn =
+   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 
 static ORIG: OnceLock<RenderFn> = OnceLock::new();
 
@@ -176,6 +186,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   if found.args > MOST_ARGS {
+      log::warn!(
+         "user panel: the render takes {} arguments, plugin panels stay off",
+         found.args
+      );
+      return;
+   }
+   let _ = ANCHOR.set(found.anchor);
+   let _ = APP_ARG.set(found.args - 1);
    // SAFETY: runs from `prepare` before Discord's threads, and `wrap_detour`
    // takes the wrap call's three arguments and returns its return slot.
    #[cfg(not(arm64_desktop))]
@@ -197,7 +216,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // `WrapFn`'s signature.
    let _ = WRAP.set(unsafe { std::mem::transmute::<usize, WrapFn>(wrap) });
    // SAFETY: runs from `prepare` before Discord's threads, and `detour` takes
-   // the render's five arguments and returns its return slot.
+   // at least the render's arguments and returns its return slot.
    let Some(orig) = (unsafe {
       crate::hook_sret::<RenderFn>(
          image,
@@ -212,15 +231,25 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("user panel: hooked the render @ {:#x}", found.render);
 }
 
-unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
+unsafe extern "C" fn detour(
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> usize {
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
+   let app = [a0, a1, a2, a3, a4, a5, a6, a7][*APP_ARG.get().expect("set before the hook")];
    let outer = IN_PANEL.replace(true);
    let cards = CARDS.take();
    // The render's last argument is `&mut App`, which `img` takes on newer
    // builds; keep it on this thread while the render and panel cards build.
    // SAFETY: forwards every argument to the render.
-   let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(a4), || unsafe {
-      orig(a0, a1, a2, a3, a4)
+   let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(app), || unsafe {
+      orig(a0, a1, a2, a3, a4, a5, a6, a7)
    });
    IN_PANEL.set(outer);
    if !CARDS.replace(cards).is_empty() {
@@ -278,6 +307,11 @@ pub fn hooked() -> bool {
 /// Whether this thread is inside the user panel render.
 pub fn inside() -> bool {
    IN_PANEL.get()
+}
+
+/// Whether `id` names the div the plugin panels join.
+pub fn is_anchor(id: &[u8]) -> bool {
+   ANCHOR.get().is_some_and(|anchor| anchor.id() == id)
 }
 
 /// Adds or replaces the panel with `panel.id` and redraws. Panels stay in id

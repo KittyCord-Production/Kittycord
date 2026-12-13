@@ -449,6 +449,9 @@ mod linux {
             return;
          },
       };
+      if patch.shipped == patch.patched {
+         return;
+      }
       if !supports_video_tls() {
          log::warn!("desktop video: no GIO TLS backend, HTTPS video keeps downloading before playback");
          return;

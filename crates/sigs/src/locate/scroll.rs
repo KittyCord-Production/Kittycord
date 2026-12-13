@@ -28,7 +28,11 @@ use crate::{
          Val,
       },
    },
-   locate::x86_frame,
+   locate::{
+      modal::ListenerPush,
+      vec_push::VecPush,
+      x86_frame,
+   },
 };
 
 const SOURCE: &str = "elements/div.rs";
@@ -73,9 +77,9 @@ pub struct ScrollHandle {
 pub struct MouseMove {
    /// `Interactivity` offset of the listener `Vec<Box<dyn Fn(..)>>`.
    pub listeners:      usize,
-   /// The listener `Vec`'s `push(vec, data, vtable)`. Windows folds every
-   /// boxed-listener `Vec`'s into one.
-   pub push:           usize,
+   /// How the listener `Vec` takes a boxed listener. Windows folds every
+   /// boxed-listener `Vec`'s push into one.
+   pub push:           ListenerPush,
    /// `MouseMoveEvent::position`, `x` then `y`.
    pub position:       usize,
    /// `MouseMoveEvent::pressed_button: Option<MouseButton>`, one byte.
@@ -380,7 +384,8 @@ fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
       .filter(|func| func.size() <= SHORT * 4 && allocations(ix, func) >= 3)
       .filter(|func| {
          let steps = func.steps();
-         if reads_args(ix, &steps) {
+         // macOS x86-64 101557 has a lookalike filling its handles from statics.
+         if reads_args(ix, &steps) || steps.iter().any(|step| matches!(step.op, Op::Global { .. })) {
             return false;
          }
          let stores = |want: fn(&Op, isize) -> bool| steps.iter().any(|step| want(&step.op, offset));
@@ -424,21 +429,24 @@ struct Pushed {
    push:      usize,
    listeners: isize,
    wrapper:   usize,
+   /// Whether `push` is the `grow_one` of a push inlined into its caller.
+   inline:    bool,
 }
 
-pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
+/// The listener pushes in functions of their own: `this + listeners` and the
+/// vtable set up before the jump to `push(vec, data, vtable)`.
+fn head_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
    // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
    // `push rbp; mov rbp, rsp`.
    const HEAD: usize = 8;
    const CALL_SLOT: usize = 5;
-   x86(ix)?;
    let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
    let width = ix.image.pointer_width;
    let opens = |step: &Step| {
       matches!(step.op, Op::Offset { reg, base, offset }
          if reg == vec && base == vec && LISTENERS.contains(&offset))
    };
-   let pushes = ix
+   Ok(ix
       .heads(HEAD, |head| {
          head[x86_frame(ix, head)..].iter().take(2).any(opens)
       })
@@ -471,18 +479,35 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
             push,
             listeners,
             wrapper,
+            inline: false,
          })
       })
-      .collect::<Vec<Pushed>>();
-   let mut drags = pushes
-      .iter()
-      .filter_map(|found| {
-         let wrapper = ix.func(found.wrapper).ok()?;
-         drag_wrapper(ix, &wrapper).map(|layout| (found.listeners, layout))
-      })
-      .collect::<Vec<(isize, (usize, usize, usize))>>();
-   drags.sort_unstable();
-   drags.dedup();
+      .collect())
+}
+
+pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
+   x86(ix)?;
+   let pushes = head_pushes(ix)?;
+   let drags_of = |pushes: &[Pushed]| {
+      let mut drags = pushes
+         .iter()
+         .filter_map(|found| {
+            let wrapper = ix.func(found.wrapper).ok()?;
+            drag_wrapper(ix, &wrapper).map(|layout| (found.listeners, layout))
+         })
+         .collect::<Vec<(isize, (usize, usize, usize))>>();
+      drags.sort_unstable();
+      drags.dedup();
+      drags
+   };
+   let mut drags = drags_of(&pushes);
+   let pushes = if drags.is_empty() {
+      let inline = inline_pushes(ix);
+      drags = drags_of(&inline);
+      inline
+   } else {
+      pushes
+   };
    let [(listeners, (hitbox_bounds, position, pressed_button))] = drags[..] else {
       return Err(format!("on_drag_move wrappers disagree: {drags:x?}"));
    };
@@ -506,8 +531,9 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    );
    wrappers.sort_unstable();
    wrappers.dedup();
+   let inline = pushes.iter().any(|found| found.inline);
    let mut left = left_button(ix, &wrappers, pressed_button)?;
-   if left.is_none() {
+   if left.is_none() && !inline {
       // Intel macOS keeps a `push` copy per crate, and the drag wrappers
       // pushed through this one never compare the button themselves.
       let mut copied = push_copies(ix, push)
@@ -520,12 +546,76 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    }
    Ok(MouseMove {
       listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
-      push,
+      push: if inline {
+         ListenerPush::Grow(push)
+      } else {
+         ListenerPush::Call(push)
+      },
       position,
       pressed_button,
       left,
       hitbox_bounds,
    })
+}
+
+/// The listener pushes 2.0.101557 inlines: `grow_one(this + listeners)` of a
+/// `Vec<Box<dyn ..>>` when full, after loading the listener's vtable.
+fn inline_pushes(ix: &Index<'_>) -> Vec<Pushed> {
+   const CALL_SLOT: usize = 5;
+   const REACH: usize = 40;
+   let (Some(raw), Some(cap)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Vec::new();
+   };
+   let width = ix.image.pointer_width;
+   let grows = ix
+      .heads(6, |head| {
+         head.iter().any(|step| {
+            matches!(step.op, Op::Load { reg, base, offset: 0, size: 8 }
+               if reg == cap && base == raw)
+         })
+      })
+      .iter()
+      .map(|func| func.start)
+      .filter(|&grow| VecPush::decode(ix, grow) == Ok(VecPush::Inline { grow, size: 0x10 }))
+      .collect::<Vec<_>>();
+   let mut found = Vec::new();
+   for &grow in &grows {
+      let Ok(func) = ix.func(grow) else { continue };
+      for parent in func.callers().iter() {
+         let steps = parent.steps();
+         for (at, step) in steps.iter().enumerate() {
+            if step.op != Op::Call(grow) {
+               continue;
+            }
+            let before = &steps[at.saturating_sub(REACH)..at];
+            let listeners = before.iter().rev().take(3).find_map(|prev| {
+               match prev.op {
+                  Op::Offset { reg, offset, .. } if reg == raw && LISTENERS.contains(&offset) => {
+                     Some(offset)
+                  },
+                  _ => None,
+               }
+            });
+            let wrapper = before.iter().rev().find_map(|prev| {
+               match prev.op {
+                  Op::Addr { target, .. } => ix.image.read_usize(target + CALL_SLOT * width),
+                  _ => None,
+               }
+            });
+            if let (Some(listeners), Some(wrapper)) = (listeners, wrapper)
+               && ix.image.is_code(wrapper)
+            {
+               found.push(Pushed {
+                  push: grow,
+                  listeners,
+                  wrapper,
+                  inline: true,
+               });
+            }
+         }
+      }
+   }
+   found
 }
 
 /// `on_drag_move`'s wrapper builds a `DragMoveEvent` from a copy of the event

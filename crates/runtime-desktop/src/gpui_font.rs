@@ -4,15 +4,25 @@
 //! before its caches, a `gg sans` or `ABC Ginto` family becomes the main font
 //! and `gg sans mono` the code font, so a change shows once text is laid out
 //! again. Families the system can't find fall back to its UI font, as GPUI
-//! does for any font.
+//! does for any font. A plugin's fonts win over the active theme's
+//! `@font-face`s, whose files are handed to GPUI's `TextSystem::add_fonts`.
 
-use std::sync::{
-   PoisonError,
-   RwLock,
+use std::{
+   path::{
+      Path,
+      PathBuf,
+   },
+   sync::{
+      Mutex,
+      PoisonError,
+      RwLock,
+   },
 };
 
-/// The main and code families, empty for Discord's own.
+/// The main and code families, empty for Discord's own: a plugin's, then
+/// the active theme's.
 static FONTS: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
+static THEME: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
 
 /// Sets both families, `""` keeping Discord's.
 pub fn set(main: &str, mono: &str) {
@@ -23,6 +33,178 @@ pub fn set(main: &str, mono: &str) {
 
 pub fn clear() {
    set("", "");
+}
+
+/// The families a theme's `@font-face`s make Discord's stand for, as `(name,
+/// family)`: the first face for the main family and the first for the code
+/// family decide. Names that are none of Discord's families are left out
+/// and answered, with whether a family changed.
+pub fn set_theme<'a>(faces: impl IntoIterator<Item = (&'a str, &'a str)>) -> (bool, Vec<&'a str>) {
+   let mut theme = ("", "");
+   let mut unknown = Vec::new();
+   for (name, family) in faces {
+      let slot = match hook::Role::of(name) {
+         Some(hook::Role::Main) => &mut theme.0,
+         Some(hook::Role::Mono) => &mut theme.1,
+         None => {
+            unknown.push(name);
+            continue;
+         },
+      };
+      if slot.is_empty() {
+         *slot = crate::gpui::intern_str(family.trim());
+      }
+   }
+   let before = std::mem::replace(
+      &mut *THEME.write().unwrap_or_else(PoisonError::into_inner),
+      theme,
+   );
+   (before != theme, unknown)
+}
+
+/// Whether `family` is one of Discord's, which a theme's face can make stand
+/// for another.
+pub fn is_discords(family: &str) -> bool {
+   hook::Role::of(family).is_some()
+}
+
+/// The main and code families the active theme's `@font-face`s give.
+#[cfg(test)]
+pub fn theme() -> (&'static str, &'static str) {
+   *THEME.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The largest font file read. Noto Sans CJK, a collection of every CJK
+/// language, is about 20 MB.
+const LARGEST: u64 = 64 << 20;
+
+/// The font files read this run, by path, with the families each holds.
+static LOADED: Mutex<Vec<(PathBuf, Vec<String>)>> = Mutex::new(Vec::new());
+/// Font files read and not yet handed to the text system. GPUI keeps the
+/// bytes without copying them, so they live for the process.
+static PENDING: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+
+/// Reads a font file for the text system, once per path: the families it
+/// holds. [`add_loaded`] hands it over.
+pub fn load(path: &Path) -> Result<Vec<String>, String> {
+   let known = || {
+      let loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+      loaded
+         .iter()
+         .find(|(known, _)| known == path)
+         .map(|(_, families)| families.clone())
+   };
+   if let Some(families) = known() {
+      return Ok(families);
+   }
+   let failed = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
+   let bytes = std::fs::metadata(path).map_err(|err| failed(&err))?.len();
+   if bytes > LARGEST {
+      return Err(failed(&format_args!("larger than {} MiB", LARGEST >> 20)));
+   }
+   let bytes = std::fs::read(path).map_err(|err| failed(&err))?;
+   let families = families_in(&bytes);
+   if families.is_empty() || bytes.len() as u64 > LARGEST {
+      return Err(failed(&"not a font file"));
+   }
+   let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((_, read)) = loaded.iter().find(|(known, _)| known == path) {
+      return Ok(read.clone());
+   }
+   loaded.push((path.to_owned(), families.clone()));
+   drop(loaded);
+   PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(Box::leak(bytes.into_boxed_slice()));
+   Ok(families)
+}
+
+/// What became of the font files [`load`] read.
+pub enum Handed {
+   /// None were waiting, or the text system cannot take them this run.
+   Nothing,
+   /// The text system took them and cleared its font caches.
+   Taken,
+   /// Discord has looked no font up yet: the next flush tries again.
+   Later,
+}
+
+/// Hands the font files [`load`] read since to Discord's text system. On the
+/// UI thread, which owns it.
+pub fn add_loaded() -> Handed {
+   hook::add(&mut PENDING.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The family each face of a font file is known by, its typographic family
+/// (name 16) where it has one and else its family (name 1), in English where
+/// it is written in several. A file that does not read as one holds none.
+fn families_in(file: &[u8]) -> Vec<String> {
+   const FACES: u32 = 256;
+   let word = |at: usize| {
+      Some(u16::from_be_bytes(
+         file.get(at..at.checked_add(2)?)?.try_into().ok()?,
+      ))
+   };
+   let long = |at: usize| {
+      Some(u32::from_be_bytes(file.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
+   };
+   let family = |face: usize| -> Option<String> {
+      let mut records = (0..usize::from(word(face + 4)?)).map(|index| face + 12 + 16 * index);
+      let name = long(records.find(|&at| file.get(at..at + 4) == Some(b"name"))? + 8)?;
+      let strings = name.checked_add(usize::from(word(name + 4)?))?;
+      let mut best = None::<(u8, String)>;
+      for at in (0..usize::from(word(name + 2)?)).map(|index| name + 6 + 12 * index) {
+         let [platform, encoding, language, id, len, offset] =
+            [0, 2, 4, 6, 8, 10].map(|field| word(at + field).unwrap_or(u16::MAX));
+         let start = strings + usize::from(offset);
+         let Some(bytes) = file
+            .get(start..start + usize::from(len))
+            .filter(|_| id == 1 || id == 16)
+         else {
+            continue;
+         };
+         let text = match (platform, encoding) {
+            (0 | 3, _) => {
+               let units = bytes
+                  .as_chunks()
+                  .0
+                  .iter()
+                  .map(|&unit| u16::from_be_bytes(unit));
+               String::from_utf16(&units.collect::<Vec<_>>()).ok()
+            },
+            (1, 0) if bytes.is_ascii() => Some(String::from_utf8_lossy(bytes).into_owned()),
+            _ => None,
+         };
+         let english = match platform {
+            0 => true,
+            3 => language == 0x409,
+            _ => language == 0,
+         };
+         let rank = u8::from(id == 16) * 2 + u8::from(english);
+         if let Some(text) = text.filter(|text| !text.trim().is_empty())
+            && best.as_ref().is_none_or(|(known, _)| rank > *known)
+         {
+            best = Some((rank, text));
+         }
+      }
+      best.map(|(_, text)| text)
+   };
+   let faces = if file.starts_with(b"ttcf") {
+      let count = long(8).map_or(0, |count| count.min(FACES as usize));
+      (0..count)
+         .filter_map(|index| long(12 + 4 * index))
+         .collect()
+   } else {
+      vec![0]
+   };
+   let mut families = Vec::new();
+   for found in faces.into_iter().filter_map(family) {
+      if !families.contains(&found) {
+         families.push(found);
+      }
+   }
+   families
 }
 
 pub fn is_supported() -> bool {
@@ -471,27 +653,41 @@ mod hook {
    use std::sync::{
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
    };
 
    use phoenix_hook::image::Image;
    use phoenix_sigs::locate;
 
-   use super::FONTS;
+   use super::{
+      FONTS,
+      Handed,
+      THEME,
+   };
    use crate::gpui::SharedString;
 
    /// `TextSystem::resolve_font(&self, &Font) -> FontId`.
    type ResolveFn = unsafe extern "C" fn(*const u8, *mut SharedString) -> usize;
+   /// `TextSystem::add_fonts(&self, &mut Vec<Cow<'static, [u8]>>)`, which
+   /// takes the `Vec` and answers with an `anyhow::Error` or null.
+   type AddFn = unsafe extern "C" fn(*const u8, *mut [usize; 3]) -> *const u8;
 
    static ORIGINAL: OnceLock<ResolveFn> = OnceLock::new();
+   static ADD: OnceLock<AddFn> = OnceLock::new();
+   /// The `TextSystem` Discord last looked a font up in.
+   static SYSTEM: AtomicUsize = AtomicUsize::new(0);
 
    #[derive(Clone, Copy)]
-   enum Role {
+   pub(super) enum Role {
       Main,
       Mono,
    }
 
    impl Role {
-      fn of(family: &str) -> Option<Self> {
+      pub(super) fn of(family: &str) -> Option<Self> {
          if family.starts_with("gg sans mono") {
             Some(Self::Mono)
          } else if family.starts_with("gg sans") || family.starts_with("ABC Ginto") {
@@ -529,6 +725,55 @@ mod hook {
          let _ = ORIGINAL.set(original);
          log::info!("desktop fonts: hooked resolve_font @ {func:#x}");
       }
+      match crate::located::get("locate::add_fonts", || locate::add_fonts(ix)) {
+         // SAFETY: the function `add_fonts` found, of the ABI it checks.
+         Ok(func) => {
+            let _ = ADD.set(unsafe { std::mem::transmute::<usize, AddFn>(func) });
+         },
+         Err(err) => log::warn!("desktop fonts: {err}, a theme's font files are left out"),
+      }
+   }
+
+   /// Hands `fonts` to the text system as borrowed `Cow`s, in a `Vec` from
+   /// Discord's allocator, which frees it. Kept while no font was looked up.
+   pub(super) fn add(fonts: &mut Vec<&'static [u8]>) -> Handed {
+      /// `Cow::Borrowed`, in the capacity word of `Cow::Owned`'s `Vec`.
+      const BORROWED: usize = 1 << 63;
+      if fonts.is_empty() {
+         return Handed::Nothing;
+      }
+      let system = SYSTEM.load(Ordering::Relaxed);
+      let add = ADD.get().filter(|_| installed());
+      if add.is_some() && system == 0 {
+         return Handed::Later;
+      }
+      let buffer = add.and_then(|add| Some((add, crate::gpui::host_alloc(fonts.len() * 24, 8)?)));
+      let Some((add, buffer)) = buffer else {
+         fonts.clear();
+         return Handed::Nothing;
+      };
+      let count = fonts.len();
+      for (index, font) in fonts.drain(..).enumerate() {
+         // SAFETY: `buffer` holds `count` entries of three words.
+         unsafe {
+            let entry = [BORROWED, font.as_ptr() as usize, font.len()];
+            buffer
+               .add(index * size_of::<[usize; 3]>())
+               .cast::<[usize; 3]>()
+               .write_unaligned(entry);
+         }
+      }
+      let mut list = [count, buffer as usize, count];
+      // SAFETY: the `TextSystem` `resolve_font` was handed on this thread, and a
+      // `Vec` it owns from here on.
+      let error = unsafe { add(system as *const u8, &raw mut list) };
+      if !error.is_null() {
+         // The `anyhow::Error` is left alone: its vtable is Discord's.
+         log::warn!("desktop fonts: Discord's text system refused a theme's font files");
+         return Handed::Nothing;
+      }
+      log::info!("desktop fonts: handed {count} font files to the text system");
+      Handed::Taken
    }
 
    /// The family's text, borrowed from `family`.
@@ -537,29 +782,25 @@ mod hook {
    ///
    /// `family` is a live `SharedString`.
    unsafe fn text(family: &SharedString) -> Option<&str> {
-      // `SharedString` tags, as [`SharedString`] documents them. Below `STATIC`
-      // the tag is the length of text stored inline after it.
-      let (bytes, len) = match family.tag {
-         // `gg sans` and its siblings are short enough to sit inline.
-         len @ 0..SharedString::STATIC => {
-            let inline = std::ptr::from_ref(family).cast::<u8>().wrapping_add(1);
-            (inline, len.into())
-         },
-         SharedString::STATIC => (family.ptr, family.len),
-         // SAFETY: an `Arc<str>`'s bytes follow its two counts.
-         SharedString::ARC => (unsafe { family.ptr.add(16) }, family.len),
-         _ => return None,
-      };
-      if bytes.is_null() || len > 256 {
-         return None;
-      }
-      // SAFETY: the string's own bytes, live as long as `family`.
+      let at = std::ptr::from_ref(family).cast();
+      // SAFETY: the caller's live `SharedString`, whose text lives with it.
+      let (bytes, len) = unsafe { SharedString::text_at(at) }.filter(|&(_, len)| len <= 256)?;
+      // SAFETY: as above.
       std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
    }
 
-   /// `resolve_font(self, font)`: rewrites `font.family`, its first field.
-   extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
-      let fonts = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+   /// `resolve_font(self, font)`.
+   pub(super) extern "C" fn on_resolve_font(system: *const u8, font: *mut SharedString) -> usize {
+      SYSTEM.store(system as usize, Ordering::Relaxed);
+      resolve(system, font)
+   }
+
+   /// Looks `family`'s font up, its family, the first field, mapped first.
+   fn resolve(system: *const u8, family: *mut SharedString) -> usize {
+      let plugin = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+      let theme = *THEME.read().unwrap_or_else(PoisonError::into_inner);
+      let either = |plugin: &'static str, theme| if plugin.is_empty() { theme } else { plugin };
+      let fonts = (either(plugin.0, theme.0), either(plugin.1, theme.1));
       // A panic must not unwind into the text system.
       let _ = std::panic::catch_unwind(|| {
          if fonts == ("", "") || family.is_null() {
@@ -585,5 +826,67 @@ mod hook {
       let original = *ORIGINAL.wait();
       // SAFETY: the trampoline runs the original with Discord's arguments.
       unsafe { original(system, family) }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      LARGEST,
+      families_in,
+      load,
+   };
+
+   #[test]
+   fn a_font_file_over_the_cap_is_refused() {
+      let path = std::env::temp_dir().join(format!("sunbird-large-font-{}", std::process::id()));
+      let file = std::fs::File::create(&path).expect("font file");
+      file.set_len(LARGEST + 1).expect("sparse file");
+      let refused = load(&path).expect_err("over the cap");
+      assert!(refused.ends_with("larger than 64 MiB"), "{refused}");
+      let _ = std::fs::remove_file(&path);
+   }
+
+   /// A face's typographic family wins over its family, English over other
+   /// languages, and a file cut short holds none.
+   #[test]
+   fn a_font_file_holds_the_families_its_name_table_says() {
+      let utf16 = |text: &str| {
+         text
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>()
+      };
+      let names = [
+         (3_u16, 1_u16, 0x407_u16, 16_u16, utf16("Deutsch")),
+         (3, 1, 0x409, 1, utf16("Plain")),
+         (3, 1, 0x409, 16, utf16("Typo")),
+         (1, 0, 0, 1, b"Mac".to_vec()),
+      ];
+      let mut file = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+      file.extend(b"name");
+      file.extend([0; 4]);
+      file.extend(28_u32.to_be_bytes());
+      file.extend([0; 4]);
+      let count = u16::try_from(names.len()).expect("count");
+      file.extend([0, 0]);
+      file.extend(count.to_be_bytes());
+      file.extend((6 + 12 * count).to_be_bytes());
+      let mut strings = Vec::<u8>::new();
+      for (platform, encoding, language, id, text) in &names {
+         let fields = [*platform, *encoding, *language, *id];
+         let at = u16::try_from(strings.len()).expect("offset");
+         let len = u16::try_from(text.len()).expect("len");
+         file.extend(
+            fields
+               .into_iter()
+               .chain([len, at])
+               .flat_map(u16::to_be_bytes),
+         );
+         strings.extend(text);
+      }
+      file.extend(strings);
+      assert_eq!(families_in(&file), ["Typo"]);
+      assert_eq!(families_in(&file[..40]), Vec::<String>::new());
    }
 }

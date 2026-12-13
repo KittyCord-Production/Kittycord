@@ -28,8 +28,9 @@ pub const LIST: &[u8] = b"rail-list";
 const LIST_SOURCE: &str = "virtual_list/state.rs";
 /// The places that draw an entry, all in the server list's own code with its
 /// `Rail`: the list's closure and two others that look an entry up first,
-/// which macOS builds fold into one.
-const ENTRY_CALLERS: std::ops::RangeInclusive<usize> = 2..=3;
+/// which macOS builds fold into one. Build 101557 draws through five closures,
+/// one per kind of entry.
+const ENTRY_CALLERS: std::ops::RangeInclusive<usize> = 2..=5;
 /// What a hashbrown table's control bytes span past its bucket mask: one, and
 /// a group, 16 bytes with SSE2 on x86-64 and 8 on arm64.
 const fn ctrl_tail(isa: Isa) -> isize {

@@ -271,8 +271,11 @@ pub struct ReactionPoll {
 /// into larger futures keep the flags elsewhere or write them, so they do not
 /// qualify.
 pub fn reaction_polls(ix: &Index<'_>) -> Found<Vec<ReactionPoll>> {
-   let mut polls = ix
-      .literal(NEEDS_NITRO)
+   let mut loaders = ix.literal(NEEDS_NITRO).iter().copied().collect::<Vec<_>>();
+   if loaders.is_empty() {
+      loaders = builders(ix, NEEDS_NITRO);
+   }
+   let mut polls = loaders
       .iter()
       .filter_map(|func| reaction_poll(ix, func))
       .collect::<Vec<_>>();
@@ -282,6 +285,47 @@ pub fn reaction_polls(ix: &Index<'_>) -> Found<Vec<ReactionPoll>> {
       return Err("no reaction future reads its burst flag".into());
    }
    Ok(polls)
+}
+
+/// The functions writing `text` out of 8-byte immediates, which macOS x86-64
+/// 2.0.101557 does in place of keeping the literal: code holding its first 8
+/// bytes whose function stores every 8-byte piece at its offset from one base.
+fn builders<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> Vec<Func<'ix>> {
+   let Some(head) = text.get(..8) else {
+      return Vec::new();
+   };
+   let mut found = ix
+      .image
+      .find_bytes(head)
+      .into_iter()
+      .filter_map(|at| ix.function(at))
+      .filter(|func| {
+         let mut stored = Vec::new();
+         flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+            if let Op::Store {
+               value,
+               base,
+               offset,
+               size: size @ (2 | 4 | 8),
+            } = step.op
+               && let Some(imm) = flow::imm_of(value, regs)
+            {
+               stored.push((base, offset, imm.to_le_bytes(), usize::from(size)));
+            }
+         });
+         stored.iter().any(|&(base, start, ..)| {
+            text.chunks(8).enumerate().all(|(index, piece)| {
+               let offset = start + isize::try_from(index * 8).unwrap_or(isize::MAX);
+               stored.iter().any(|&(to, at, bytes, size)| {
+                  to == base && at == offset && size == piece.len() && bytes[..size] == *piece
+               })
+            })
+         })
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable_by_key(|func| func.start);
+   found.dedup_by_key(|func| func.start);
+   found
 }
 
 fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {

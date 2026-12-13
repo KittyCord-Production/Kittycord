@@ -4,7 +4,8 @@
 //! `loaders/<release>/<file>`. Read without a JSON parser, like the rest of
 //! `version.json` here, but only inside that map, whose keys never repeat a
 //! loader's file name. Also the Discord build the channel's `discord.json`
-//! pins, which its newest loader waits for.
+//! pins, which its newest loader waits for, and the newest builds Discord's
+//! manifests list, which the launcher installs.
 
 /// The loader the site keeps for one Discord build on one platform.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +58,55 @@ pub fn pinned<'a>(pins: &'a str, platform: &str) -> Option<&'a str> {
    parts(version).map(|_| version)
 }
 
+/// A Discord package from `discord.json` or one of Discord's manifests.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Package {
+   pub version: String,
+   pub url:     String,
+   pub sha256:  String,
+   /// Only pins list it.
+   pub size:    Option<u64>,
+}
+
+/// The package `discord.json` pins for `platform` (`windows-x86_64`).
+pub fn pin(pins: &str, platform: &str) -> Option<Package> {
+   let distros = object_after(pins, "\"distros\"")?;
+   let entry = object_after(distros, &format!("\"{platform}\""))?;
+   let version = own_string(entry, "\"version\"")?;
+   parts(version)?;
+   let size = own_value(entry, "\"size\"")?;
+   let end = size
+      .find(|c: char| !c.is_ascii_digit())
+      .unwrap_or(size.len());
+   Some(Package {
+      version: version.to_owned(),
+      url:     own_string(entry, "\"url\"")?.to_owned(),
+      sha256:  own_string(entry, "\"sha256\"")?.to_owned(),
+      size:    Some(size[..end].parse().ok()?),
+   })
+}
+
+/// The full package a Discord manifest
+/// (`discord.com/api/updates/distributions/phoenix/manifests/latest`) lists.
+pub fn latest(manifest: &str) -> Option<Package> {
+   let full = object_after(manifest, "\"full\"")?;
+   let numbers = value_after(full, "\"host_version\"")?.strip_prefix('[')?;
+   let numbers = numbers
+      .get(..numbers.find(']')?)?
+      .split(',')
+      .map(|part| part.trim().parse::<u32>().ok().map(|part| part.to_string()))
+      .collect::<Option<Vec<_>>>()?;
+   if numbers.is_empty() {
+      return None;
+   }
+   Some(Package {
+      version: numbers.join("."),
+      url:     string_after(full, "\"url\"")?.to_owned(),
+      sha256:  string_after(full, "\"package_sha256\"")?.to_owned(),
+      size:    None,
+   })
+}
+
 /// Whether Discord `build` is older than `pin`. Unreadable versions never
 /// are.
 pub fn older(build: &str, pin: &str) -> bool {
@@ -70,6 +120,13 @@ fn parts(version: &str) -> Option<Vec<u32>> {
 /// The string `key` holds in `body`, an object's inside, passing over the
 /// objects nested in it (a pin's `previous` has a `version` of its own).
 fn own_string<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+   let rest = own_value(body, key)?.strip_prefix('"')?;
+   rest.get(..rest.find('"')?)
+}
+
+/// What follows `key` and its colon in `body`, outside the objects nested in
+/// it.
+fn own_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
    let mut depth = 0u32;
    let mut quoted = false;
    let mut escaped = false;
@@ -79,7 +136,7 @@ fn own_string<'a>(body: &'a str, key: &str) -> Option<&'a str> {
          b'\\' if quoted => escaped = true,
          b'"' if !quoted && depth == 0 => {
             if body[at..].starts_with(key)
-               && let Some(found) = string_after(&body[at..], key)
+               && let Some(found) = value_after(&body[at..], key)
             {
                return Some(found);
             }
@@ -224,6 +281,41 @@ mod tests {
       assert_eq!(pinned(PINS, "linux-x86_64"), None);
       assert_eq!(pinned(&PINS[..PINS.len() / 2], "windows-x86_64"), None);
       assert_eq!(pinned(MANIFEST, "windows-x86_64"), None);
+   }
+
+   #[test]
+   fn reads_a_pinned_package() {
+      let only_previous = PINS.replace("\"size\": 2\n", "\"sha256\": \"old\", \"size\": 2\n");
+      let pins =
+         only_previous.replace("\"size\": 1\n", "\"sha256\": \"ab\", \"size\": 230097030\n");
+      assert_eq!(
+         pin(&pins, "windows-x86_64"),
+         Some(Package {
+            version: "2.0.100825".to_owned(),
+            url:     "https://example.invalid/version".to_owned(),
+            sha256:  "ab".to_owned(),
+            size:    Some(230_097_030),
+         })
+      );
+      // Only `previous` has a sha256, which is not the pin's.
+      assert_eq!(pin(&only_previous, "windows-x86_64"), None);
+      assert_eq!(pin(&pins, "windows-aarch64"), None);
+   }
+
+   #[test]
+   fn reads_a_manifests_full_package() {
+      let manifest = r#"{"modules": {}, "full": {"host_version": [2, 0, 101497], "package_sha256": "97dd", "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/x64/2.0.101497/full.distro"}, "deltas": [{"host_version": [2, 0, 101495], "package_sha256": "d459", "url": "https://x/from/2.0.101495"}], "required_modules": []}"#;
+      assert_eq!(
+         latest(manifest),
+         Some(Package {
+            version: "2.0.101497".to_owned(),
+            url:     "https://development.dl2.discordapp.net/distro/phoenix/development/win/x64/2.0.101497/full.distro".to_owned(),
+            sha256:  "97dd".to_owned(),
+            size:    None,
+         })
+      );
+      assert_eq!(latest(r#"{"full": {"host_version": []}}"#), None);
+      assert_eq!(latest(r#"{"message": "500: Internal Server Error"}"#), None);
    }
 
    #[test]

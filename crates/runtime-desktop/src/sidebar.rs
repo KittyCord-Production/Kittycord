@@ -92,6 +92,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.publish,
          publish_detour as *const () as usize,
       )
+      && found.publish_site.is_none_or(|site| hook_width_call(image, site))
       && match found.gate {
          HandleGate::Call { covered, site } => hook_covered(image, covered, site),
          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
@@ -131,13 +132,14 @@ fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
    }
 }
 
-/// Points `column`'s call of the width getter at [`column_width_detour`].
+/// Points a layout call of the width getter, `column`'s or the render's
+/// inlined `publish`'s, at [`column_width_detour`].
 fn hook_width_call(image: &Image<'static>, site: usize) -> bool {
    // SAFETY: runs from `prepare` before Discord's threads; the detour takes the
    // getter's exact arguments and calls the getter through `WIDTH`.
    match unsafe { image.hook_call(site, &[], column_width_detour as *const () as usize) } {
       Ok(_) => {
-         log::info!("channel sidebar: hooked the column's width call @ {site:#x}");
+         log::info!("channel sidebar: hooked a layout width call @ {site:#x}");
          true
       },
       Err(err) => {

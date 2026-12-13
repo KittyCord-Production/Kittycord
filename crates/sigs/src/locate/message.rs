@@ -1,15 +1,9 @@
 //! The chat's message rows: `MessageRow::render`, the body builder it calls,
 //! and the fields their arguments keep the message in.
 
-use std::{
-   cmp::Reverse,
-   ops::Range,
-};
+use std::ops::Range;
 
-use phoenix_hook::arm64::{
-   self,
-   Insn,
-};
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
@@ -58,24 +52,33 @@ pub struct MessageRow {
 pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    const NEEDLE: &[u8] = b"\x10message-content-";
    let templates = ix.text(NEEDLE);
-   let helpers = ix.literal(NEEDLE);
+   // Flattened: arm64 ELF builds form the field address inside outlined
+   // stubs. From build 101557 another view formats an id copied to its own
+   // stack, which no field of a row or message holds.
+   let helpers = ix
+      .literal(NEEDLE)
+      .iter()
+      .filter_map(|helper| {
+         let steps = helper.flat_steps();
+         Some((*helper, formatted(ix, &steps, &templates)?, steps))
+      })
+      .collect::<Vec<_>>();
    if helpers.len() < 2 {
-      return Err(format!("{} message-content helpers", helpers.len()));
+      return Err(format!(
+         "{} message-content helpers format a field",
+         helpers.len()
+      ));
    }
    let common = helpers
       .iter()
-      .map(Func::callers)
+      .map(|(helper, ..)| helper.callers())
       .reduce(|common, parents| common.and(&parents))
       .ok_or("no message-content helper")?;
 
    let (mut row, mut message, mut inlined) = (None, None, None);
-   for helper in helpers.iter() {
-      // Flattened: arm64 ELF builds form the field address inside outlined
-      // stubs.
-      let steps = helper.flat_steps();
-      let id = formatted(ix, &steps, &templates)
-         .ok_or_else(|| format!("message-content helper {helper:?} formats no field"))?;
-      match (rc_deref(ix, &steps), row) {
+   for (helper, id, steps) in &helpers {
+      let id = *id;
+      match (rc_deref(ix, steps), row) {
          (Some(path), None) => {
             row = Some((id, path));
             inlined = Some(*helper);
@@ -243,31 +246,36 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
    );
-   let called = |func: &Func<'_>| {
-      func
-         .callers()
-         .iter()
-         .any(|caller| caller.start == render_row)
-   };
-   let loaders = ix.literal(b"\x0fmessage-edited-");
-   // Build 2383 reaches the builder only through its dispatch table, like the
-   // render itself, and 2.0.3 through a wrapper. The builder's helper loads
-   // the template too, so the builder is the loader no other loader calls.
-   let func = if loaders.iter().any(called) {
-      loaders.filter(called).one("message body builder")?
-   } else {
-      let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
-      loaders
-         .filter(|func| {
-            func
-               .callers()
-               .iter()
-               .all(|caller| !starts.contains(&caller.start))
-         })
-         .one("message body builder")?
-   };
+   let func = body_builder(ix, render_row)?;
    let flat = func.flat_steps();
-   let head = &flat[..flat.len().min(HEAD)];
+   // From build 101557 Linux calls the body through a wrapper that packs its
+   // arguments, the message first and the config second, into one struct.
+   let packed = packed_args(ix, &func, &flat, config, HEAD);
+   // Each read is followed from where its register gets the argument.
+   let from = |at: usize| {
+      let next = flat
+         .iter()
+         .position(|step| step.at == at)
+         .map_or(0, |at| at + 1);
+      &flat[next..]
+   };
+   let (hooked, message_steps, message, config_steps, config) = match packed {
+      Some(Packed {
+         wrapper,
+         message: (message_at, message),
+         config: (config_at, config),
+      }) => {
+         (
+            wrapper.start,
+            from(message_at),
+            message,
+            from(config_at),
+            config,
+         )
+      },
+      None => (func.start, &flat[..], message, &flat[..], config),
+   };
+   let head = &message_steps[..message_steps.len().min(HEAD)];
 
    let mut message_id = None;
    flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
@@ -292,7 +300,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let mut stepped = [0_isize; 32];
    flow::follow(
       ix.isa,
-      &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
+      &without_restores(ix.isa, &config_steps[..config_steps.len().min(BLOCK)]),
       config,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
@@ -317,10 +325,125 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
    );
    Ok(MessageBody {
-      func: func.start,
+      func: hooked,
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+/// The loader of the `message-edited-` template that `render_row` calls.
+fn body_builder<'ix>(ix: &'ix Index<'_>, render_row: usize) -> Found<Func<'ix>> {
+   let called = |func: &Func<'_>| {
+      func
+         .callers()
+         .iter()
+         .any(|caller| caller.start == render_row)
+   };
+   let loaders = ix.literal(b"\x0fmessage-edited-");
+   // Build 2383 reaches the builder only through its dispatch table, like the
+   // render itself, and 2.0.3 through a wrapper. The builder's helper loads
+   // the template too, so the builder is the loader no other loader calls.
+   if loaders.iter().any(called) {
+      loaders.filter(called).one("message body builder")
+   } else {
+      // From build 101557 the builder reaches its helper through a
+      // function in between.
+      const DEPTH: usize = 2;
+      let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
+      loaders
+         .filter(|func| {
+            let mut level = func.callers();
+            for _ in 0..DEPTH {
+               if level.iter().any(|caller| starts.contains(&caller.start)) {
+                  return false;
+               }
+               level = level.callers();
+            }
+            true
+         })
+         .one("message body builder")
+   }
+}
+
+/// A wrapper packing the body's arguments into a struct, and where the body
+/// takes each back out, as the step's address and the register it loads.
+struct Packed<'ix> {
+   wrapper: Func<'ix>,
+   message: (usize, Reg),
+   config:  (usize, Reg),
+}
+
+/// [`Packed`] for `func`, when its one caller packs its arguments.
+fn packed_args<'ix>(
+   ix: &'ix Index<'_>,
+   func: &Func<'ix>,
+   flat: &[Step],
+   args: Reg,
+   head: usize,
+) -> Option<Packed<'ix>> {
+   let wrapper = func
+      .callers()
+      .one("")
+      .ok()
+      .filter(|wrapper| packs_args(ix, wrapper, func.start))?;
+   let unpacked = |field: isize| {
+      let mut at = None;
+      flow::follow(ix.isa, &flat[..flat.len().min(head)], args, |step, holds| {
+         if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+            && at.is_none()
+            && offset == field
+            && holds(base)
+         {
+            at = Some((step.at, reg));
+         }
+      });
+      at
+   };
+   Some(Packed {
+      wrapper,
+      message: unpacked(0)?,
+      config: unpacked(8)?,
+   })
+}
+
+/// Whether `wrapper` stores its first two arguments 8 bytes apart on its stack
+/// and hands their address to `inner` as its second argument.
+fn packs_args(ix: &Index<'_>, wrapper: &Func<'_>, inner: usize) -> bool {
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return false;
+   };
+   let steps = wrapper.flat_steps();
+   let regs = crate::locate::regs_of(ix, &steps);
+   let stored = |arg: Reg, field: isize| {
+      steps.iter().zip(&regs).find_map(|(step, regs)| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 8,
+            } if value == arg => {
+               match regs[usize::from(base)] {
+                  flow::Val::Stack(at) => Some(at + offset - field),
+                  _ => None,
+               }
+            },
+            _ => None,
+         }
+      })
+   };
+   let (Some(start), Some(next)) = (stored(first, 0), stored(second, 8)) else {
+      return false;
+   };
+   start == next
+      && steps.iter().zip(&regs).any(|(step, regs)| {
+         step.op == Op::Call(inner) && regs[usize::from(second)] == flow::Val::Stack(start)
+      })
 }
 
 /// `steps` without the loads and pops that put a register back from the slot
@@ -379,59 +502,10 @@ fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
       .collect()
 }
 
-/// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
-/// and `drop_in_place::<serde_json::Value>`, which frees what it returns.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MessageJson {
-   /// `fn(out: *mut Result<Value, Error>, message: *const Message)`.
-   pub to_value:   usize,
-   /// `fn(value: *mut Value)`.
-   pub drop_value: usize,
-}
-
-/// Locates [`MessageJson`].
-///
-/// `to_value` is the one function loading `"mention_everyone"` whose first string is
-/// the struct name `Message` and whose next are the fields `id`, `channel_id`
-/// and `guild_id`, with a `type` key and no `kind` (another `Message` model's).
-pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
-   let to_value = ix
-      .literal(b"mention_everyone")
-      .filter(|func| {
-         // An arm64 `adrp` is the page of the `add` after it: only the pair's
-         // address counts.
-         let strings = func
-            .flat_steps()
-            .windows(2)
-            .filter_map(|pair| {
-               match (pair[0].op, pair[1].op) {
-                  (Op::Addr { reg, .. }, Op::Addr { reg: next, .. }) if next == reg => None,
-                  (Op::Addr { target, .. }, _) => ix.image.read(target, 16),
-                  _ => None,
-               }
-            })
-            .collect::<Vec<&[u8]>>();
-         let [first, id, channel, guild, ..] = strings.as_slice() else {
-            return false;
-         };
-         first.starts_with(b"Message")
-            && id.starts_with(b"id")
-            && channel.starts_with(b"channel_id")
-            && guild.starts_with(b"guild_id")
-            && strings.iter().any(|s| s.starts_with(b"type"))
-            && !strings.iter().any(|s| s.starts_with(b"kind"))
-      })
-      .one("Message to_value")?;
-   Ok(MessageJson {
-      to_value:   entry(ix, &to_value)?,
-      drop_value: value_drop(ix, &to_value)?,
-   })
-}
-
 /// Where callers enter `serialize`. 100825 serializes with a third argument,
 /// a flag its one wrapper computes from the message before tail-jumping in
 /// with the other two untouched, so that wrapper takes the two arguments
-/// [`MessageJson::to_value`] and [`MessageWriter::serialize`] are called with.
+/// [`MessageWriter::serialize`] is called with.
 fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
    const WRAPPER: usize = 0x20;
    let (Some(first), Some(second), Some(flag)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2))
@@ -467,16 +541,11 @@ fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
    }
 }
 
-/// `<Message as Serialize>::serialize` into a `serde_json` writer, and the
-/// allocator's free for the bytes it writes, which arm64 builds call in place
-/// of [`MessageJson`].
+/// `<Message as Serialize>::serialize` into a `serde_json` writer.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageWriter {
-   /// `fn(x0 &Message, x1 &mut Serializer<&mut Vec<u8>>) -> x0
-   /// Option<Box<Error>>`.
+   /// `fn(&Message, &mut Serializer<&mut Vec<u8>>) -> Option<Box<Error>>`.
    pub serialize:  usize,
-   /// `__rust_dealloc(x0 ptr, x1 size, x2 align)`.
-   pub dealloc:    usize,
    /// The message's id, the first field it writes.
    pub message_id: usize,
 }
@@ -485,8 +554,8 @@ pub struct MessageWriter {
 ///
 /// The serializer is the one function loading `"mention_everyone"` whose
 /// first strings are `{` and the `id` key, with `channel_id` and `guild_id`
-/// keys and no `kind`. It moves its base once (`ldr xT, [xB, #w]!`)
-/// and passes `&message.id` as `add x3, xB, #id`.
+/// keys and no `kind`. It passes `&message.id` in the fourth argument
+/// register beside the `id` key.
 pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
    let mut loaders = ix
       .text(b"mention_everyone")
@@ -504,11 +573,6 @@ pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
    };
    Ok(MessageWriter {
       serialize: entry(ix, &ix.func(serialize)?)?,
-      dealloc: dealloc(ix).or_else(|err| {
-         // Newer macOS builds' string drops don't single it out.
-         let gpui = super::gpui::gpui(ix).map_err(|_| err)?;
-         super::http::host_allocator(ix, gpui.alloc_or_oom).map(|(_, dealloc)| dealloc)
-      })?,
       message_id,
    })
 }
@@ -521,7 +585,8 @@ fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
       .enumerate()
       .filter_map(|(at, step)| {
          match (step.op, step.native) {
-            (Op::Addr { target, .. }, Native::Arm64(Insn::AddImm { .. })) => Some((at, target)),
+            (Op::Addr { .. }, Native::Arm64(insn)) if !matches!(insn, Insn::AddImm { .. }) => None,
+            (Op::Addr { target, .. }, _) => Some((at, target)),
             _ => None,
          }
       })
@@ -542,169 +607,41 @@ fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
    {
       return None;
    }
-   let (moved, base) = code.iter().take(16).find_map(|step| {
-      match step.native {
-         Native::Arm64(Insn::Writeback {
-            rn,
-            imm,
-            load: true,
-            ..
-         }) => Some((usize::try_from(imm).ok()?, rn)),
-         _ => None,
-      }
-   })?;
-   let field = code[*id_at..].iter().take(6).find_map(|step| {
+   let (moved, base) = message_base(ix, &code)?;
+   let value = ix.isa.arg(3)?;
+   // x86 forms `&message.id` just before the key, arm64 just after.
+   let near = code.get(id_at.saturating_sub(6)..(id_at + 6).min(code.len()))?;
+   let field = near.iter().find_map(|step| {
       match step.op {
          Op::Offset {
-            reg: 3,
+            reg,
             base: from,
             offset,
-         } if from == base => usize::try_from(offset).ok(),
+         } if reg == value && from == base => usize::try_from(offset).ok(),
          _ => None,
       }
    })?;
    Some((func.start, moved.checked_add(field)?))
 }
 
-/// `__rust_dealloc`, the call `String` drops end in, `mov w2, #1; b dealloc`,
-/// some through a `b dealloc` thunk.
-fn dealloc(ix: &Index<'_>) -> Found<usize> {
-   let insn = |at: usize| ix.image.read_u32(at).map(|word| arm64::decode(word, at));
-   let mut targets = ix
-      .all_calls()
-      .filter(|&(site, _)| {
-         matches!(insn(site), Some(Insn::B { .. }))
-            && matches!(
-               site.checked_sub(4).and_then(insn),
-               Some(Insn::MovZ { rd: 2, imm: 1, .. })
-            )
-      })
-      .map(|(_, target)| {
-         match insn(target) {
-            Some(Insn::B { target: tail }) => tail,
-            _ => target,
-         }
-      })
-      .collect::<Vec<_>>();
-   targets.sort_unstable();
-   let mut ranked = targets
-      .chunk_by(|left, right| left == right)
-      .map(|run| (run[0], run.len()))
-      .collect::<Vec<_>>();
-   ranked.sort_unstable_by_key(|&(_, count)| Reverse(count));
-   // 613 against 60 for the runner-up on 2233, but 53 against 28 on 100825,
-   // where the winner has to free like the host's allocator.
-   let frees = |func: usize| {
-      ix.image
-         .function_bounds(func)
-         .is_some_and(|(start, end)| start == func && super::http::frees(ix, start, end))
-   };
-   match ranked[..] {
-      [(dealloc, most), (_, next), ..] if most >= next * 4 || frees(dealloc) => Ok(dealloc),
-      _ => Err("__rust_dealloc not found".to_owned()),
-   }
-}
-
-/// `drop_in_place::<serde_json::Value>`, which the field serializers
-/// `to_value` calls (or the ones their wrappers call) run on the value a map
-/// insert replaces, and its callers on what it returns.
-///
-/// It loads the tag word from its argument, decodes the niche (`word ^ 1 <<
-/// 63` when negative, `5` for an object otherwise), compares it with only `3`
-/// and `4` (`String` and `Array`), and frees an object's index table of 8-byte
-/// slots aligned to 16. ELF builds fold no identical functions, so every match
-/// must be a copy of the same code.
-fn value_drop(ix: &Index<'_>, to_value: &Func<'_>) -> Found<usize> {
-   const NICHE: u64 = 1 << 63;
-   const OBJECT: u64 = 5;
-   const LONGEST: usize = 0x200;
-   let (Some(value), Some(slot), Some(align)) = (ix.isa.arg(0), ix.isa.arg(2), ix.isa.arg(3))
-   else {
-      return Err("no argument registers".to_owned());
-   };
-   let calls_of = |func: usize| ix.function(func).map_or_default(|func| func.calls());
-   let serializers = to_value.calls();
-   let fields = serializers
-      .iter()
-      .copied()
-      .flat_map(calls_of)
-      .collect::<Vec<usize>>();
-   // 100825 serializes each field through a wrapper, a level further down.
-   let mut near = fields
-      .iter()
-      .copied()
-      .flat_map(calls_of)
-      .collect::<Vec<usize>>();
-   near.extend(fields);
-   near.extend(serializers);
-   near.extend(to_value.callers().iter().flat_map(Func::calls));
-   near.sort_unstable();
-   near.dedup();
-
-   let is_drop = |func: &Func<'_>| {
-      let steps = func.steps();
-      let mut tag = false;
-      flow::follow(ix.isa, &steps, value, |step, holds| {
-         tag |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if holds(base));
-      });
-      let imm = |want: u64| {
-         steps
-            .iter()
-            .any(|step| matches!(step.op, Op::Imm { value, .. } if value == want))
-      };
-      // `Option<Value>`'s drop glue tests its own niche (`-1`) first.
-      let mut cmps = steps
-         .iter()
-         .filter_map(|step| {
-            match step.op {
-               Op::Cmp { value, .. } => Some(value),
-               _ => None,
-            }
-         })
-         .collect::<Vec<u64>>();
-      cmps.sort_unstable();
-      cmps.dedup();
-      let mut table = false;
-      flow::walk(ix.isa, &steps, |_, step, regs| {
-         table |= flow::calls(step)
-            && regs[usize::from(slot)] == flow::Val::Imm(8)
-            && regs[usize::from(align)] == flow::Val::Imm(16);
-      });
-      tag && imm(NICHE) && imm(OBJECT) && cmps == [3, 4] && table
-   };
-   let drops = near
-      .into_iter()
-      .filter_map(|start| ix.function(start).filter(|func| func.start == start))
-      .filter(|func| func.size() <= LONGEST && is_drop(func))
-      .collect::<Vec<Func<'_>>>();
-   let (first, rest) = drops
-      .split_first()
-      .ok_or_else(|| format!("serde_json::Value drop glue not found near {to_value:?}"))?;
-   if let Some(other) = rest.iter().find(|other| shape(other) != shape(first)) {
-      return Err(format!(
-         "serde_json::Value drop glue is ambiguous ({first:?}, {other:?})"
-      ));
-   }
-   Ok(first.start)
-}
-
-/// `func`'s instructions with branches inside it relative to its start and
-/// calls out of it masked, equal for two copies of the same code. Windows
-/// keeps copies apart that tail-call different but identical `String` drops.
-fn shape(func: &Func<'_>) -> Vec<(u8, Op)> {
-   let local = func.start..func.end;
-   func
-      .steps()
-      .iter()
-      .map(|step| {
-         let op = match step.op {
-            Op::Branch(target) | Op::Jump(target) if local.contains(&target) => {
-               Op::Branch(target - func.start)
-            },
-            Op::Call(_) | Op::Jump(_) => Op::Call(0),
-            op => op,
-         };
-         (step.len, op)
-      })
-      .collect()
+/// The register the serializer keeps `&Message` in and how far it moved it
+/// first: arm64 moves its base once (`ldr xT, [xB, #w]!`), x86 copies the
+/// first argument (`mov rbx, rdi`).
+fn message_base(ix: &Index<'_>, code: &[Step]) -> Option<(usize, Reg)> {
+   let message = ix.isa.arg(0)?;
+   code.iter().take(16).find_map(|step| {
+      match (step.op, step.native) {
+         (
+            _,
+            Native::Arm64(Insn::Writeback {
+               rn,
+               imm,
+               load: true,
+               ..
+            }),
+         ) => Some((usize::try_from(imm).ok()?, rn)),
+         (Op::Move { dst, src }, Native::X86(_)) if src == message => Some((0, dst)),
+         _ => None,
+      }
+   })
 }

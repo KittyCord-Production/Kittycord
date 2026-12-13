@@ -19,6 +19,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       arg_offset,
       copies,
       regs_of,
@@ -40,6 +47,8 @@ pub const ICON_CAP: usize = 0x20;
 
 /// The id of the menu's own "Copy Link" row.
 const COPY_LINK: &[u8] = b"gif-picker-copy-link";
+/// The id of the menu's "Favorite" row, which a second, copy-only menu lacks.
+const FAVORITE: &[u8] = b"gif-picker-favorite";
 /// The id of the element a picker GIF's menu hangs on.
 const RESULT_MENU: &[u8] = b"gif-result-menu";
 
@@ -117,6 +126,50 @@ fn loaded_once(ix: &Index<'_>, text: &[u8], what: &str) -> Found<(usize, usize)>
    )
 }
 
+/// The function loading Copy Link's id, and that id. Builds from 101557 also
+/// build a copy-only menu, so the picker's is the one loading Favorite's id
+/// too, or called by the one that does.
+fn builder(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let loads = ix
+      .text(COPY_LINK)
+      .into_iter()
+      .flat_map(|hit| {
+         ix.loads_of(hit..hit + 1)
+            .into_iter()
+            .filter_map(move |(site, _)| Some((hit, ix.function(site)?.start)))
+      })
+      .collect::<Vec<_>>();
+   if loads.len() <= 1 {
+      return only(loads, "GIF picker menu builder");
+   }
+   // Windows pools the ids without a NUL, where `literal` finds no start.
+   let favorites = ix
+      .text(FAVORITE)
+      .into_iter()
+      .flat_map(|hit| ix.loaders(hit..hit + 1))
+      .chain(ix.literal(FAVORITE).iter().copied())
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   // Windows x64 builds the Copy Link menu in a helper the picker's builder
+   // calls before adding Favorite.
+   let picks = |build: usize| {
+      favorites.contains(&build)
+         || ix.func(build).is_ok_and(|func| {
+            func
+               .callers()
+               .iter()
+               .any(|caller| favorites.contains(&caller.start))
+         })
+   };
+   only(
+      loads
+         .into_iter()
+         .filter(|&(_, build)| picks(build))
+         .collect(),
+      "GIF picker menu builder",
+   )
+}
+
 /// Each call's step and target.
 fn calls(steps: &[Step]) -> Vec<(usize, usize)> {
    steps
@@ -182,7 +235,7 @@ fn stores_into(steps: &[Step], regs: &[Regs], range: Range<usize>, base: isize) 
 /// handler setter it ends in.
 pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
    let [out, first, second, _] = args(ix)?;
-   let (id, build) = loaded_once(ix, COPY_LINK, "GIF picker menu builder")?;
+   let (id, build) = builder(ix)?;
    let steps = seeded_steps(ix, ix.func(build)?.flat_steps(), &[(out, 0)]);
    let regs = regs_of(ix, &steps);
    let calls = calls(&steps);
@@ -237,6 +290,9 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
           {entry:#x}+{entry_size:#x}"
       ));
    }
+   Abi::plain(&[Ptr, Ptr]).check(ix, "GIF menu build", build)?;
+   Abi::plain(&[Ptr, Ptr, Scalar, Ptr]).check(ix, "MenuItem::new", item_new)?;
+   Abi::plain(&[Ptr, Ptr, Ptr]).check(ix, "MenuItem::with_icon", with_icon)?;
    Ok(GifMenu {
       build,
       item_new,
@@ -328,6 +384,102 @@ fn push_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
    Ok((item, menu))
 }
 
+/// `GifItem`'s field offsets.
+struct Fields {
+   url:     usize,
+   src:     usize,
+   gif_src: usize,
+   width:   usize,
+   height:  usize,
+}
+
+/// `GifItem`'s fields from its serializer.
+fn serde_fields(ix: &Index<'_>) -> Found<Fields> {
+   let names: [&[u8]; 6] = [b"url", b"src", b"gif_src", b"width", b"height", b"video"];
+   let fields = serde_layout::serializer(ix, b"GifItem", &names)?.steps();
+   let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
+   let found = Fields {
+      url:     field(b"url")?,
+      src:     field(b"src")?,
+      gif_src: field(b"gif_src")?,
+      width:   field(b"width")?,
+      height:  field(b"height")?,
+   };
+   let string = serde_layout::field_serializer(ix, &fields, b"url")?;
+   if serde_layout::field_serializer(ix, &fields, b"src")? != string
+      || serde_layout::field_serializer(ix, &fields, b"gif_src")? != string
+      || !serde_layout::serializes_string(ix, string)?
+   {
+      return Err("GifItem's url, src and gif_src are not one String layout".to_owned());
+   }
+   Ok(found)
+}
+
+/// `GifItem`'s fields from what the tile render hands its menu, on builds
+/// from 101321, which dropped `GifItem`'s serde impl. `pick(out, &gif)`
+/// clones the url, tests src's text, takes `gif_src` unless it is empty, and
+/// copies width and height as one word.
+fn picked_fields(ix: &Index<'_>, render: usize, menu_name: usize) -> Found<Fields> {
+   let [_, second, _, fourth] = args(ix)?;
+   let steps = seeded_steps(ix, ix.func(render)?.flat_steps(), &[(fourth, 0)]);
+   let regs = regs_of(ix, &steps);
+   let lea = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Addr { target, .. } if target == menu_name))
+      .ok_or("GIF tile render: the menu's name load not decoded")?;
+   let pick = calls(&steps[..lea])
+      .into_iter()
+      .rev()
+      .find(|&(at, _)| arg_offset(unspilled(&steps, &regs, at, val(&regs[at], second))) == Some(0))
+      .map(|(_, callee)| callee)
+      .ok_or("GIF tile render lends the GIF to no call before its menu")?;
+
+   let steps = seeded_steps(ix, ix.func(pick)?.flat_steps(), &[(second, 0)]);
+   let regs = regs_of(ix, &steps);
+   let mut loads = Vec::new();
+   let mut lent = Vec::new();
+   for (step, regs) in steps.iter().zip(&regs) {
+      match step.op {
+         Op::Load {
+            base, offset, size, ..
+         } => loads.extend(arg_offset(val(regs, base)).map(|field| (field + offset, size))),
+         Op::Call(_) => lent.extend(arg_offset(val(regs, second)).filter(|&field| field > 0)),
+         _ => {},
+      }
+   }
+   let word = |at: isize| loads.contains(&(at, 8));
+   let mut strings = Vec::new();
+   for &(at, _) in &loads {
+      let string = at - 8;
+      if word(string + 8) && word(string + 16) && !strings.contains(&string) {
+         strings.push(string);
+      }
+   }
+   lent.retain(|field| !strings.contains(field));
+   lent.dedup();
+   let url = one("GIF menu pick's url clones", &lent)?;
+   let [src, gif_src] = <[isize; 2]>::try_from(strings)
+      .map_err(|strings| format!("GIF menu pick reads Strings at {strings:x?}"))?;
+   let in_string = |at: isize| {
+      [url, src, gif_src]
+         .iter()
+         .any(|&field| (field..field + 24).contains(&at))
+   };
+   let size = loads
+      .iter()
+      .find(|&&(at, size)| size == 8 && !in_string(at))
+      .map(|&(at, _)| at)
+      .ok_or("GIF menu pick copies no width and height")?;
+   let field = |at: isize| usize::try_from(at).map_err(|err| err.to_string());
+   Ok(Fields {
+      url:     field(url)?,
+      src:     field(src)?,
+      gif_src: field(gif_src)?,
+      width:   field(size)?,
+      height:  field(size + 4)?,
+   })
+}
+
 /// `GifItem`'s fields from its serializer, and its clone from the tile render.
 ///
 /// The render hangs the menu on each GIF. It clones the GIF into a local, then
@@ -343,52 +495,53 @@ fn push_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
 /// each caller clones it into a local and moves that into the slot it passes.
 pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
    let [out, first, _, fourth] = args(ix)?;
-   let names: [&[u8]; 6] = [b"url", b"src", b"gif_src", b"width", b"height", b"video"];
-   let fields = serde_layout::serializer(ix, b"GifItem", &names)?.steps();
-   let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
-   let (url, src, gif_src, width, height) = (
-      field(b"url")?,
-      field(b"src")?,
-      field(b"gif_src")?,
-      field(b"width")?,
-      field(b"height")?,
-   );
-   let string = serde_layout::field_serializer(ix, &fields, b"url")?;
-   if serde_layout::field_serializer(ix, &fields, b"src")? != string
-      || serde_layout::field_serializer(ix, &fields, b"gif_src")? != string
-      || !serde_layout::serializes_string(ix, string)?
-   {
-      return Err("GifItem's url, src and gif_src are not one String layout".to_owned());
-   }
-
    let (menu_name, render) = loaded_once(ix, RESULT_MENU, "GIF tile render")?;
-   let steps = seeded_steps(ix, ix.func(render)?.flat_steps(), &[(fourth, 0)]);
-   let regs = regs_of(ix, &steps);
-   let lea = steps
-      .iter()
-      .position(|step| matches!(step.op, Op::Addr { target, .. } if target == menu_name))
-      .ok_or("GIF tile render: the menu's name load not decoded")?;
-   let url_clone = steps[..lea]
-      .iter()
-      .rposition(flow::calls)
-      .ok_or("GIF tile render: no url clone before the menu")?;
-   let url_val = unspilled(&steps, &regs, url_clone, val(&regs[url_clone], first));
-   let url_offset = isize::try_from(url).map_err(|err| err.to_string())?;
-   let clone = if arg_offset(url_val) == Some(url_offset) {
-      borrowed_clone(ix, render, |clone| copies_size(ix, clone, width, height))?
+   let serde = serde_fields(ix);
+   let from_serde = serde.is_ok();
+   let Fields {
+      url,
+      src,
+      gif_src,
+      width,
+      height,
+   } = match serde {
+      Ok(fields) => fields,
+      Err(err) => {
+         picked_fields(ix, render, menu_name).map_err(|picked| format!("{err}; {picked}"))?
+      },
+   };
+   let is_clone = |clone| copies_size(ix, clone, width, height);
+   let clone = if from_serde {
+      let steps = seeded_steps(ix, ix.func(render)?.flat_steps(), &[(fourth, 0)]);
+      let regs = regs_of(ix, &steps);
+      let lea = steps
+         .iter()
+         .position(|step| matches!(step.op, Op::Addr { target, .. } if target == menu_name))
+         .ok_or("GIF tile render: the menu's name load not decoded")?;
+      let url_clone = steps[..lea]
+         .iter()
+         .rposition(flow::calls)
+         .ok_or("GIF tile render: no url clone before the menu")?;
+      let url_val = unspilled(&steps, &regs, url_clone, val(&regs[url_clone], first));
+      let url_offset = isize::try_from(url).map_err(|err| err.to_string())?;
+      if arg_offset(url_val) == Some(url_offset) {
+         borrowed_clone(ix, render, is_clone)?
+      } else {
+         let url_at = slot(url_val)
+            .filter(|&at| arg_offset(Val::Stack(at)).is_none())
+            .ok_or("GIF tile render: the url is not a local")?;
+         let gif = url_at - url_offset;
+         calls(&steps[..url_clone])
+            .into_iter()
+            .find(|&(at, _)| slot(val(&regs[at], out)) == Some(gif))
+            .map(|(_, callee)| callee)
+            .ok_or("GIF tile render: no GifItem clone")?
+      }
    } else {
-      let url_at = slot(url_val)
-         .filter(|&at| arg_offset(Val::Stack(at)).is_none())
-         .ok_or("GIF tile render: the url is not a local")?;
-      let gif = url_at - url_offset;
-      calls(&steps[..url_clone])
-         .into_iter()
-         .find(|&(at, _)| slot(val(&regs[at], out)) == Some(gif))
-         .map(|(_, callee)| callee)
-         .ok_or("GIF tile render: no GifItem clone")?
+      borrowed_clone(ix, render, is_clone)?
    };
 
-   if !copies_size(ix, clone, width, height)? {
+   if !is_clone(clone)? {
       return Err(format!(
          "GifItem clone {clone:#x} does not copy width and height"
       ));
@@ -465,14 +618,26 @@ fn borrowed_clone(
       // The local the GIF was cloned into: the lent slot, or the source of a
       // copy into it.
       let mut cloned = vec![lent];
-      for copy in copies(ix, &steps[..call], &regs[..call]) {
-         if slot(copy.dest) == Some(lent) {
-            cloned.extend(slot(copy.src));
-         }
+      let copied = copies(ix, &steps[..call], &regs[..call]);
+      while let Some(src) = copied.iter().find_map(|copy| {
+         slot(copy.src).filter(|src| {
+            slot(copy.dest).is_some_and(|dest| cloned.contains(&dest)) && !cloned.contains(src)
+         })
+      }) {
+         cloned.push(src);
       }
       for (at, callee) in calls(&steps[..call]).into_iter().rev() {
-         if slot(val(&regs[at], out)).is_some_and(|at| cloned.contains(&at)) && is_clone(callee)? {
-            found.push(callee);
+         if !slot(val(&regs[at], out)).is_some_and(|at| cloned.contains(&at)) {
+            continue;
+         }
+         // From 101321 some callers clone through `Option<&GifItem>::cloned`.
+         let inner = ix.func(callee).map_or_else(|_| Vec::new(), |func| func.calls());
+         if let Some(clone) = std::iter::once(callee)
+            .chain(inner)
+            .map(|candidate| is_clone(candidate).map(|yes| yes.then_some(candidate)))
+            .find_map(Result::transpose)
+         {
+            found.push(clone?);
             break;
          }
       }

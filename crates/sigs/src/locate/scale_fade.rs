@@ -169,7 +169,9 @@ pub fn scale_fade(ix: &Index<'_>) -> Found<ScaleFade> {
    }
 
    let fields = base..base + size;
-   let window = &steps[anchor_at.saturating_sub(6)..call_at];
+   // Windows arm64 2.0.101557 sets the name's length 20 instructions ahead
+   // of the load.
+   let window = &steps[anchor_at.saturating_sub(24)..call_at];
    Ok(ScaleFade {
       into_any: into_any.start,
       caller_loc,

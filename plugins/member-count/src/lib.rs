@@ -5,7 +5,6 @@ use std::{
 
 use sunbird::plugin::{
    discord::get,
-   discord_write::command,
    host::{
       defer,
       now,
@@ -14,6 +13,10 @@ use sunbird::plugin::{
    log::{
       Level,
       write,
+   },
+   stores::{
+      Cell,
+      sql,
    },
    ui::{
       Decorator,
@@ -24,7 +27,11 @@ use sunbird::plugin::{
       decorate,
    },
 };
-use sunbird_sdk::Decoration;
+use sunbird_sdk::{
+   Decoration,
+   USER_SETTINGS,
+   UserSettings,
+};
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
@@ -154,17 +161,20 @@ fn tooltip_row(guild: u64) -> Option<Rendered> {
    Some(Rendered { pieces, tint: None })
 }
 
-/// Discord's language, for the thousands separator. The client is up once a
-/// tooltip opens, not yet when the plugin loads.
+/// The account's language, for the thousands separator.
 async fn localize() {
-   let language = command("get_locale".to_owned(), "{}".to_owned())
-      .await
-      .ok()
-      .and_then(|answer| Value::parse(&answer))
-      .and_then(|answer| answer.get("locale"))
-      .and_then(|value| value.text())
+   let settings = sql(USER_SETTINGS.to_owned(), Vec::new()).await.ok();
+   let locale = settings
+      .as_ref()
+      .and_then(|rows| rows.rows.first()?.first())
+      .and_then(|cell| {
+         match cell {
+            Cell::Blob(proto) => UserSettings::new(proto).locale(),
+            _ => None,
+         }
+      })
       .unwrap_or_default();
-   let language = language.split('-').next().unwrap_or("");
+   let language = locale.split('-').next().unwrap_or("");
    let separator = SEPARATORS
       .iter()
       .find(|(key, _)| *key == language)
@@ -222,9 +232,9 @@ struct MemberCount;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write],
+   grants: [discord_read, gateway],
    description: "Shows how many members a server has, and how many are online, in its tooltip in the server list",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "acasamit",
    tags: Hook,
 )]

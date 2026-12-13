@@ -1,8 +1,6 @@
 //! Spotify behaviors `phoenix.spotify` turns off, each a one-instruction
 //! rewrite of `libdiscord/crates/ops-spotify` and the presence builder.
 
-use phoenix_hook::pattern::Pattern;
-
 use crate::{
    Found,
    index::{
@@ -11,6 +9,7 @@ use crate::{
       Isa,
       Op,
       Reg,
+      Step,
    },
    locate::CodePatch,
 };
@@ -47,9 +46,10 @@ pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
          .iter()
          .position(|step| step.at == site)
          .ok_or_else(|| format!("spotify auto pause call {site:#x} does not decode"))?;
-      let Some(Op::Offset { reg, base, offset }) = at.checked_sub(1).map(|lend| steps[lend].op)
-      else {
-         return Err(format!("spotify auto pause call {site:#x} passes no local's address"));
+      let (reg, base, offset) = match at.checked_sub(1).map(|lend| steps[lend].op) {
+         Some(Op::Offset { reg, base, offset }) => (reg, base, offset),
+         Some(Op::Move { dst, src }) if src == ix.isa.sp() => (dst, src, 0),
+         _ => return Err(format!("spotify auto pause call {site:#x} passes no local's address")),
       };
       let kept = steps[at + 1..]
          .iter()
@@ -68,11 +68,13 @@ pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
 }
 
 const fn takes_slot(op: Op, base: Reg, offset: isize) -> bool {
-   matches!(
-      op,
-      Op::Offset { base: b, offset: o, .. } | Op::Load { base: b, offset: o, .. }
-         if b == base && o == offset
-   )
+   match op {
+      Op::Offset { base: b, offset: o, .. } | Op::Load { base: b, offset: o, .. } => {
+         b == base && o == offset
+      },
+      Op::Move { src, .. } => src == base && offset == 0,
+      _ => false,
+   }
 }
 
 /// Whether `op` calls an arm64 outlined stub (a few frameless instructions
@@ -115,181 +117,157 @@ fn outlined_takes(ix: &Index<'_>, op: Op, base: Reg, offset: isize) -> bool {
 ///
 /// Either way the flag becomes `shown` alone and presence keeps its `since`.
 pub fn idle_activity(ix: &Index<'_>) -> Found<CodePatch> {
-   let state = arg_after_return_slot(ix.isa, 0).ok_or("no state argument register")?;
-   let shown = arg_after_return_slot(ix.isa, 4);
-   let candidates = match ix.isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { win64 } => {
-         ix.image
-            .scan(Pattern::new("?? 85 ?? 0F 94 ??"))
-            .into_iter()
-            .filter(|&site| x86::tests_since_and_shown(ix, site, win64, shown))
-            .map(|site| (site, site + 1))
-            .collect::<Vec<_>>()
-      },
-      Isa::Aarch64 => {
-         let shown = shown.ok_or("no fifth argument register")?;
-         let mut sites = ix
-            .image
-            .scan(Pattern::new("?? ?? 00 F1 ?? 13 ?? 1A ?? ?? ?? 39"))
-            .into_iter()
-            .filter(|&site| arm64::tests_since_and_shown(ix, site, shown))
-            .map(|site| (site, site + 4))
-            .collect::<Vec<_>>();
-         // ELF builds schedule other instructions between the three, and an
-         // unscheduled test matches both searches.
-         if ix.image.function_starts.is_none() {
-            sites.extend(arm64::scheduled_since_and_shown(ix, shown));
-            sites.sort_unstable();
-            sites.dedup();
+   let state = ix.isa.slot_arg(0).ok_or("no state argument register")?;
+   let shown = ix.isa.slot_arg(4);
+   let mut sites = Vec::new();
+   for start in presence_builders(ix) {
+      let Ok(func) = ix.func(start) else {
+         continue;
+      };
+      let steps = func.steps();
+      for at in 0..steps.len() {
+         let patch = match ix.isa {
+            #[cfg(desktop_locators)]
+            Isa::X86_64 { win64 } => x86::idle_patch(ix, &steps[at..], start, win64, shown),
+            Isa::Aarch64 => {
+               arm64::idle_patch(ix, &steps[at..], shown.ok_or("no fifth argument register")?)
+            },
+            Isa::Thumb2 => return Err(NO_THUMB.into()),
+         };
+         if let Some(patch) = patch
+            && reads_idle_state(&steps[..at], state)
+         {
+            sites.push(patch);
          }
-         sites
-      },
+      }
+   }
+   let (at, word) = crate::one("spotify idle flag", &sites)?;
+   let length = match ix.isa {
+      #[cfg(desktop_locators)]
+      Isa::X86_64 { .. } => 1,
+      Isa::Aarch64 => 4,
       Isa::Thumb2 => return Err(NO_THUMB.into()),
    };
-   let sites = candidates
+   CodePatch::at(ix, at, &word.to_le_bytes()[..length])
+}
+
+fn presence_builders(ix: &Index<'_>) -> Vec<usize> {
+   let presence = ix.source("ops/presence.rs");
+   let mut parents = presence.iter().flat_map(Func::calls).collect::<Vec<_>>();
+   parents.sort_unstable();
+   parents.dedup();
+
+   // On x86 the presence ops reach the builder's caller through short argument
+   // shuffles.
+   #[cfg(desktop_locators)]
+   if matches!(ix.isa, Isa::X86_64 { .. }) {
+      parents = parents
+         .into_iter()
+         .filter_map(|start| ix.func(start).ok())
+         .filter(|func| func.end - func.start <= 64)
+         .flat_map(|func| func.calls())
+         .collect();
+   }
+
+   let mut builders = parents
       .into_iter()
-      .filter(|&(site, _)| {
-         ix.function(site)
-            .is_some_and(|func| reads_idle_state(&func, site, state))
-      })
+      .filter_map(|start| ix.func(start).ok())
+      .flat_map(|func| func.calls())
       .collect::<Vec<_>>();
-   // The test and the instruction patched: the `test` byte on x86-64, the
-   // `csel` on arm64.
-   let (_, patch_at) = crate::one("spotify idle flag", &sites)?;
-   match ix.isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => CodePatch::at(ix, patch_at, &[0x39]),
-      Isa::Thumb2 => Err(NO_THUMB.into()),
-      Isa::Aarch64 => {
-         let csel = ix
-            .image
-            .read_u32(patch_at)
-            .ok_or_else(|| format!("{patch_at:#x} is unmapped"))?;
-         CodePatch::at(ix, patch_at, &arm64::mov_from_shown(csel).to_le_bytes())
-      },
-   }
+   builders.sort_unstable();
+   builders.dedup();
+   builders
 }
 
-/// Integer argument `index` of a function returning through a hidden slot,
-/// which x86-64 passes first and arm64 in `x8`.
-const fn arg_after_return_slot(isa: Isa, index: usize) -> Option<Reg> {
-   match isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => isa.arg(index + 1),
-      Isa::Aarch64 | Isa::Thumb2 => isa.arg(index),
-   }
-}
-
-/// Whether `func` reads the state's `idle` tag (a byte on x86-64, a word on
-/// arm64) and loads its `idle_since` before `site`.
-fn reads_idle_state(func: &Func<'_>, site: usize, state: Reg) -> bool {
+/// Whether the builder reads the state's `idle` tag (a byte on x86-64, a word
+/// on arm64) and loads its `idle_since` before the test.
+fn reads_idle_state(before: &[Step], state: Reg) -> bool {
    const IDLE: isize = 0;
    const SINCE: isize = 8;
-   let steps = func.steps();
-   let before = steps.iter().take_while(|step| step.at < site);
-   let reads_idle = before.clone().any(|step| {
+   let reads_idle = before.iter().any(|step| {
       matches!(
          step.op,
          Op::CmpMem { base, offset: IDLE, size: 1 | 4, value: 0 }
             | Op::Load { base, offset: IDLE, size: 1 | 4, .. } if base == state
       )
    });
-   let loads_since = before.clone().any(|step| {
-      matches!(step.op, Op::Load { base, offset: SINCE, size: 8, .. } if base == state)
-   });
+   let loads_since = before.iter().any(
+      |step| matches!(step.op, Op::Load { base, offset: SINCE, size: 8, .. } if base == state),
+   );
    reads_idle && loads_since
 }
 
 mod arm64 {
+   use phoenix_hook::arm64::Insn;
+
    use crate::index::{
       Index,
+      Native,
       Op,
       Reg,
+      Step,
       Value,
-      op,
+      op::Cond,
    };
 
-   const CSEL_W: u32 = 0x1A80_0000;
-   const NE: u32 = 1;
-   const ZR: u32 = 31;
-
-   const fn field(word: u32, at: u32) -> u32 {
-      (word >> at) & 0x1F
-   }
-
-   /// `cmp xS, #0; csel wD, wzr, w(shown), ne; strb wD, [sp, #n]`.
-   pub(super) fn tests_since_and_shown(ix: &Index<'_>, site: usize, shown: Reg) -> bool {
-      if !site.is_multiple_of(4) {
-         return false;
+   pub(super) fn idle_patch(ix: &Index<'_>, steps: &[Step], shown: Reg) -> Option<(usize, u32)> {
+      const ZR: Reg = 31;
+      let (cmp, rest) = steps.split_first()?;
+      if !matches!(cmp.native, Native::Arm64(Insn::CmpImm { rn, imm: 0, wide: true }) if rn != ZR) {
+         return None;
       }
-      let [Some(cmp), Some(csel), Some(strb)] = [0, 4, 8].map(|off| ix.image.read_u32(site + off))
+      // ELF builds schedule other instructions between the three.
+      let scheduled = ix.image.function_starts.is_none();
+      let gap = scheduled
+         && matches!(
+            rest.first()?.op,
+            Op::Load { .. }
+               | Op::Store { .. }
+               | Op::LoadPair { .. }
+               | Op::StorePair { .. }
+               | Op::VecLoad { .. }
+               | Op::VecStore { .. }
+               | Op::VecLoadPair { .. }
+               | Op::VecStorePair { .. }
+               | Op::LoadIndexed { .. }
+         );
+      let (select, after) = rest[usize::from(gap)..].split_first()?;
+      let Op::Select {
+         dst: flag,
+         cond: Cond::Ne,
+         if_true: ZR,
+         if_false,
+         increment: false,
+         size: 4,
+      } = select.op
       else {
-         return false;
+         return None;
       };
-      let flag = field(csel, 0);
-      let csel_shown = CSEL_W | u32::from(shown) << 16 | NE << 12 | ZR << 5;
-      cmp & 0xFFFF_FC1F == 0xF100_001F
-         && field(cmp, 5) != ZR
-         && csel & !0x1F == csel_shown
-         && strb & 0xFFC0_03E0 == 0x3900_03E0
-         && field(strb, 0) == flag
-   }
 
-   /// [`tests_since_and_shown`] as ELF builds schedule it: each `csel wD,
-   /// wzr, w(shown), ne` with its `cmp xS, #0` up to two instructions before
-   /// (only loads and stores, which set no flags, between) and its `strb wD,
-   /// [sp, #n]` up to eight after, with nothing between writing `wD` or
-   /// leaving the block. Gives `(cmp, csel)` addresses.
-   pub(super) fn scheduled_since_and_shown(ix: &Index<'_>, shown: Reg) -> Vec<(usize, usize)> {
-      let csel_shown = CSEL_W | u32::from(shown) << 16 | NE << 12 | ZR << 5;
-      // The destination is in the low byte, so match the other three.
-      let csel = csel_shown.to_le_bytes();
-      let is_cmp = |word: u32| word & 0xFFFF_FC1F == 0xF100_001F && field(word, 5) != ZR;
-      // Loads and stores (op0 `x1x0`) leave the flags alone.
-      let keeps_flags = |word: u32| (word >> 25) & 0b0101 == 0b0100;
-      ix.image
-         .find_bytes(&csel[1..])
-         .into_iter()
-         .filter_map(|high| high.checked_sub(1))
-         .filter(|at| at.is_multiple_of(4) && ix.image.is_code(*at))
-         .filter_map(|at| {
-            let word = ix.image.read_u32(at)?;
-            if word & !0x1F != csel_shown {
-               return None;
-            }
-            let flag = Reg::try_from(field(word, 0)).ok()?;
-            let cmp = (1..=2).find_map(|back| {
-               let before = at.checked_sub(back * 4)?;
-               let between =
-                  (1..back).all(|gap| ix.image.read_u32(at - gap * 4).is_some_and(keeps_flags));
-               (between && ix.image.read_u32(before).is_some_and(is_cmp)).then_some(before)
-            })?;
-            let sp = ix.isa.sp();
-            let after = op::decode(ix.image, ix.isa, at + 4, at + 4 + 8 * 4);
-            let stores = after.iter().find_map(|step| {
-               match step.op {
-                  Op::Store {
-                     value: Value::Reg(value),
-                     base,
-                     size: 1,
-                     ..
-                  } if value == flag && base == sp => Some(true),
-                  Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret => Some(false),
-                  _ if step.writes & (1 << flag) != 0 => Some(false),
-                  _ => None,
-               }
-            });
-            (stores == Some(true)).then_some((cmp, at))
-         })
-         .collect()
-   }
-
-   /// `mov wD, w(shown)` (`orr wD, wzr, w(shown)`) for `csel wD, wzr, w(shown),
-   /// ne`.
-   pub(super) const fn mov_from_shown(csel: u32) -> u32 {
-      const ORR_W_ZR: u32 = 0x2A00_03E0;
-      ORR_W_ZR | (csel & (0x1F << 16)) | (csel & 0x1F)
+      if if_false != shown {
+         return None;
+      }
+      for step in after.iter().take(if scheduled { 8 } else { 1 }) {
+         if let Op::Store {
+            value: Value::Reg(value),
+            base,
+            size: 1,
+            ..
+         } = step.op
+            && base == ix.isa.sp()
+            && value == flag
+            && (scheduled || matches!(step.native, Native::Arm64(Insn::Store { .. })))
+         {
+            let mov = 0x2A00_03E0 | u32::from(shown) << 16 | u32::from(flag);
+            return Some((select.at, mov));
+         }
+         if matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret)
+            || step.writes & (1 << flag) != 0
+         {
+            break;
+         }
+      }
+      None
    }
 }
 
@@ -306,7 +284,11 @@ mod x86 {
 
    use crate::index::{
       Index,
+      Op,
       Reg,
+      Step,
+      Value,
+      op::{Cond, LogicOp},
    };
 
    // Above the return address, the 32-byte shadow space and the fifth argument.
@@ -320,45 +302,46 @@ mod x86 {
       insns.iter().all(|insn| !insn.is_invalid()).then_some(insns)
    }
 
-   /// `test r64, r64` on one register, `sete r8`, `and r8, shown`, where
-   /// `shown` is the register the ABI names or, on Win64, the stack slot of
-   /// the sixth argument.
-   pub(super) fn tests_since_and_shown(
+   pub(super) fn idle_patch(
       ix: &Index<'_>,
-      site: usize,
+      steps: &[Step],
+      start: usize,
       win64: bool,
       shown: Option<Reg>,
-   ) -> bool {
-      let Some([test, set, and]) = decode::<3>(ix, site) else {
-         return false;
+   ) -> Option<(usize, u32)> {
+      let [test, set, and, ..] = steps else {
+         return None;
       };
-      let since = test.op0_register();
-      let flag = set.op0_register();
-      let shape = test.mnemonic() == Mnemonic::Test
-         && since.is_gpr64()
-         && test.op1_kind() == OpKind::Register
-         && test.op1_register() == since
-         && set.mnemonic() == Mnemonic::Sete
-         && flag.is_gpr8()
-         && and.mnemonic() == Mnemonic::And
-         && and.op0_kind() == OpKind::Register
-         && and.op0_register() == flag;
-      if !shape {
-         return false;
+
+      let Op::Test { lhs, rhs: Value::Reg(rhs), size: 8 } = test.op else {
+         return None;
+      };
+
+      let Op::SetCond { dst: flag, cond: Cond::Eq, size: 1 } = set.op else {
+         return None;
+      };
+
+      if lhs != rhs || test.len != 3 || set.len != 3 {
+         return None;
       }
-      if win64 {
-         and.op1_kind() == OpKind::Memory
-            && and.memory_base() == Register::RSP
-            && and.memory_index() == Register::None
-            && ix.function(site).is_some_and(|func| {
-               frame_below_return(ix, func.start)
-                  .is_some_and(|frame| and.memory_displacement64() == frame + WIN64_SIXTH)
-            })
+
+      let valid = if win64 {
+         let Op::LogicMem { op: LogicOp::And, dst, base, offset, size: 1 } = and.op else {
+            return None;
+         };
+         dst == flag
+            && base == ix.isa.sp()
+            && u64::try_from(offset).ok()?
+               == frame_below_return(ix, start)?.checked_add(WIN64_SIXTH)?
       } else {
-         and.op1_kind() == OpKind::Register
-            && and.op1_register().is_gpr8()
-            && u8::try_from(and.op1_register().full_register().number()).ok() == shown
-      }
+         let Op::Logic { op: LogicOp::And, dst, lhs: input, src: Value::Reg(src), size: 1 } = and.op
+         else {
+            return None;
+         };
+
+         dst == flag && input == flag && Some(src) == shown
+      };
+      valid.then_some((test.at + 1, 0x39))
    }
 
    fn frame_below_return(ix: &Index<'_>, start: usize) -> Option<u64> {

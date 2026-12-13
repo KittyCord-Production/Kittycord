@@ -60,6 +60,7 @@ names! {
       ReadySupplemental = "READY_SUPPLEMENTAL",
       UserUpdate = "USER_UPDATE",
       UserSettingsProtoUpdate = "USER_SETTINGS_PROTO_UPDATE",
+      PresenceUpdate = "PRESENCE_UPDATE",
       MessageCreate = "MESSAGE_CREATE",
       MessageUpdate = "MESSAGE_UPDATE",
       MessageDelete = "MESSAGE_DELETE",
@@ -259,4 +260,92 @@ names! {
       ServerTooltip = "server-tooltip",
       DmHeader = "dm-header",
    }
+}
+
+/// The query that reads the account's settings out of the cache, for
+/// [`UserSettings`].
+pub const USER_SETTINGS: &str = "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'";
+
+/// The account's `PreloadedUserSettings` protobuf, as the cache keeps it.
+/// A field the protobuf leaves out reads as `None`.
+pub struct UserSettings<'a>(&'a [u8]);
+
+impl<'a> UserSettings<'a> {
+   #[must_use]
+   pub const fn new(proto: &'a [u8]) -> Self {
+      Self(proto)
+   }
+
+   /// `localization.locale`, like `en-US`.
+   #[must_use]
+   pub fn locale(&self) -> Option<&'a str> {
+      let value = message(self.0, 12).and_then(|localization| message(localization, 1))?;
+      str::from_utf8(message(value, 1)?).ok()
+   }
+
+   /// `status.show_current_game`, which Discord takes as on when unset.
+   #[must_use]
+   pub fn shows_current_game(&self) -> Option<bool> {
+      let value = message(self.0, 11).and_then(|status| message(status, 3))?;
+      Some(
+         fields(value)
+            .any(|(number, field)| number == 1 && matches!(field, Field::Varint(on) if on != 0)),
+      )
+   }
+}
+
+enum Field<'a> {
+   Varint(u64),
+   Bytes(&'a [u8]),
+   Fixed,
+}
+
+/// The last length-delimited field `number` of `proto`, the one a reader
+/// keeps.
+fn message(proto: &[u8], number: u64) -> Option<&[u8]> {
+   fields(proto)
+      .filter_map(|(at, field)| {
+         match field {
+            Field::Bytes(bytes) if at == number => Some(bytes),
+            _ => None,
+         }
+      })
+      .last()
+}
+
+/// Each field of `proto` in order, stopping at the first that does not
+/// decode.
+fn fields(mut proto: &[u8]) -> impl Iterator<Item = (u64, Field<'_>)> {
+   std::iter::from_fn(move || {
+      let key = varint(&mut proto)?;
+      let field = match key & 7 {
+         0 => Field::Varint(varint(&mut proto)?),
+         1 | 5 => {
+            let width = if key & 7 == 1 { 8 } else { 4 };
+            proto = proto.get(width..)?;
+            Field::Fixed
+         },
+         2 => {
+            let len = usize::try_from(varint(&mut proto)?).ok()?;
+            let (bytes, rest) = proto.split_at_checked(len)?;
+            proto = rest;
+            Field::Bytes(bytes)
+         },
+         _ => return None,
+      };
+      Some((key >> 3, field))
+   })
+}
+
+fn varint(proto: &mut &[u8]) -> Option<u64> {
+   let mut value = 0u64;
+   for shift in (0..64).step_by(7) {
+      let (&byte, rest) = proto.split_first()?;
+      *proto = rest;
+      value |= u64::from(byte & 0x7F) << shift;
+      if byte < 0x80 {
+         return Some(value);
+      }
+   }
+   None
 }

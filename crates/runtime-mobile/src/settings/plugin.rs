@@ -141,6 +141,8 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
                *danger,
             ));
          },
+         // The runtime lists no shortcuts on phones.
+         Control::Shortcut { .. } => {},
          Control::Text(current) => fields.push(field(current, InputKind::Text)),
          Control::Secret(current) => fields.push(field(current, InputKind::Secret)),
          Control::Number(number) => fields.push(field(&number.to_string(), InputKind::Number)),

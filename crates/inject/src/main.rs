@@ -23,12 +23,20 @@
 //! executable). Installing saves it in `discord.txt`, which later starts
 //! follow. Without one saved, the launcher looks for Phoenix installs under
 //! `%LOCALAPPDATA%` and asks which to use when it finds several.
+//!
+//! When it finds none, it offers to install Discord Phoenix into
+//! `%LOCALAPPDATA%\DiscordPhoenix\app`, the official installer's folder: the
+//! build the channel's `discord.json` pins, or the newest on one of Discord's
+//! channels. `--install-discord` offers the same and replaces the Discord
+//! there, keeping its data, then exits without starting it.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)] mod channel;
 #[cfg(windows)] mod discord;
+#[cfg(windows)] mod distro;
 #[cfg(windows)] mod http;
+#[cfg(windows)] mod install;
 #[cfg(any(windows, test))] mod loaders;
 #[cfg(windows)] mod shortcuts;
 #[cfg(any(windows, test))] mod version_info;
@@ -68,6 +76,10 @@ mod windows {
       },
       process::Command,
       ptr,
+      sync::atomic::{
+         AtomicBool,
+         Ordering,
+      },
       thread,
       time::Duration,
    };
@@ -171,6 +183,7 @@ mod windows {
    #[link(name = "user32")]
    unsafe extern "system" {
       fn MessageBoxW(window: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
+      fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
    }
 
    /// Where the site serves `version.json` and the loaders. `SUNBIRD_SITE`
@@ -543,14 +556,16 @@ mod windows {
    /// The folder holding Discord's executable: `--discord`'s, saved when this
    /// run installs Sunbird, else `SUNBIRD_DISCORD`'s, else the saved one
    /// unless this run installs, else the only Phoenix install found or the
-   /// one the user picks, which is saved. `None` when the user closed the
+   /// one the user picks, which is saved. With none found, the one the user
+   /// installs from the `wanted` channel's pins. `None` when the user closed a
    /// picker.
    fn discord_app(
       local: &Path,
       home: &Path,
       asked: Option<PathBuf>,
       installing: bool,
-   ) -> Option<PathBuf> {
+      wanted: Option<Channel>,
+   ) -> misstep::Result<Option<PathBuf>> {
       let var = env::var_os(DISCORD_VAR)
          .filter(|dir| !dir.is_empty())
          .map(PathBuf::from);
@@ -567,9 +582,23 @@ mod windows {
       } else {
          let mut found = crate::discord::installs(local);
          let picked = match found.len() {
-            0 => return Some(default_app(local)),
+            0 => {
+               let app = default_app(local);
+               // Never over a Discord already there.
+               let missing = crate::discord::client(&app).is_none();
+               if missing && install_discord(local, home, channel(local, &app, wanted)?)?.is_none()
+               {
+                  return Ok(None);
+               }
+               return Ok(Some(app));
+            },
             1 => 0,
-            _ => pick(&found, &default_app(local))?,
+            _ => {
+               let Some(picked) = pick(&found, &default_app(local)) else {
+                  return Ok(None);
+               };
+               picked
+            },
          };
          let app = found.swap_remove(picked);
          save_app(home, &app);
@@ -579,7 +608,7 @@ mod windows {
       // Discord's updater added a build starts the newest.
       // SAFETY: the launcher is single-threaded.
       unsafe { env::set_var(DISCORD_VAR, crate::discord::saved_path(&app)) };
-      Some(app)
+      Ok(Some(app))
    }
 
    /// `TASKDIALOG_BUTTON`, which `commctrl.h` packs to 1 byte.
@@ -613,9 +642,58 @@ mod windows {
       collapsed_control: *const u16,
       footer_icon:       *const u16,
       footer:            *const u16,
-      callback:          *const c_void,
+      callback:          Option<TaskCallback>,
       callback_data:     isize,
       width:             u32,
+   }
+
+   type TaskDialog =
+      unsafe extern "system" fn(*const TaskConfig, *mut i32, *mut i32, *mut i32) -> i32;
+   type TaskCallback = unsafe extern "system" fn(Handle, u32, usize, isize, isize) -> i32;
+
+   /// Common Controls 6's `TaskDialogIndirect`, which the launcher's manifest
+   /// asks for.
+   fn task_dialog() -> Option<TaskDialog> {
+      // SAFETY: a NUL-terminated name.
+      let comctl = unsafe { LoadLibraryW(wide("comctl32.dll").as_ptr()) };
+      if comctl.is_null() {
+         return None;
+      }
+      // SAFETY: a loaded module and a NUL-terminated name.
+      let show = unsafe { GetProcAddress(comctl, c"TaskDialogIndirect".as_ptr().cast()) };
+      // SAFETY: `TaskDialogIndirect`'s signature in `commctrl.h`.
+      (!show.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, TaskDialog>(show) })
+   }
+
+   /// A task dialog showing `title`, `instruction` and `content`, which must
+   /// outlive it, and nothing else.
+   fn task_config(title: &[u16], instruction: &[u16], content: &[u16]) -> TaskConfig {
+      TaskConfig {
+         size:              size_of::<TaskConfig>().try_into().unwrap_or(u32::MAX),
+         parent:            ptr::null_mut(),
+         instance:          ptr::null_mut(),
+         flags:             0,
+         common_buttons:    0,
+         title:             title.as_ptr(),
+         icon:              ptr::null(),
+         instruction:       instruction.as_ptr(),
+         content:           content.as_ptr(),
+         button_count:      0,
+         buttons:           ptr::null(),
+         default_button:    0,
+         radio_count:       0,
+         radios:            ptr::null(),
+         default_radio:     0,
+         verification:      ptr::null(),
+         expanded:          ptr::null(),
+         expanded_control:  ptr::null(),
+         collapsed_control: ptr::null(),
+         footer_icon:       ptr::null(),
+         footer:            ptr::null(),
+         callback:          None,
+         callback_data:     0,
+         width:             0,
+      }
    }
 
    /// Asks which of several Discord installs to start, by index. `None` when
@@ -631,7 +709,13 @@ mod windows {
             format!("Discord {version}\n{}", app.display())
          })
          .collect();
-      match command_links(&labels) {
+      let picked = command_links(
+         "Which Discord should Kittycord start?",
+         "Kittycord found more than one Discord Phoenix install and starts the one you pick from \
+          now on. Run the Kittycord installer again to switch.",
+         &labels,
+      );
+      match picked {
          Choice::Picked(index) => Some(index),
          Choice::Declined => None,
          Choice::NoDialog => {
@@ -654,62 +738,30 @@ mod windows {
       NoDialog,
    }
 
-   /// A task dialog with one command link per label and Cancel.
-   fn command_links(labels: &[String]) -> Choice {
-      type Show = unsafe extern "system" fn(*const TaskConfig, *mut i32, *mut i32, *mut i32) -> i32;
+   /// A task dialog with one command link per label, the first the default,
+   /// and Cancel.
+   fn command_links(instruction: &str, content: &str, labels: &[String]) -> Choice {
       /// The first button's id; Cancel is 2.
       const FIRST: i32 = 100;
-      // SAFETY: a NUL-terminated name.
-      let comctl = unsafe { LoadLibraryW(wide("comctl32.dll").as_ptr()) };
-      if comctl.is_null() {
+      let Some(show) = task_dialog() else {
          return Choice::NoDialog;
-      }
-      // SAFETY: a loaded module and a NUL-terminated name.
-      let show = unsafe { GetProcAddress(comctl, c"TaskDialogIndirect".as_ptr().cast()) };
-      if show.is_null() {
-         return Choice::NoDialog;
-      }
-      // SAFETY: `TaskDialogIndirect`'s signature in `commctrl.h`.
-      let show: Show = unsafe { std::mem::transmute(show) };
+      };
       let texts: Vec<Vec<u16>> = labels.iter().map(wide).collect();
       let buttons: Vec<TaskButton> = texts
          .iter()
          .zip(FIRST..)
          .map(|(text, id)| TaskButton { id, text: text.as_ptr() })
          .collect();
-      let title = wide("Kittycord");
-      let instruction = wide("Which Discord should Kittycord start?");
-      let content = wide(
-         "Kittycord found more than one Discord Phoenix install and starts the one you pick from \
-          now on. Run the Kittycord installer again to switch.",
-      );
+      let (title, instruction, content) = (wide("Kittycord"), wide(instruction), wide(content));
       let config = TaskConfig {
-         size: size_of::<TaskConfig>().try_into().unwrap_or(u32::MAX),
-         parent: ptr::null_mut(),
-         instance: ptr::null_mut(),
          // `TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS`.
          flags: 0x18,
          // `TDCBF_CANCEL_BUTTON`.
          common_buttons: 0x8,
-         title: title.as_ptr(),
-         icon: ptr::null(),
-         instruction: instruction.as_ptr(),
-         content: content.as_ptr(),
          button_count: buttons.len().try_into().unwrap_or(0),
          buttons: buttons.as_ptr(),
          default_button: FIRST,
-         radio_count: 0,
-         radios: ptr::null(),
-         default_radio: 0,
-         verification: ptr::null(),
-         expanded: ptr::null(),
-         expanded_control: ptr::null(),
-         collapsed_control: ptr::null(),
-         footer_icon: ptr::null(),
-         footer: ptr::null(),
-         callback: ptr::null(),
-         callback_data: 0,
-         width: 0,
+         ..task_config(&title, &instruction, &content)
       };
       let mut chosen = 0;
       // SAFETY: the config's strings and buttons outlive the call, and the
@@ -723,6 +775,133 @@ mod windows {
          .ok()
          .filter(|&index| index < labels.len())
          .map_or(Choice::Declined, Choice::Picked)
+   }
+
+   /// What the progress dialog's callback reads.
+   struct Watch<'a> {
+      progress: &'a crate::install::Progress,
+      finished: &'a AtomicBool,
+      /// Set when the callback closed the dialog because the work finished.
+      closed:   AtomicBool,
+   }
+
+   /// Runs `work` on another thread under a task dialog with a progress bar
+   /// and Cancel. `None` when the user canceled, which `work` sees in its
+   /// `Progress`. Without the task dialog it waits for `work` unseen.
+   fn progress<T: Send>(
+      instruction: &str,
+      work: impl FnOnce(&crate::install::Progress) -> misstep::Result<T> + Send,
+   ) -> Option<misstep::Result<T>> {
+      let state = crate::install::Progress::default();
+      let finished = AtomicBool::new(false);
+      thread::scope(|scope| {
+         let worker = scope.spawn(|| {
+            let result = work(&state);
+            finished.store(true, Ordering::Release);
+            result
+         });
+         let watch = Watch {
+            progress: &state,
+            finished: &finished,
+            closed:   AtomicBool::new(false),
+         };
+         let canceled = show_progress(instruction, &watch) && !watch.closed.load(Ordering::Acquire);
+         if canceled {
+            state.cancel.store(true, Ordering::Relaxed);
+         }
+         let result = worker
+            .join()
+            .unwrap_or_else(|_| Err(misstep::report!("the install stopped unexpectedly")));
+         (!canceled).then_some(result)
+      })
+   }
+
+   /// Shows the progress dialog until the user cancels or `watch` finishes,
+   /// false without the task dialog.
+   fn show_progress(instruction: &str, watch: &Watch<'_>) -> bool {
+      let Some(show) = task_dialog() else {
+         return false;
+      };
+      let (title, instruction) = (wide("Kittycord"), wide(instruction));
+      // As wide as the lines that replace it, which keep its size.
+      let content = wide("Asking Discord's servers for the package...");
+      let config = TaskConfig {
+         // `TDF_ALLOW_DIALOG_CANCELLATION | TDF_SHOW_PROGRESS_BAR |
+         // TDF_CALLBACK_TIMER`.
+         flags: 0xA08,
+         // `TDCBF_CANCEL_BUTTON`.
+         common_buttons: 0x8,
+         callback: Some(on_progress),
+         callback_data: ptr::from_ref(watch) as isize,
+         ..task_config(&title, &instruction, &content)
+      };
+      // SAFETY: the config's strings and `watch` outlive the call, which
+      // returns once the dialog is closed, and the outputs left null are
+      // optional.
+      unsafe {
+         show(
+            &raw const config,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+         ) >= 0
+      }
+   }
+
+   /// Keeps the progress dialog in step with its `Watch`, about five times a
+   /// second, and closes it once the work finished.
+   unsafe extern "system" fn on_progress(
+      window: Handle,
+      note: u32,
+      _: usize,
+      _: isize,
+      data: isize,
+   ) -> i32 {
+      const TDN_CREATED: u32 = 0;
+      const TDN_TIMER: u32 = 4;
+      const TDM_CLICK_BUTTON: u32 = 0x400 + 102;
+      const TDM_SET_PROGRESS_BAR_RANGE: u32 = 0x400 + 105;
+      const TDM_SET_PROGRESS_BAR_POS: u32 = 0x400 + 106;
+      const TDM_UPDATE_ELEMENT_TEXT: u32 = 0x400 + 114;
+      const IDCANCEL: usize = 2;
+      // SAFETY: `show_progress` passes a `Watch` that outlives the dialog.
+      let watch = unsafe { &*(data as *const Watch<'_>) };
+      match note {
+         // SAFETY: the dialog's window, on its own thread. The range is
+         // `MAKELPARAM(0, 1000)`.
+         TDN_CREATED => unsafe {
+            SendMessageW(window, TDM_SET_PROGRESS_BAR_RANGE, 0, 1000 << 16);
+         },
+         TDN_TIMER => {
+            let progress = watch.progress;
+            let text = progress
+               .text
+               .lock()
+               .unwrap_or_else(std::sync::PoisonError::into_inner)
+               .clone();
+            let permille = progress.permille.load(Ordering::Relaxed) as usize;
+            // SAFETY: the dialog's window, on its own thread, and a
+            // NUL-terminated text that outlives the call.
+            unsafe {
+               SendMessageW(window, TDM_SET_PROGRESS_BAR_POS, permille, 0);
+               if !text.is_empty() {
+                  SendMessageW(
+                     window,
+                     TDM_UPDATE_ELEMENT_TEXT,
+                     0,
+                     wide(&text).as_ptr() as isize,
+                  );
+               }
+            }
+            if watch.finished.load(Ordering::Acquire) {
+               watch.closed.store(true, Ordering::Release);
+               // SAFETY: as above.
+               unsafe { SendMessageW(window, TDM_CLICK_BUTTON, IDCANCEL, 0) };
+            }
+         },
+         _ => {},
+      }
+      0
    }
 
    /// Whether a self-update started this launcher, and the channel
@@ -810,6 +989,10 @@ mod windows {
       text
    }
 
+   #[expect(
+      clippy::too_many_lines,
+      reason = "the launcher's start, each flag in order"
+   )]
    pub fn run() -> misstep::Result<()> {
       let local = env::var_os("LOCALAPPDATA")
          .filter(|dir| !dir.is_empty())
@@ -827,11 +1010,14 @@ mod windows {
          uninstall(&local, &home, asked_app.as_deref());
          return Ok(());
       }
+      if args.peek().is_some_and(|arg| arg == "--install-discord") {
+         return reinstall_discord(&local, &home, asked);
+      }
       let args: Vec<OsString> = args.collect();
       let installing =
          !dev_run(&args) && !same_file(&env::current_exe()?, &home.join("kittycord-phoenix.exe"));
       let mut args = args.into_iter().peekable();
-      let Some(app) = discord_app(&local, &home, asked_app, installing) else {
+      let Some(app) = discord_app(&local, &home, asked_app, installing, asked)? else {
          return Ok(());
       };
       let mut no_runtime = false;
@@ -918,6 +1104,140 @@ mod windows {
          "Kittycord couldn't start Discord. If an antivirus blocked it, allow Kittycord and open it \
           again.",
       )
+   }
+
+   /// `--install-discord`: installs the build the user picks in place of the
+   /// official installer's Discord, without starting it.
+   fn reinstall_discord(local: &Path, home: &Path, asked: Option<Channel>) -> misstep::Result<()> {
+      let app = default_app(local);
+      if let Some(version) = install_discord(local, home, channel(local, &app, asked)?)? {
+         alert(&format!(
+            "Discord {version} is installed in {}.",
+            app.display()
+         ));
+      }
+      Ok(())
+   }
+
+   /// Installs the Discord Phoenix build the user picks into the official
+   /// installer's folder, in place of any there, and saves it as the one to
+   /// start. Discord's data beside it stays. The installed version, `None`
+   /// when the user canceled.
+   fn install_discord(
+      local: &Path,
+      home: &Path,
+      channel: Channel,
+   ) -> misstep::Result<Option<String>> {
+      let app = default_app(local);
+      let installed = crate::discord::phoenix(&app).and_then(|exe| crate::discord::version(&exe));
+      let pins = site()
+         .ok()
+         .map(|root| format!("{}/discord.json", channel.base(&root)));
+      let builds = crate::install::builds(pins.as_deref(), PLATFORM);
+      let Some(first) = builds.first() else {
+         misstep::bail!(
+            "Kittycord couldn't list Discord's builds, so Discord wasn't installed.\n\nCheck your \
+             internet connection, then open Kittycord again."
+         );
+      };
+      let labels: Vec<String> = builds
+         .iter()
+         .map(|build| build_label(build, installed.as_deref()))
+         .collect();
+      let content = installed.as_ref().map_or_else(
+         || {
+            format!(
+               "Discord Phoenix isn't installed. Kittycord downloads the build you pick from \
+                Discord's servers into {}.",
+               app.display()
+            )
+         },
+         |version| {
+            format!(
+               "This replaces Discord {version} in {}. Your login and settings stay.",
+               app.display()
+            )
+         },
+      );
+      let picked = match command_links("Which Discord should Kittycord install?", &content, &labels) {
+         Choice::Picked(index) => index,
+         Choice::Declined => return Ok(None),
+         Choice::NoDialog => {
+            let version = &first.package.version;
+            if !ask(&format!(
+               "Install Discord {version} into {}?",
+               app.display()
+            )) {
+               return Ok(None);
+            }
+            0
+         },
+      };
+      let package = &builds[picked].package;
+      let version = &package.version;
+      let work = app.with_file_name("app.kittycord-install");
+      let staged = progress(&format!("Installing Discord {version}"), |progress| {
+         crate::install::stage(package, &work, progress)
+      });
+      let placed = match staged {
+         None => Ok(false),
+         Some(Err(err)) => {
+            Err(err.context(format!(
+               "Kittycord couldn't download Discord {version}.\n\nCheck your internet connection, \
+                then open Kittycord again."
+            )))
+         },
+         Some(Ok(staged)) => {
+            (|| -> misstep::Result<bool> {
+               crate::install::replace(&staged, &app, &work.join("old")).with_context(|| {
+                  format!(
+                     "Kittycord couldn't put Discord {version} in {}. Quit Discord, then try again.",
+                     app.display()
+                  )
+               })?;
+               Ok(true)
+            })()
+         },
+      };
+      let _ = fs::remove_dir_all(&work);
+      if !placed? {
+         return Ok(None);
+      }
+      // What Sunbird staged for the Discord this replaced.
+      let _ = fs::remove_dir_all(home.join("discord"));
+      save_app(home, &app);
+      if installed.is_some()
+         && let Err(err) = crate::discord::carry_login()
+      {
+         alert(&format!("{err:#}"));
+      }
+      Ok(Some(version.clone()))
+   }
+
+   /// A command link for `build`: its version, then why it is offered.
+   fn build_label(build: &crate::install::Build, installed: Option<&str>) -> String {
+      let version = &build.package.version;
+      let (mut title, note) = match build.source {
+         crate::install::Source::Pinned => {
+            let size = build.package.size.map_or_else(String::new, |size| {
+               format!(", a {} MB download", size >> 20)
+            });
+            (
+               format!("Discord {version} (recommended)"),
+               format!("The build Kittycord is tested with{size}"),
+            )
+         },
+         crate::install::Source::Latest(channel) => {
+            (
+               format!("Discord {version}"),
+               format!("The newest build on Discord's {channel} channel"),
+            )
+         },
+      };
+      if installed == Some(version.as_str()) {
+         title.push_str(", installed");
+      }
+      format!("{title}\n{note}")
    }
 
    /// Phoenix's executable in `app`, or why there is none.

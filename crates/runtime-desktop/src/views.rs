@@ -34,10 +34,6 @@ use crate::gpui::{
 
 type RenderFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
 
-/// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
-/// None }`, which lays a hidden view out at no size.
-const DISPLAY_NONE: u8 = 3;
-
 /// One plugin's rows around the views a name matched.
 struct Patch {
    id:      u64,
@@ -310,7 +306,7 @@ fn hide(mut element: RawAnyElement) -> RawAnyElement {
    let Some(mut holder) = gpui::raw_div() else {
       return element;
    };
-   gpui::style_div(&mut holder, |s| s.set(s.at.display, DISPLAY_NONE));
+   gpui::style_div(&mut holder, |s| s.set(s.at.display, gpui::DISPLAY_NONE));
    if !gpui::push_any(&mut holder, &mut element) {
       return element;
    }
@@ -366,27 +362,22 @@ unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
       .then(|| ptr::with_exposed_provenance_mut::<u8>(data).wrapping_add(offset))
 }
 
-/// Puts `before` first and `after` last among `root`'s children, the rest
-/// hidden when `hidden`. A `Div` keeps its children in a `SmallVec` of two
-/// inline elements: the elements, or a heap pointer and length, then the
-/// capacity, which is the length while inline.
+/// The elements of the children `SmallVec` at `children`, of two inline
+/// elements: the elements, or a heap pointer and length, then the capacity,
+/// which is the length while inline.
 ///
 /// # Safety
 ///
-/// `root` is a live `Div` no one else touches during the call.
+/// `children` is a live `Div`'s children, no one else touches while the slice
+/// lives.
 #[expect(
    clippy::cast_ptr_alignment,
    reason = "a Div's children sit word-aligned in it"
 )]
-unsafe fn fill(root: *mut u8, before: Vec<RawAnyElement>, after: Vec<RawAnyElement>, hidden: bool) {
+const unsafe fn items<'a>(children: *mut u8) -> &'a mut [RawAnyElement] {
    const INLINE: usize = 2;
-   let Some(layout) = gpui::layout() else {
-      return;
-   };
-   // SAFETY: the caller's guarantee, at the decoded children offset.
-   let children = unsafe { root.add(layout.div.children) };
-   // SAFETY: `children` is the `SmallVec`; the elements it holds are live.
-   let items = || unsafe {
+   // SAFETY: the caller's `SmallVec`; the elements it holds are live.
+   unsafe {
       let capacity = children.add(8 * 8).cast::<usize>().read_unaligned();
       if capacity <= INLINE {
          std::slice::from_raw_parts_mut(children.cast::<RawAnyElement>(), capacity)
@@ -397,7 +388,50 @@ unsafe fn fill(root: *mut u8, before: Vec<RawAnyElement>, after: Vec<RawAnyEleme
             len,
          )
       }
+   }
+}
+
+/// The children of the `Div` at `div`, unless it is null.
+///
+/// # Safety
+///
+/// `div` is null or a live `Div` whose children no one changes while the
+/// slice lives.
+pub unsafe fn children<'a>(div: *mut u8) -> Option<&'a [RawAnyElement]> {
+   let layout = gpui::layout()?;
+   // SAFETY: the caller's live `Div`, at the decoded children offset.
+   (!div.is_null()).then(|| &*unsafe { items(div.add(layout.div.children)) })
+}
+
+/// Which of `children` holds the `Div` at `div` in its arena allocation, where
+/// a `Div` element keeps it: a `Stateful<Div>` is that `Div` and keeps it in
+/// the same place. A `Div` a component renders is in an allocation of its own.
+pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
+   let (_, offset) = div_shape()?;
+   children
+      .iter()
+      .position(|child| words(child)[1].wrapping_add(offset) == div.addr())
+}
+
+/// Puts `before` first and `after` last among `root`'s children, the rest
+/// hidden when `hidden`.
+///
+/// # Safety
+///
+/// `root` is a live `Div` no one else touches during the call.
+pub unsafe fn fill(
+   root: *mut u8,
+   before: Vec<RawAnyElement>,
+   after: Vec<RawAnyElement>,
+   hidden: bool,
+) {
+   let Some(layout) = gpui::layout() else {
+      return;
    };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let children = unsafe { root.add(layout.div.children) };
+   // SAFETY: `children` is the `SmallVec` of the caller's `Div`.
+   let items = || unsafe { items(children) };
    if hidden {
       for item in items() {
          // SAFETY: each element is moved out and its holder written back.

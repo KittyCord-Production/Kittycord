@@ -1,9 +1,13 @@
 use phoenix_runtime::MountSlot;
-use plugin_harness::scenario;
+use plugin_harness::{
+   Change,
+   scenario,
+};
 
 scenario!(counts_online_friends, |app| {
    app.user().befriend();
    app.user().befriend();
+   app.change(Change::Presences);
 
    app.button(MountSlot::ServerList).press();
 
@@ -13,6 +17,7 @@ scenario!(counts_online_friends, |app| {
 scenario!(counts_servers_when_set_to, |app| {
    let _server = app.server();
    app.user().befriend();
+   app.change(Change::Presences);
 
    app.setting("mode").pick("both");
 

@@ -169,7 +169,7 @@ fn download_pending(home: &Path) -> Result<(), String> {
                      .unwrap_or_else(|| !crate::Header::from(source.as_str()).default_off);
                   crate::save_source_locked(&name, source, enabled)
                },
-               Code::Wasm(bytes) => crate::save_wasm_locked(&name, bytes),
+               Code::Wasm(bytes) => crate::save_wasm_locked(&name, &bytes),
             }
          })
          .map_err(|err| err.to_string())

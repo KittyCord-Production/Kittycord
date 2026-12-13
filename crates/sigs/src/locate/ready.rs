@@ -34,6 +34,27 @@ pub fn ready_parse<'ix>(ix: &'ix Index<'ix>, ready: usize) -> Found<Func<'ix>> {
    Ok(parse)
 }
 
+/// `serde_json::from_slice::<ReadySupplemental>`, `fn(out, ptr, len) -> out`.
+///
+/// It is the `READY_SUPPLEMENTAL` handler's first call, which stores the text
+/// it takes into its reader as it opens. Phoenix's session calls it on the
+/// gateway frame too and never passes the event through the registry.
+pub fn supplemental_text(ix: &Index<'_>, handler: usize) -> Found<usize> {
+   let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
+   let len = ix.isa.slot_arg(1).ok_or("no length argument register")?;
+   let first = *ix
+      .func(handler)?
+      .calls()
+      .first()
+      .ok_or_else(|| format!("READY_SUPPLEMENTAL handler at {handler:#x} makes no call"))?;
+   if !stores_text(&ix.func(first)?, ptr, len) {
+      return Err(format!(
+         "READY_SUPPLEMENTAL handler's first call at {first:#x} takes no text"
+      ));
+   }
+   Ok(first)
+}
+
 /// The session's READY parse for text under 2 MB, `fn(out, ptr, len) -> out`:
 /// the caller of [`ready_parse`] that stores the text it takes into its reader
 /// as it opens.

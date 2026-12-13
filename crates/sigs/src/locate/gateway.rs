@@ -1,11 +1,14 @@
 //! `libdiscord_gateway`'s `SocketSink`, whose `start_send` takes every frame
-//! the gateway sends.
+//! the gateway sends, and the `WsMessage` streams split from the same socket.
+
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Native,
       Op,
       Step,
       Value,
@@ -25,6 +28,7 @@ const ADOPT_ANCHOR: &[u8] = b"gateway connect adopted the early socket";
 const START_SEND_PANIC: &[u8] = b"assertion failed: this.state.is_none()";
 const DISPATCH_OBSERVER_PANIC: &[u8] = b"dispatch observer panicked";
 const START_SEND_SLOT: usize = 32;
+const POLL_NEXT_SLOT: usize = 24;
 /// `RwLock<Vec<_>>` puts the `Vec`'s capacity, pointer and length after its
 /// lock word.
 const OBSERVERS_PTR: isize = 0x10;
@@ -45,6 +49,20 @@ pub struct GatewaySend {
    pub start_send_slots: Vec<usize>,
    pub start_send_fn:    usize,
    pub ok_tag:           u64,
+}
+
+/// A `dyn Stream` of `WsMessage`s the gateway reads, with every vtable slot
+/// holding its `poll_next`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GatewayStream {
+   pub poll_next: usize,
+   pub slots:     Vec<usize>,
+}
+
+/// The read halves Discord splits from a gateway socket, one per connect path.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GatewayRecv {
+   pub streams: Vec<GatewayStream>,
 }
 
 /// `libdiscord`'s `RwLock<Vec<Arc<dyn DispatchObserver>>>` registration,
@@ -126,8 +144,10 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
       .filter_map(|func| {
          let steps = func.steps();
          let lock = locks[steps.iter().find_map(touches)?];
+         // A constructor filling a client on its stack stores there too.
          let pushes = steps.iter().any(|step| {
-            matches!(step.op, Op::Store { offset, size: 8, .. } if offset == lock + OBSERVERS_LEN)
+            matches!(step.op, Op::Store { base, offset, size: 8, .. }
+               if offset == lock + OBSERVERS_LEN && base != ix.isa.sp())
          });
          (pushes && vtables_passed(ix, &func) >= MIN_OBSERVERS).then_some((func.start, lock))
       })
@@ -233,6 +253,52 @@ pub fn send(ix: &Index<'_>) -> Found<GatewaySend> {
    })
 }
 
+/// Each function boxing the `SocketSink` loads its stream's vtable next,
+/// after the sink's own (an arm64 `adrp` loads only a page).
+pub fn recv(ix: &Index<'_>) -> Found<GatewayRecv> {
+   let (sink, ..) = sink(ix)?;
+   let mut polls = ix
+      .loads_of(sink..sink + 1)
+      .into_iter()
+      .filter_map(|(site, _)| {
+         let next = ix.function(site)?.steps().into_iter().find_map(|step| {
+            match (step.op, step.native) {
+               (_, Native::Arm64(Insn::Adrp { .. })) => None,
+               (Op::Addr { target, .. }, _) if step.at > site && target != sink => Some(target),
+               _ => None,
+            }
+         })?;
+         poll_next(ix, next)
+      })
+      .collect::<Vec<_>>();
+   polls.sort_unstable();
+   polls.dedup();
+   if polls.is_empty() {
+      return Err("no gateway stream vtable follows the SocketSink".to_owned());
+   }
+   let streams = polls
+      .into_iter()
+      .map(|poll| {
+         let slots = ix
+            .image
+            .pointers_to(poll)
+            .into_iter()
+            .filter(|&slot| {
+               slot
+                  .checked_sub(POLL_NEXT_SLOT)
+                  .and_then(|table| poll_next(ix, table))
+                  == Some(poll)
+            })
+            .collect();
+         GatewayStream {
+            poll_next: poll,
+            slots,
+         }
+      })
+      .collect();
+   Ok(GatewayRecv { streams })
+}
+
 /// `(vtable, start_send, ok_tag)` of the `SocketSink` the gateway connect
 /// boxes. Linux arm64 loads the anchor twice (the connect and its error path),
 /// so every loading function is read and only one vtable may match.
@@ -333,4 +399,12 @@ fn start_send(ix: &Index<'_>, vtable: usize) -> Option<usize> {
       .into_iter()
       .all(|func| ix.image.is_function(func))
       .then_some(start_send)
+}
+
+/// `poll_next` of a `dyn Stream` vtable: `poll_next`, `size_hint`. Windows'
+/// default `size_hint` is a leaf with no `.pdata` entry.
+fn poll_next(ix: &Index<'_>, vtable: usize) -> Option<usize> {
+   let [drop_fn, _, _, poll, size_hint] = vtable_words::<5>(ix, vtable)?;
+   (ix.image.is_function(drop_fn) && ix.image.is_function(poll) && ix.image.is_code(size_hint))
+      .then_some(poll)
 }

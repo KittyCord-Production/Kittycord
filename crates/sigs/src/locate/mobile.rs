@@ -69,14 +69,15 @@ pub fn access_gate(ix: &Index<'_>) -> Found<[usize; 2]> {
 
 /// The host's client-access evaluator.
 ///
-/// It loads the `2026-11-phoenix-app-access` experiment name and returns
-/// `None` (2) before its frame while the gate state is unset. Through 359201
-/// it loads the name as a `{ptr, len}` slot of an experiment table; from
-/// 359206 it builds that slice inline from the string's own address, which
-/// helpers that log the experiment load too, so the early `None` return names
-/// it. The patcher rewrites it to return `Some(true)` on disk, and the Android
-/// runtime hooks it in memory, so this reads the same function on both. A
-/// second copy of the string sits in the image with no code referencing it.
+/// It returns `None` (2) early while the gate state is unset, then reads the
+/// `2026-11-phoenix-app-access` experiment and returns `Some(allowed)`. The
+/// patcher rewrites it to return `Some(true)` on disk, and the Android runtime
+/// hooks it in memory, so this reads the same function on both.
+///
+/// Through 359201 the body loaded the experiment name as a `{ptr, len}` table
+/// slot, 359206 built that slice from the string inline. 359211 looks the
+/// experiment up by id with no load of the name, so the name no longer reaches
+/// the evaluator and [`by_prelude`] matches it by its guard prelude instead.
 pub fn access_evaluator(ix: &Index<'_>) -> Found<usize> {
    const EXPERIMENT: &[u8] = b"2026-11-phoenix-app-access";
    let width = ix.image.pointer_width;
@@ -114,6 +115,63 @@ pub fn access_evaluator(ix: &Index<'_>) -> Found<usize> {
       .filter_map(|site| ix.function(site))
       .filter(|func| returns_none_early(ix, func))
       .map(|func| func.start)
+      .collect::<Vec<usize>>();
+   funcs.sort_unstable();
+   funcs.dedup();
+   match funcs[..] {
+      [func] => Ok(func),
+      [] => by_prelude(ix),
+      _ => Err(format!("access evaluator matched {} functions", funcs.len())),
+   }
+}
+
+/// Finds the client-access evaluator by shape for builds whose evaluator no
+/// longer loads the experiment name (359211 and later).
+///
+/// A small dispatcher enters on the gate-state guard, forwards to the evaluator,
+/// and maps its result. The evaluator opens with a frame push, does the
+/// experiment lookup, and returns `None` while the gate state is unset, so the
+/// dispatcher's entry guard finds the dispatcher and its one call names the
+/// evaluator. The patcher's on-disk rewrite and the runtime hook both target the
+/// evaluator, matching what the name anchor returned on earlier builds.
+fn by_prelude(ix: &Index<'_>) -> Found<usize> {
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   // Thumb leaves its compares undecoded, so the arm64 override check (`cmn x,
+   // #1`, a compare with the wrapped -1) has no Thumb counterpart here.
+   let entry_guard = move |steps: &[Step]| match ix.isa {
+      Isa::Aarch64 => {
+         let gate = matches!(steps.first().map(|step| step.op), Some(Op::Load { base, size: 8, .. }) if base == arg0)
+            && matches!(steps.get(1).map(|step| step.op), Some(Op::Cmp { value: 2, .. }))
+            && matches!(steps.get(2).map(|step| step.op), Some(Op::Branch(_)));
+         let over = steps.windows(2).any(|pair| {
+            matches!(pair[0].op, Op::Cmp { value, .. } if value == u64::MAX)
+               && matches!(pair[1].op, Op::Branch(_))
+         });
+         gate && over
+      },
+      Isa::Thumb2 => {
+         matches!(steps.first().map(|step| step.op), Some(Op::Imm { .. }))
+            && matches!(steps.get(1).map(|step| step.op), Some(Op::LoadIndexed { base, size: 4, .. }) if base == arg0)
+      },
+      #[cfg(desktop_locators)]
+      Isa::X86_64 { .. } => false,
+   };
+   let is_evaluator = |start: usize| {
+      ix.function(start).is_some_and(|func| {
+         let steps = func.steps();
+         let head = steps.iter().take(28);
+         let reads_arg0 = head.clone().any(|step| {
+            matches!(step.op, Op::Load { base, .. } | Op::LoadIndexed { base, .. } if base == arg0)
+         });
+         let returns_none = steps.iter().any(|step| matches!(step.op, Op::Imm { reg, value: 2 } if reg == ix.isa.ret()));
+         reads_arg0 && returns_none
+      })
+   };
+   let mut funcs = ix
+      .heads(12, entry_guard)
+      .into_iter()
+      .filter(|dispatcher| returns_none_early(ix, dispatcher))
+      .filter_map(|dispatcher| dispatcher.calls().into_iter().find(|&callee| is_evaluator(callee)))
       .collect::<Vec<usize>>();
    funcs.sort_unstable();
    funcs.dedup();

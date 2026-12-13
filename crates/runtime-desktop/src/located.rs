@@ -70,7 +70,6 @@ use phoenix_sigs::{
          BuiltinSections,
          BuiltinTable,
          Callee,
-         Commands,
          OptionLayout,
       },
       counts::{
@@ -113,6 +112,7 @@ use phoenix_sigs::{
       },
       menu::{
          self,
+         MarkRead,
          MessageMenu,
          SubmenuLayout,
          TargetMenus,
@@ -275,6 +275,9 @@ pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub static APP_BORROW: Locator<gpui::AppBorrow> =
    Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static KEYSTROKE_DISPATCH: Locator<gpui::KeystrokeDispatch> =
+   Locator::new("gpui::keystroke_dispatch", |ix| gpui::keystroke_dispatch(ix));
 #[cfg(all(target_os = "linux", x86_desktop))]
 pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
    Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
@@ -304,6 +307,28 @@ pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
 pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
 pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
+pub static ELEMENT_LAYOUT: Locator<locate::elements::ElementLayout> =
+   Locator::new("elements::element_layout", |ix| locate::elements::element_layout(ix));
+pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
+   Locator::new("elements::element_styles", |ix| {
+      let layouts = GPUI_LAYOUTS.get(ix)?;
+      // The names and arguments `gpui::locate_svg` and `locate_img` save these under.
+      let svg = get("svg::svg_builders", || locate::svg::svg_builders(ix))?;
+      let img = get("image::img_builders", || {
+         locate::image::img_builders(ix, &layouts.div)
+      })?;
+      locate::elements::element_styles(ix, &GPUI.get(ix)?, &layouts, &svg, &img)
+   });
+pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
+   Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
+pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg_layout", |ix| {
+   locate::svg::svg_layout(
+      ix,
+      &get("svg::svg_builders", || locate::svg::svg_builders(ix))?,
+   )
+});
+pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
+   Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
@@ -311,8 +336,7 @@ pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
    Locator::new("frames::window_frames", |ix| {
       phoenix_sigs::locate::frames::window_frames(ix)
    });
-pub static COMMANDS: Locator<Commands> =
-   Locator::new("commands::commands", |ix| commands::commands(ix));
+pub static MARK_READ: Locator<MarkRead> = Locator::new("menu::mark_read", |ix| menu::mark_read(ix));
 pub static BUILTIN_TABLE: Locator<BuiltinTable> =
    Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
 pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {
@@ -367,6 +391,10 @@ pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
+pub static UNREAD_BADGE: Locator<locate::CodePatch> =
+   Locator::new("badge::unread_badge", |ix| {
+      phoenix_sigs::locate::badge::unread_badge(ix)
+   });
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
 pub static SELECTION_COPY: Locator<usize> =
@@ -403,10 +431,10 @@ pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
    Locator::new("folder_icon::folder_grid", |ix| {
-      let interactivity = GPUI_LAYOUTS.get(ix)?.div.interactivity_size;
+      let div = GPUI_LAYOUTS.get(ix)?.div;
       // The name and arguments `gpui::locate_img` saves this under.
       let img = get("image::img_builders", || {
-         locate::image::img_builders(ix, interactivity)
+         locate::image::img_builders(ix, &div)
       })?;
       locate::folder_icon::folder_grid(ix, img.new)
    });
@@ -427,6 +455,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEW_NOTIFY,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &APP_BORROW,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &KEYSTROKE_DISPATCH,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
@@ -440,7 +470,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SUBMENU,
       &BUILD_EXPIRY,
       &MANA_THEME,
-      &COMMANDS,
+      &MARK_READ,
       &BUILTIN_TABLE,
       &BUILTIN_CODE,
       &SUBMIT,
@@ -465,6 +495,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
+      &UNREAD_BADGE,
       &SELECTABLE,
       &SELECTION_COPY,
       &RAIL_ITEM,

@@ -162,7 +162,7 @@ impl Entry {
 }
 
 /// Whether `name` is safe as a file stem under `plugins/`.
-fn plugin_name(name: &str) -> bool {
+pub(crate) fn plugin_name(name: &str) -> bool {
    (1..=64).contains(&name.len())
       && name
          .bytes()
@@ -584,6 +584,22 @@ pub(crate) fn updates(installed: &[(String, String)]) -> Vec<Newer> {
          };
          let crc = crc32fast::hash(&bytes);
          if crate::code_crc(name).is_none_or(|running| running == crc) {
+            continue;
+         }
+         let listed = if bytes.starts_with(crate::WASM_MAGIC) {
+            crate::wasm::version_of(&bytes)
+         } else {
+            std::str::from_utf8(&bytes)
+               .ok()
+               .and_then(|source| crate::Header::from(source).version)
+         };
+         let running = crate::plugins()
+            .into_iter()
+            .find(|plugin| plugin.name == name)
+            .and_then(|plugin| plugin.header.version);
+         if let (Some(listed), Some(running)) = (listed, running)
+            && crate::update::newer_version(&listed, &running) == Some(false)
+         {
             continue;
          }
          newer.push(Newer {

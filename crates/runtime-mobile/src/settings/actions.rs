@@ -107,7 +107,8 @@ fn submit(field: Field) {
             | Control::Select { .. }
             | Control::Multi { .. }
             | Control::Button
-            | Control::Notice { .. } => return,
+            | Control::Notice { .. }
+            | Control::Shortcut { .. } => return,
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
@@ -115,6 +116,7 @@ fn submit(field: Field) {
    }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per press")]
 fn press(pressed: Press) {
    match pressed {
       Press::PickFile => crate::picker::pick(crate::settings::picked),
@@ -203,6 +205,10 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::ToggleChannel => toggle_channel(),
+      Press::ToggleHideInstalled => {
+         let mut settings = settings();
+         settings.hide_installed = !settings.hide_installed;
+      },
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
       Press::StartDiscordUpdate => {
          #[cfg(target_os = "android")]

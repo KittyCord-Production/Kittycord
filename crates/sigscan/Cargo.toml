@@ -10,6 +10,9 @@ misstep        = { workspace = true }
 phoenix-hook   = { workspace = true }
 phoenix-sigs   = { features = [ "file" ], workspace = true }
 phoenix-themes = { workspace = true }
+pound          = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
 
 [lints]
 workspace = true

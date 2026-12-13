@@ -1,6 +1,6 @@
 [package]
-name              = "call-timer"
-version           = "0.3.0"
+name              = "in-role"
+version           = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 

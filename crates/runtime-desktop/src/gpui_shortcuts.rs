@@ -26,7 +26,7 @@ static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
 static AFTER: AtomicPtr<[u8; 1]> = AtomicPtr::new(ptr::null_mut());
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match phoenix_sigs::locate::gpui::keystroke_dispatch(ix) {
+   let found = match crate::located::KEYSTROKE_DISPATCH.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("gpui shortcuts: {err}");

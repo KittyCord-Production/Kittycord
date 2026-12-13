@@ -132,6 +132,8 @@ enum Press {
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
    ToggleChannel,
+   /// Whether the install page leaves out the plugins that are already on.
+   ToggleHideInstalled,
    Back,
 }
 
@@ -255,6 +257,8 @@ struct Settings {
    theme_status:   Option<(String, i64)>,
    /// Site plugins downloading now, whose rows offer no button meanwhile.
    installing:     Vec<String>,
+   /// Whether the install page leaves out the plugins that are already installed.
+   hide_installed: bool,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -276,6 +280,7 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       install_status: None,
       theme_status:   None,
       installing:     Vec::new(),
+      hide_installed: false,
    })
 });
 

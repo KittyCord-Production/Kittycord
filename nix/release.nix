@@ -7,6 +7,8 @@
   # The commit's `lastModified`, `lastModifiedDate` and `rev`.
   commit,
   prerelease,
+  # Leaves out the Apple loaders, which need the Mac builders' Xcode.
+  local ? false,
 }:
 
 let
@@ -20,6 +22,7 @@ let
     fenix = fenix.aarch64-darwin;
     inherit crane;
   };
+  members = import ./members.nix { inherit lib; };
   packages = import ./packages.nix {
     inherit pkgs;
     fenix = fenix.x86_64-linux;
@@ -95,7 +98,7 @@ let
         // cargo.windows arch cargo.crtStatic
         // {
           pname = "sunbird-windows-${arch}";
-          cargoExtraArgs = "--locked -p phoenix-loader -p phoenix-inject";
+          cargoExtraArgs = "--locked ${members.flags cargo.windowsApps}";
         }
       )
       ''
@@ -105,31 +108,47 @@ let
 
   # Linked against glibc 2.35, Ubuntu 22.04's, so the loader starts anywhere Discord's AppImage does.
   linux =
-    system:
+    arch:
     let
-      linuxPkgs = pkgsFor.${system};
-      arch = linuxPkgs.stdenv.hostPlatform.parsed.cpu.name;
-      craneLib = (crane.mkLib linuxPkgs).overrideToolchain (
-        with fenix.${system};
-        combine [
-          stable.cargo
-          stable.rustc
-        ]
+      craneLib = (crane.mkLib pkgs).overrideToolchain (
+        with fenix.x86_64-linux;
+        combine (
+          [
+            stable.cargo
+            stable.rustc
+          ]
+          ++ lib.optional (arch != "x86_64") targets."${arch}-unknown-linux-gnu".stable.rust-std
+        )
       );
       target = "${arch}-unknown-linux-gnu.2.35";
+      # sunhook-sys compiles with `clang` by name, and nixpkgs' clang declares the store's newer
+      # glibc, whose symbols (`__isoc23_sscanf`) 2.35 lacks, so the target's C goes to zig.
+      clang = pkgs.writeShellScriptBin "clang" ''
+        case " $* " in
+          *" --target=${arch}-unknown-linux-gnu "*) ;;
+          *) exec ${lib.getExe pkgs.llvmPackages.clang} "$@" ;;
+        esac
+        args=()
+        for arg; do
+          case $arg in
+            --target=*) ;;
+            *) args+=("$arg") ;;
+          esac
+        done
+        exec ${lib.getExe pkgs.zig} cc -target ${arch}-linux-gnu.2.35 "''${args[@]}"
+      '';
     in
     release craneLib
       {
         inherit (cargo.common) src version;
-        # An arm64 agent cannot build an x86-64 vendor tree that a new Cargo.lock left uncached.
         cargoVendorDir = cargo.vendor craneLib;
         pname = "sunbird-linux-${arch}";
         strictDeps = true;
         # sunhook-sys compiles with `clang` by name, and zig links.
         nativeBuildInputs = [
-          linuxPkgs.cargo-zigbuild
-          linuxPkgs.zig
-          linuxPkgs.llvmPackages.clang
+          pkgs.cargo-zigbuild
+          pkgs.zig
+          clang
         ];
         cargoExtraArgs = "--locked --target ${target} -p phoenix-loader";
         # cargo rejects zigbuild's glibc suffix.
@@ -144,37 +163,27 @@ let
         install -Dm644 target/${arch}-unknown-linux-gnu/release/libphoenix.so $out/libphoenix-linux-${arch}.so
       '';
 
-  macos =
-    arch: target:
-    apple.check {
-      name = "site-macos-${arch}";
-      profile = "release";
-      cargoExtraArgs = "--locked --target ${target} -p phoenix-loader";
-      env.MACOSX_DEPLOYMENT_TARGET = "13.0";
-      loader = "${target}/release/libphoenix.dylib";
+  appleLoader =
+    target:
+    apple.loader target {
+      name = "site-${target}";
       inherit stamp;
       sign = true;
-      buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
     };
 
-  parts = android // {
-    windows-x86_64 = windows "x86_64";
-    windows-aarch64 = windows "aarch64";
-    linux-x86_64 = linux "x86_64-linux";
-    linux-aarch64 = linux "aarch64-linux";
-    macos-arm64 = macos "arm64" "aarch64-apple-darwin";
-    macos-x86_64 = macos "x86_64" "x86_64-apple-darwin";
-    ios = apple.check {
-      name = "site-ios";
-      profile = "release";
-      cargoExtraArgs = "--locked --target aarch64-apple-ios -p phoenix-loader";
-      env.IPHONEOS_DEPLOYMENT_TARGET = "16.0";
-      loader = "aarch64-apple-ios/release/libphoenix.dylib";
-      inherit stamp;
-      sign = true;
-      buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
+  parts =
+    android
+    // {
+      windows-x86_64 = windows "x86_64";
+      windows-aarch64 = windows "aarch64";
+      linux-x86_64 = linux "x86_64";
+      linux-aarch64 = linux "aarch64";
+    }
+    // lib.optionalAttrs (!local) {
+      macos-arm64 = appleLoader "macos-arm64";
+      macos-x86_64 = appleLoader "macos-x86_64";
+      ios = appleLoader "ios";
     };
-  };
 
   # Loaders up to 0.6.0 fetch these names, and get 0.5.1's stepping stone to the current loader.
   steppingStone =
@@ -200,9 +209,11 @@ let
     ${lib.concatMapStrings (part: "cp ${part}/* $out/\n") (
       lib.attrValues (lib.filterAttrs (name: _: !lib.hasPrefix "macos" name && name != "ios") parts)
     )}
-    cp ${parts.macos-arm64}/lib/libphoenix.dylib $out/libphoenix-macos-arm64.dylib
-    cp ${parts.macos-x86_64}/lib/libphoenix.dylib $out/libphoenix-macos-x86_64.dylib
-    cp ${parts.ios}/lib/libphoenix.dylib $out/libphoenix-ios.dylib
+    ${lib.optionalString (!local) ''
+      cp ${parts.macos-arm64}/lib/libphoenix.dylib $out/libphoenix-macos-arm64.dylib
+      cp ${parts.macos-x86_64}/lib/libphoenix.dylib $out/libphoenix-macos-x86_64.dylib
+      cp ${parts.ios}/lib/libphoenix.dylib $out/libphoenix-ios.dylib
+    ''}
     cp ${steppingStone "arm64" "sha256-TxA8qdo2Pi9UBBC5XmIkVXLMLfEqH4GBrVcTxf/c8Ck="} $out/libphoenix-arm64.so
     cp ${steppingStone "armv7" "sha256-zF87o8oHdmEAGUA32FpBUT0opbu7eVZHQxnFOYh6fZg="} $out/libphoenix-armv7.so
     ${lib.optionalString prerelease ''
@@ -210,34 +221,6 @@ let
       rm $out/sunbird-windows-*.exe
     ''}
   '';
-
-  # web/external.json pins each release's external.json, which pins its plugin files.
-  downloads = pkgs.linkFarm "sunbird-external-plugins" (
-    lib.concatMap (
-      {
-        repo,
-        tag,
-        sha256,
-      }:
-      let
-        assets = "github.com/${repo}/releases/download/${tag}/";
-        list = builtins.fetchurl {
-          url = "https://${assets}external.json";
-          inherit sha256;
-        };
-      in
-      [
-        {
-          name = "${assets}external.json";
-          path = list;
-        }
-      ]
-      ++ map (plugin: {
-        name = lib.removePrefix "https://" plugin.url;
-        path = pkgs.fetchurl { inherit (plugin) url sha256; };
-      }) (lib.importJSON list)
-    ) (lib.importJSON ../web/external.json)
-  );
 
   # web/discord.json's `loaders`, unpacked like scripts/old-loaders.sh does from each release's
   # site.tar.gz, whose sha256 the map pins.
@@ -268,7 +251,7 @@ let
       "mkdir $out\n" + lib.concatStrings (lib.mapAttrsToList unpack releases)
     );
 
-  site = packages.plugins.override { inherit natives downloads loaders; };
+  site = packages.plugins.override { inherit natives loaders; };
 in
 pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
   {
@@ -277,7 +260,6 @@ pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
       inherit
         parts
         natives
-        downloads
         loaders
         site
         ;

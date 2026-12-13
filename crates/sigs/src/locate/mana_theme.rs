@@ -376,9 +376,9 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
    // Three non-prefix canonical Mana tokens so substring hits cannot alias
    // another token literal in Rust's non-NUL-terminated rodata pool.
    const TOKENS: [&[u8]; 3] = [
-      b"background-base-lowest",
-      b"background-brand",
-      b"text-default",
+      b"background-mod-muted",
+      b"badge-premium-background-gradient-start",
+      b"control-critical-primary-text-default",
    ];
 
    let exact_loaders = |needle: &[u8]| -> Vec<usize> {
@@ -391,28 +391,57 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
       starts
    };
 
-   let mut common = exact_loaders(TOKENS[0]);
-   for token in &TOKENS[1..] {
-      let next = exact_loaders(token);
-      common.retain(|start| next.binary_search(start).is_ok());
+   // Builds that compare a longer run of the token pool at once load the
+   // literal holding each token.
+   let literal_loaders = |needle: &[u8]| -> Vec<usize> {
+      let mut starts = ix.literal(needle).iter().map(|func| func.start).collect::<Vec<_>>();
+      starts.sort_unstable();
+      starts.dedup();
+      starts
+   };
+   let common_to = |loaders: &dyn Fn(&[u8]) -> Vec<usize>| {
+      let mut common = loaders(TOKENS[0]);
+      for token in &TOKENS[1..] {
+         let next = loaders(token);
+         common.retain(|start| next.binary_search(start).is_ok());
+      }
+      common
+   };
+   let mut common = common_to(&exact_loaders);
+   if common.is_empty() {
+      common = common_to(&literal_loaders);
    }
 
-   // Count 4-byte `u32` loads across the full function (excluding string
-   // comparison / length checks in the prefix is unnecessary because `get` and
-   // `get_mut` share the exact same match tree, so `get` has strictly more
-   // 4-byte color loads than `get_mut`, or `get_mut` has zero).
-   let mut scored: Vec<(usize, usize)> = common
-      .into_iter()
-      .filter_map(|start| {
-         let func = ix.func(start).ok()?;
+   let arg0 = ix
+      .isa
+      .arg(0)
+      .ok_or_else(|| "ISA has no arg0 register".to_owned())?;
+   let funcs = common.iter().filter_map(|&start| ix.func(start).ok()).collect::<Vec<_>>();
+   // `get` reads the colour it finds, `get_mut` only returns its address.
+   // 2.0.101557 on x86-64 funnels every arm of both into one shared tail, so
+   // their load counts tie.
+   let pointer_only = funcs
+      .iter()
+      .filter(|func| !reads_color(&func.flat_steps(), arg0))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   if let ([start], [_, _]) = (&pointer_only[..], &funcs[..]) {
+      return Ok(*start);
+   }
+
+   // `get` and `get_mut` share the exact same match tree, so `get` has
+   // strictly more 4-byte color loads than `get_mut`, or `get_mut` has zero.
+   let mut scored = funcs
+      .iter()
+      .map(|func| {
          let u32_loads = func
             .steps()
             .iter()
             .filter(|step| matches!(step.op, Op::Load { size: 4, .. }))
             .count();
-         Some((u32_loads, start))
+         (u32_loads, func.start)
       })
-      .collect();
+      .collect::<Vec<_>>();
    scored.sort_unstable();
 
    match scored.as_slice() {
@@ -427,6 +456,39 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
    }
 }
 
+/// Whether a 4-byte load reads a token's colour at `self + offset`, either
+/// directly or through a register holding that address in the same straight
+/// run, since another arm may reuse the register.
+fn reads_color(steps: &[crate::index::Step], arg0: u8) -> bool {
+   let (self_regs, _) = collect_self_regs(steps, arg0);
+   let mut fields = Vec::<u8>::new();
+   steps.iter().any(|step| {
+      let base_field = match step.op {
+         Op::Load { base, .. } => fields.contains(&base),
+         _ => false,
+      };
+      fields.retain(|&reg| step.writes & 1 << reg == 0);
+      if matches!(step.op, Op::Jump(_) | Op::Branch(_) | Op::Call(_)) {
+         fields.clear();
+      }
+      match step.op {
+         Op::Offset { reg, base, offset }
+            if self_regs.contains(&base) && (0x400..0x10_000).contains(&offset) =>
+         {
+            fields.push(reg);
+            false
+         },
+         Op::Load {
+            base,
+            offset,
+            size: 4,
+            ..
+         } => base_field || (self_regs.contains(&base) && (0x400..0x10_000).contains(&offset)),
+         _ => false,
+      }
+   })
+}
+
 /// Decodes `size_of::<SemanticColors>()` from the largest 4-byte-aligned field
 /// offset added to `self` inside `SemanticColors::get_mut`.
 fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
@@ -438,15 +500,8 @@ fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
    // Flattened, since arm64 ELF builds move `self` aside in an outlined stub.
    let steps = func.flat_steps();
 
-   let mut self_regs = vec![arg0];
-   for step in steps.iter().take(20) {
-      if let Op::Move { dst, src } = step.op
-         && src == arg0
-         && !self_regs.contains(&dst)
-      {
-         self_regs.push(dst);
-      }
-   }
+   // x86-64 spills `self` and reloads it into another register.
+   let (self_regs, _) = collect_self_regs(&steps, arg0);
 
    let max_off = steps
       .iter()

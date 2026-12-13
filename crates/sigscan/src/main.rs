@@ -10,21 +10,52 @@
 //! - `scan <pattern>`: where a byte pattern like `48 8D ?? 05` matches in code.
 //! - `refs <addr> [end]`: the code and pointers that reference `addr`, or any
 //!   of `addr..end`.
-//! - `check`: runs every locator the runtime uses on this file's platform and
-//!   exits 1 if any misses, so a new Discord build can be vetted before
-//!   shipping against it.
+//! - `check [out]`: runs every locator the runtime uses on this file's platform
+//!   and exits 1 if any misses, so a new Discord build can be vetted before
+//!   shipping against it. With `out`, it also writes `events` to `out.events`.
+//! - `events`: the gateway registry's event names, one per line.
 //! - `dis <addr> [count]`: the bounds of the function holding `addr`, and
 //!   `count` instructions from `addr` to that function's end.
+//! - `ops <addr> [count]`: `count` decoded index ops from `addr`.
+//! - `flat <from> [to]`: an arm64 function with its outlined stubs inlined.
+//! - `source <suffix>`: the functions whose panic locations name a file ending
+//!   in `suffix`.
+//! - `explain <addr>`: what the function holding `addr` loads and calls.
+//! - `explain <locator> <check> [--old <binary> <check>]`: the locator's line
+//!   in this file's `check` output, and with a build it passed on, the three
+//!   functions here most like each one it found there.
+//! - `match <new> <old check> [new check]`: where each function a locator found
+//!   sits on another build, from what both builds' functions load and call
+//!   (`matcher.rs`).
 //! - `colors`: a mobile library's color tables for `scripts/mobile-colors.py`.
 //!   Its last line says whether the slot list Sunbird ships fits them.
 //!
 //! Addresses are hex at the file's preferred base. One below the base is an
 //! RVA. Every address printed carries its RVA too, for a live process's base.
 
+mod matcher;
+mod matrix;
+mod triage;
+
 use std::{
    collections::HashMap,
-   env,
+   convert::Infallible,
+   env::args_os,
    fs,
+   io::{
+      self,
+      Write,
+   },
+   path::{
+      Path,
+      PathBuf,
+   },
+   str::FromStr,
+   sync::LazyLock,
+   thread::{
+      Scope,
+      ScopedJoinHandle,
+   },
 };
 
 use misstep::{
@@ -64,68 +95,161 @@ use phoenix_sigs::{
    registry::GatewayRegistry,
 };
 use phoenix_themes::mobile::SlotMap;
+use pound::Parse;
 
-const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | events | commands | strings <text> | refs <addr> \
-                     [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | source \
-                     <path suffix> | colors]";
+/// Finds the code Sunbird hooks in a Discord binary.
+///
+/// With no command, dumps the gateway registry. Addresses are hex at the
+/// file's preferred base, and one below the base is an RVA.
+#[derive(Parse)]
+#[pound(name = "sigscan")]
+struct Cli {
+   /// a Discord library or executable, or an iOS Hermes bundle
+   binary:  PathBuf,
+   #[pound(subcommand)]
+   command: Option<Command>,
+}
+
+#[derive(Parse)]
+enum Command {
+   /// run all locators or repeat --only for exact names, exiting 1 on a miss
+   Check {
+      /// also write events to `<out>.events` after a full check
+      out:  Option<PathBuf>,
+      #[pound(long)]
+      only: Vec<String>,
+   },
+   /// print the gateway registry's event names, one per line
+   Events,
+   /// find where text sits, the code that loads it, and its functions
+   Strings { text: String },
+   /// find where a byte pattern like `48 8D ?? 05` matches in code
+   Scan {
+      #[pound(trailing)]
+      pattern: Vec<String>,
+   },
+   /// list the code and pointers that reference addr, or any of addr..end
+   Refs { addr: Addr, end: Option<Addr> },
+   /// disassemble count instructions from addr to its function's end
+   Dis {
+      addr:  Addr,
+      #[pound(default = "40")]
+      count: usize,
+   },
+   /// print count decoded index ops from addr
+   Ops {
+      addr:  Addr,
+      #[pound(default = "24")]
+      count: usize,
+   },
+   /// print an arm64 function with its outlined stubs inlined, from..to
+   Flat { from: Addr, to: Option<Addr> },
+   /// list the functions whose panic locations name a file ending in suffix
+   Source { suffix: String },
+   /// explain the function holding an address, or a locator's line in check
+   Explain {
+      /// a hex address, a locator name or `misses` for all failures
+      target: Explained,
+      /// this file's `check` output, for a locator
+      check:  Option<PathBuf>,
+      /// a build the locator passed on, then that build's `check` output
+      #[pound(long, num_args = 2, max_values = 2, value_name = "PATH")]
+      old:    Vec<PathBuf>,
+      #[pound(long)]
+      after:  Option<PathBuf>,
+      #[pound(long)]
+      brief:  bool,
+   },
+   /// find each function a locator found here on another build
+   Match {
+      new:       PathBuf,
+      old_check: PathBuf,
+      new_check: Option<PathBuf>,
+   },
+   /// print a mobile library's color tables
+   Colors,
+}
+
+/// A hex address, either at the file's preferred base or an RVA below it.
+#[derive(Clone, Copy)]
+struct Addr(usize);
+
+impl Addr {
+   const fn resolve(self, base: usize) -> usize {
+      if self.0 < base { base + self.0 } else { self.0 }
+   }
+}
+
+impl FromStr for Addr {
+   type Err = String;
+
+   fn from_str(text: &str) -> Result<Self, Self::Err> {
+      usize::from_str_radix(text.trim_start_matches("0x"), 16)
+         .map(Self)
+         .map_err(|_| format!("{text} is not a hex address"))
+   }
+}
+
+/// What `explain` was given, an address when the text reads as hex.
+#[derive(Clone)]
+enum Explained {
+   Addr(Addr),
+   Locator(String),
+}
+
+impl FromStr for Explained {
+   type Err = Infallible;
+
+   fn from_str(text: &str) -> Result<Self, Self::Err> {
+      Ok(text
+         .parse()
+         .map_or_else(|_| Self::Locator(text.to_owned()), Self::Addr))
+   }
+}
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
-   let args = env::args().skip(1).collect::<Vec<String>>();
-   let path = args.first().context(USAGE)?;
-   let data = fs::read(path).with_context(|| format!("reading {path}"))?;
-   if data.starts_with(&ios::HERMES_MAGIC) {
-      let switch = ios::switch_entrypoint(&data).map_err(misstep::Report::msg)?;
-      println!(
-         "ok    {:<20} {:#x}",
-         "switch entrypoint", switch.default_config
-      );
-      return Ok(());
+
+   match args_os().nth(1).as_deref().and_then(|arg| arg.to_str()) {
+      Some("matrix") => matrix::run(),
+      Some("triage") => triage::run(),
+      _ => scan(Cli::parse()),
    }
-   let parsed = BinaryFile::parse(path, &data)?;
+}
+
+fn scan(cli: Cli) -> misstep::Result<()> {
+   if let Some(Command::Check { out: Some(_), only }) = &cli.command
+      && !only.is_empty()
+   {
+      return Err(misstep::Report::msg("a focused check cannot write events"));
+   }
+
+   let path = cli.binary.display().to_string();
+   let data = fs::read(&cli.binary).with_context(|| format!("reading {path}"))?;
+   if data.starts_with(&ios::HERMES_MAGIC) {
+      return hermes(&data, cli.command.as_ref());
+   }
+   let parsed = BinaryFile::parse(&path, &data)?;
    let image = parsed.image();
    let base = image.pdata.map_or(0, |pdata| pdata.image_base);
-   let addr = |at: usize| -> misstep::Result<usize> {
-      let text = args.get(at).context(USAGE)?;
-      let value = usize::from_str_radix(text.trim_start_matches("0x"), 16)
-         .with_context(|| format!("{text} is not a hex address"))?;
-      Ok(if value < base { base + value } else { value })
-   };
+   let index = || Index::new(image, isa_of(image, parsed.machine()));
    let tools = Tools {
       image,
       base,
       arm64: parsed.machine() == Machine::Aarch64,
    };
-   match args.get(1).map(String::as_str) {
-      None => dump(image, isa_of(image, parsed.machine())),
-      Some("events") => events(image),
-      Some("commands") => commands(&Index::new(image, isa_of(image, parsed.machine()))),
-      Some("check") => {
-         let macho = matches!(parsed, BinaryFile::MachO(_));
-         let family = if parsed.machine() == Machine::X86_64
-            || parsed.machine() == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
-         {
-            Family::Desktop
-         } else {
-            Family::Mobile
-         };
-         let ix = Index::new(image, isa_of(image, parsed.machine()));
-         check(image, &ix, family, parsed.machine(), macho)
-      },
-      Some("ops") => {
-         let ix = Index::new(image, isa_of(image, parsed.machine()));
-         let at = addr(2)?;
-         let count = args
-            .get(3)
-            .map_or(Ok(24), |count| count.parse::<usize>())
-            .context(USAGE)?;
-         ops(image, &ix, at, count);
+   let Some(command) = cli.command else {
+      return dump(image, isa_of(image, parsed.machine()));
+   };
+   match command {
+      Command::Events => events(image, &mut io::stdout().lock()),
+      Command::Check { out, only } => check_build(&parsed, out.as_deref(), &only),
+      Command::Ops { addr, count } => {
+         ops(image, &index(), addr.resolve(base), count);
          Ok(())
       },
-      Some("source") => {
-         let ix = Index::new(image, isa_of(image, parsed.machine()));
-         for func in ix.source(args.get(2).context(USAGE)?) {
+      Command::Source { suffix } => {
+         for func in index().source(&suffix) {
             let callees = func
                .calls()
                .iter()
@@ -140,34 +264,71 @@ fn main() -> misstep::Result<()> {
          }
          Ok(())
       },
-      Some("explain") => {
-         let ix = Index::new(image, isa_of(image, parsed.machine()));
-         explain(&ix, addr(2)?, base);
+      Command::Explain {
+         target: Explained::Addr(addr),
+         after,
+         brief,
+         ..
+      } => {
+         if after.is_some() || brief {
+            return Err(misstep::Report::msg("--after and --brief need a locator name"));
+         }
+
+         explain(&index(), addr.resolve(base), base);
          Ok(())
       },
-      Some("colors") => colors(&Index::new(image, isa_of(image, parsed.machine()))),
-      Some("strings") => tools.strings(args.get(2).context(USAGE)?),
-      Some("scan") => tools.scan(&args[2..].join(" ")),
-      Some("refs") => {
-         tools.refs(addr(2)?, args.get(3).map(|_| addr(3)).transpose()?);
+      Command::Explain {
+         target: Explained::Locator(locator),
+         check,
+         old,
+         after,
+         brief,
+      } => {
+         let check = check.context("explain <locator> needs this file's check output")?;
+         explain_locator(&index(), &locator, &check, &old, after.as_deref(), brief)
+      },
+      Command::Match {
+         new,
+         old_check,
+         new_check,
+      } => match_builds(&index(), &new, &old_check, new_check.as_deref()),
+      Command::Colors => colors(&index()),
+      Command::Strings { text } => tools.strings(&text),
+      Command::Scan { pattern } => tools.scan(&pattern.join(" ")),
+      Command::Refs { addr, end } => {
+         tools.refs(addr.resolve(base), end.map(|end| end.resolve(base)));
          Ok(())
       },
-      Some("dis") => {
-         let count = args
-            .get(3)
-            .map_or(Ok(40), |count| count.parse::<usize>())
-            .context(USAGE)?;
-         tools.dis(addr(2)?, count);
+      Command::Dis { addr, count } => {
+         tools.dis(addr.resolve(base), count);
          Ok(())
       },
-      Some("flat") if tools.arm64 => {
-         let from = addr(2)?;
-         let to = args.get(3).map_or(Ok(from + 0x400), |_| addr(3))?;
-         tools.flat(from, to);
+      Command::Flat { from, to } => {
+         if !tools.arm64 {
+            return Err(misstep::Report::msg("flat reads only arm64 binaries"));
+         }
+         let from = from.resolve(base);
+         tools.flat(from, to.map_or(from + 0x400, |to| to.resolve(base)));
          Ok(())
       },
-      Some(_) => Err(misstep::Report::msg(USAGE)),
    }
+}
+
+fn hermes(data: &[u8], command: Option<&Command>) -> misstep::Result<()> {
+   if let Some(Command::Check { only, .. }) = command
+      && only.iter().any(|name| name != "switch entrypoint")
+   {
+      return Err(misstep::Report::msg(
+         "Hermes only supports switch entrypoint",
+      ));
+   }
+
+   let switch = ios::switch_entrypoint(data).map_err(misstep::Report::msg)?;
+   println!(
+      "ok    {:<20} {:#x}",
+      "switch entrypoint", switch.default_config
+   );
+   Ok(())
 }
 
 const fn isa_of(image: &Image<'_>, machine: Machine) -> Isa {
@@ -180,6 +341,62 @@ const fn isa_of(image: &Image<'_>, machine: Machine) -> Isa {
       Machine::Aarch64 => Isa::Aarch64,
       Machine::Arm => Isa::Thumb2,
    }
+}
+
+/// `explain <locator> <check> [--old <binary> <check>]` on the build `ix`
+/// indexes.
+fn explain_locator(
+   ix: &Index<'_>,
+   locator: &str,
+   check: &Path,
+   old: &[PathBuf],
+   after: Option<&Path>,
+   brief: bool,
+) -> misstep::Result<()> {
+   let old_data = match old {
+      [binary, _] => {
+         let path = binary.display().to_string();
+         Some((
+            fs::read(binary).with_context(|| format!("reading {path}"))?,
+            path,
+         ))
+      },
+      _ => None,
+   };
+   let old_parsed = old_data
+      .as_ref()
+      .map(|(data, path)| BinaryFile::parse(path, data))
+      .transpose()?;
+   let old_ix = old_parsed
+      .as_ref()
+      .map(|parsed| Index::new(parsed.image(), isa_of(parsed.image(), parsed.machine())));
+   matcher::explain(
+      ix,
+      check,
+      locator,
+      old_ix.as_ref().zip(old.get(1).map(PathBuf::as_path)),
+      after,
+      brief,
+   )
+}
+
+/// `match <new binary> <old check> [new check]` from the build `old` indexes.
+fn match_builds(
+   old: &Index<'_>,
+   new: &Path,
+   old_check: &Path,
+   new_check: Option<&Path>,
+) -> misstep::Result<()> {
+   let new_path = new.display().to_string();
+   let new_data = fs::read(new).with_context(|| format!("reading {new_path}"))?;
+   let new_parsed = BinaryFile::parse(&new_path, &new_data)?;
+   let new_image = new_parsed.image();
+   matcher::run(
+      old,
+      &Index::new(new_image, isa_of(new_image, new_parsed.machine())),
+      old_check,
+      new_check,
+   )
 }
 
 /// What the function holding `addr` is reachable from: the panic locations,
@@ -243,6 +460,22 @@ fn explain(ix: &Index<'_>, addr: usize, base: usize) {
 /// access gate's title, which this test read before.
 const DESKTOP_GATE: &[u8] = b"discord_desktop_chat::";
 
+/// Locators of one `check`, each on its own thread, printed in the order they
+/// started.
+struct Checks<'scope, 'env> {
+   scope:   &'scope Scope<'scope, 'env>,
+   only:    &'scope [String],
+   pending: Vec<(&'static str, ScopedJoinHandle<'scope, Found<String>>)>,
+}
+
+impl<'scope> Checks<'scope, '_> {
+   fn report(&mut self, name: &'static str, run: impl FnOnce() -> Found<String> + Send + 'scope) {
+      if self.only.is_empty() || self.only.iter().any(|selected| selected == name) {
+         self.pending.push((name, self.scope.spawn(run)));
+      }
+   }
+}
+
 /// Runs every locator for `machine` and prints what each found.
 #[expect(clippy::too_many_lines, reason = "one report per locator")]
 fn check(
@@ -251,399 +484,428 @@ fn check(
    family: Family,
    machine: Machine,
    macho: bool,
+   only: &[String],
 ) -> misstep::Result<()> {
-   let mut missed = 0;
-   let mut report = |name: &str, found: Found<String>| {
-      match found {
-         Ok(detail) => println!("ok    {name:<20} {detail}"),
-         Err(why) => {
-            missed += 1;
-            println!("MISS  {name:<20} {why}");
-         },
-      }
-   };
    let at = |addr: usize| format!("{addr:#x}");
-   let registry = ix.registry();
-   report(
-      "gateway registry",
-      registry
+   let http = LazyLock::new(|| locate::http::http_transport(ix));
+   let gpui = LazyLock::new(|| locate::gpui::gpui(ix));
+   let layouts = LazyLock::new(|| {
+      gpui
          .as_ref()
-         .map(|registry| format!("{} events", registry.iter().count()))
-         .map_err(Clone::clone),
-   );
-   report(
-      "handler ok word",
-      registry
-         .as_ref()
-         .map_err(Clone::clone)
-         .and_then(|registry| registry.ok_word(image, ix.isa))
-         .map(|word| format!("{word:#x}")),
-   );
-   match machine {
-      Machine::X86_64 => {
-         let abi = x86::Abi::of(image);
-         if abi == x86::Abi::Win64 {
-            report(
-               "Windows restart",
-               locate::windows_restart_script(image).map(at),
-            );
-         }
-         if macho {
-            report(
-               "relaunch",
-               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
-            );
-         }
-         let http = locate::http::http_transport(ix);
-         report(
-            "http transport",
-            http.as_ref().map_err(Clone::clone).and_then(|http| {
-               locate::entry_moved(image, http.send_fn)
-                  .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
-            }),
-         );
-         report(
-            "http responses",
-            http.as_ref().map_err(Clone::clone).and_then(|http| {
-               http
-                  .response
-                  .clone()
-                  .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
-                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
-            }),
-         );
-         report(
-            "plugin requests",
-            http
-               .as_ref()
-               .map_err(Clone::clone)
-               .and_then(|http| locate::http::plugin_requests(ix, http))
-               .map(|found| format!("{found:x?}")),
-         );
-         report(
-            "gateway send",
-            locate::gateway::send(ix).map(|gw| {
-               format!(
-                  "{} ({} slots, ok {:#x})",
-                  at(gw.start_send_fn),
-                  gw.start_send_slots.len(),
-                  gw.ok_tag
-               )
-            }),
-         );
-         report(
-            "dispatch observers",
-            locate::gateway::dispatch_observers(ix)
-               .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock)),
-         );
-         report(
-            "host allocator",
-            match http
-               .as_ref()
-               .ok()
-               .map(|http| (http.host_alloc, http.host_dealloc))
-            {
-               Some((Some(alloc), Some(dealloc))) => {
-                  Ok(format!("alloc {}, dealloc {}", at(alloc), at(dealloc)))
-               },
-               Some((alloc, dealloc)) => {
-                  Err(format!(
-                     "alloc {}, dealloc {}",
-                     alloc.map_or_else(|| "missing".to_owned(), at),
-                     dealloc.map_or_else(|| "missing".to_owned(), at)
-                  ))
-               },
-               None => Err("no http transport".to_owned()),
-            },
-         );
-         report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
-         if abi == x86::Abi::SysV && !macho {
-            report(
-               "va scaler lookup",
-               locate::video::va_scaler(ix).map(|skip| at(skip.site)),
-            );
-         }
-         let gpui = locate::gpui::gpui(ix);
-         let layouts = gpui
+         .map_err(|_| "needs the GPUI builders".to_owned())
+         .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui))
+   });
+   let header = LazyLock::new(|| locate::header::message_header(ix));
+   let missed = std::thread::scope(|scope| {
+      let mut checks = Checks {
+         scope,
+         only,
+         pending: Vec::new(),
+      };
+      checks.report("gateway registry", || {
+         ix.registry()
             .as_ref()
-            .map_err(|_| "needs the builders".to_owned())
-            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
-         report(
-            "gpui layouts",
-            layouts
-               .as_ref()
-               .map(|l| format!("{:x?} {:x?} {:x?}", l.div, l.switch, l.button))
-               .map_err(Clone::clone),
-         );
-         report(
-            "style offsets",
-            layouts
-               .as_ref()
-               .map(|l| format!("{:x?}", l.style))
-               .map_err(|_| "needs the layouts".to_owned()),
-         );
-         report(
-            "hover style",
-            gpui.as_ref()
-               .ok()
-               .zip(layouts.as_ref().ok())
-               .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
-               .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
-               .map(|hover| {
-                  let init = hover.default.map_or_else(|| "inlined".to_owned(), at);
-                  format!("slot +{:#x}, initializer {init}", hover.slot)
-               }),
-         );
-         report(
-            "img builders",
-            layouts
-               .as_ref()
-               .map_err(|_| "needs the layouts".to_owned())
-               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
-               .map(|img| format!("{img:x?}")),
-         );
-         report(
-            "icon names",
-            locate::menu::icon_names(image).map(|names| format!("{} names", names.len())),
-         );
-         report(
-            "native modal",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs the builders".to_owned())
-               .and_then(|gpui| {
-                  let layouts = layouts
-                     .as_ref()
-                     .map_err(|_| "needs the layouts".to_owned())?;
-                  locate::modal::modal(ix, gpui.div_into_any, &layouts.div)
+            .map(|registry| format!("{} events", registry.iter().count()))
+            .map_err(Clone::clone)
+      });
+      checks.report("handler ok word", || {
+         ix.registry()
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|registry| registry.ok_word(image, ix.isa))
+            .map(|word| format!("{word:#x}"))
+      });
+      match machine {
+         Machine::X86_64 => {
+            let abi = x86::Abi::of(image);
+            if abi == x86::Abi::Win64 {
+               checks.report("Windows restart", || {
+                  locate::windows_restart_script(image).map(at)
+               });
+            }
+            if macho {
+               checks.report("relaunch", || {
+                  locate::macos::relaunch(ix).map(|found| format!("{found:x?}"))
+               });
+            }
+            checks.report("http transport", || {
+               http.as_ref().map_err(Clone::clone).and_then(|http| {
+                  locate::entry_moved(image, http.send_fn)
+                     .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
                })
-               .map(|found| modal_line(&found)),
-         );
-         let header = locate::header::message_header(ix);
-         report(
-            "header name style",
-            header
-               .as_ref()
-               .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| locate::header::name_style(ix, header))
-               .map(|style| {
+            });
+            checks.report("http responses", || {
+               http.as_ref().map_err(Clone::clone).and_then(|http| {
+                  http
+                     .response
+                     .clone()
+                     .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                     .map_err(|err| format!("{} {err}", at(http.poll_fn)))
+               })
+            });
+            checks.report("plugin requests", || {
+               http
+                  .as_ref()
+                  .map_err(Clone::clone)
+                  .and_then(|http| locate::http::plugin_requests(ix, http))
+                  .map(|found| format!("{found:x?}"))
+            });
+            checks.report("gateway send", || {
+               locate::gateway::send(ix).map(|gw| {
                   format!(
-                     "typography {} style {:#x}, scale {}, line_height {} {}px",
-                     at(style.typography),
-                     style.style,
-                     at(style.scale),
-                     at(style.line_height),
-                     style.height
+                     "{} ({} slots, ok {:#x})",
+                     at(gw.start_send_fn),
+                     gw.start_send_slots.len(),
+                     gw.ok_tag
                   )
-               }),
-         );
-      },
-      // Desktop Phoenix built for arm64, on macOS or Linux.
-      Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
-         // macOS re-execs itself with its malloc settings; Linux doesn't.
-         if macho {
-            report(
-               "malloc re-exec",
-               image
-                  .find_data(phoenix_sigs::MACOS_REEXEC.as_bytes())
-                  .first()
-                  .map(|&found| at(found))
-                  .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
-            );
-            report(
-               "malloc settings",
-               image
-                  .find_data(phoenix_sigs::MACOS_MALLOC.as_bytes())
-                  .first()
-                  .map(|&found| at(found))
-                  .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
-            );
-         }
-         let http = locate::http::http_transport(ix);
-         report(
-            "http transport",
-            http.as_ref().map_err(Clone::clone).map(|http| {
-               format!(
-                  "send {} ({} slots), poll {} ({} slots), request {:x?}",
-                  at(http.send_fn),
-                  http.send_slots.len(),
-                  at(http.poll_fn),
-                  http.poll_slots.len(),
-                  http.request
-               )
-            }),
-         );
-         report(
-            "http responses",
-            http.as_ref().map_err(Clone::clone).and_then(|http| {
-               http
-                  .response
-                  .clone()
-                  .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
-                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
-            }),
-         );
-         report(
-            "plugin requests",
-            http
-               .as_ref()
-               .map_err(Clone::clone)
-               .and_then(|http| locate::http::plugin_requests(ix, http))
-               .map(|found| format!("{found:x?}")),
-         );
-         report(
-            "gateway send",
-            locate::gateway::send(ix).map(|gw| {
-               format!(
-                  "{} ({} slots, ok {:#x})",
-                  at(gw.start_send_fn),
-                  gw.start_send_slots.len(),
-                  gw.ok_tag
-               )
-            }),
-         );
-         report(
-            "dispatch observers",
-            locate::gateway::dispatch_observers(ix)
-               .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock)),
-         );
-         let gpui = locate::gpui::gpui(ix);
-         report(
-            "host allocator",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs gpui builders".to_owned())
-               .and_then(|gpui| locate::http::host_allocator(ix, gpui.alloc_or_oom))
-               .map(|(alloc, dealloc)| format!("alloc {}, dealloc {}", at(alloc), at(dealloc))),
-         );
-         let gpui_layout = gpui
-            .as_ref()
-            .map_err(|_| "needs gpui builders".to_owned())
-            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
-         report(
-            "gpui layouts",
-            gpui_layout
-               .as_ref()
-               .map(|layout| format!("{layout:x?}"))
-               .map_err(Clone::clone),
-         );
-         report(
-            "scale fade",
-            locate::scale_fade::scale_fade(ix).map(|sf| {
-               format!(
-                  "{} (loc {}) {:x?}",
-                  at(sf.into_any),
-                  sf.caller_loc.map_or_else(|| "none".to_owned(), at),
-                  sf.layout
-               )
-            }),
-         );
-         report(
-            "native modal",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs gpui builders".to_owned())
-               .and_then(|gpui| {
-                  let layout = gpui_layout
-                     .as_ref()
-                     .map_err(|_| "needs gpui layouts".to_owned())?;
-                  locate::modal::modal(ix, gpui.div_into_any, &layout.div)
                })
-               .map(|found| modal_line(&found)),
-         );
-         report(
-            "img builders",
-            gpui_layout
-               .as_ref()
-               .map_err(|_| "needs gpui layouts".to_owned())
-               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
-               .map(|img| format!("{img:x?}")),
-         );
-         report(
-            "mouse down",
-            gpui_layout
-               .as_ref()
-               .map_err(|_| "needs gpui layouts".to_owned())
-               .and_then(|layout| locate::modal::dismiss(ix, &layout.div))
-               .map(|dismiss| format!("{dismiss:x?}")),
-         );
-         report(
-            "message json",
-            locate::message::message_writer(ix).map(|found| format!("{found:x?}")),
-         );
-         report(
-            "access enforced",
-            phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start)),
-         );
-         if macho {
-            report(
-               "pages under frame",
-               locate::macos::pages_under_frame(ix).map(at),
-            );
-            report(
-               "relaunch",
-               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
-            );
-         } else if image.format != Format::Pe {
-            report(
-               "va scaler",
-               locate::video::va_scaler(ix).map(|skip| at(skip.site)),
-            );
-         }
-      },
-      Machine::Aarch64 if macho => {
-         report(
-            "guest bridge",
-            ios::bridge(image).map(|bridge| {
-               format!(
-                  "{:#x}, vtable {:#x}, dispatch at +{:#x}, host vtable {:#x}",
-                  bridge.call, bridge.vtable, bridge.dispatch, bridge.host_vtable
-               )
-            }),
-         );
-         let names = ["Networking.request", "@http", "headers"];
-         report("host names", match ios::host_names(image, &names)[..] {
-            [Some(request), Some(http), Some(headers)] => {
-               Ok(format!(
-                  "request {request}, @http {http}, headers {headers}"
-               ))
-            },
-            ref numbers => Err(format!("{names:?} read as {numbers:?}")),
+            });
+            checks.report("gateway receive", || {
+               locate::gateway::recv(ix).map(|recv| {
+                  recv
+                     .streams
+                     .iter()
+                     .map(|stream| {
+                        format!("{} ({} slots)", at(stream.poll_next), stream.slots.len())
+                     })
+                     .collect::<Vec<_>>()
+                     .join(", ")
+               })
+            });
+            checks.report("dispatch observers", || {
+               locate::gateway::dispatch_observers(ix)
+                  .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock))
+            });
+            checks.report("host allocator", || {
+               match http
+                  .as_ref()
+                  .ok()
+                  .map(|http| (http.host_alloc, http.host_dealloc))
+               {
+                  Some((Some(alloc), Some(dealloc))) => {
+                     Ok(format!("alloc {}, dealloc {}", at(alloc), at(dealloc)))
+                  },
+                  Some((alloc, dealloc)) => {
+                     Err(format!(
+                        "alloc {}, dealloc {}",
+                        alloc.map_or_else(|| "missing".to_owned(), at),
+                        dealloc.map_or_else(|| "missing".to_owned(), at)
+                     ))
+                  },
+                  None => Err("no http transport".to_owned()),
+               }
+            });
+            checks.report("access enforced", || {
+               locate::access_enforced(ix)
+                  .map(|func| at(func.start))
+                  .or_else(|_| {
+                     locate::access_enforced_inline(ix)
+                        .map(|patches| format!("inline {patches:x?}"))
+                  })
+            });
+            if abi == x86::Abi::SysV && !macho {
+               checks.report("va scaler lookup", || {
+                  locate::video::va_scaler(ix).map(|skip| at(skip.site))
+               });
+            }
+            checks.report("gpui layouts", || {
+               layouts
+                  .as_ref()
+                  .map(|l| format!("{:x?} {:x?} {:x?}", l.div, l.switch, l.button))
+                  .map_err(Clone::clone)
+            });
+            checks.report("style offsets", || {
+               layouts
+                  .as_ref()
+                  .map(|l| format!("{:x?}", l.style))
+                  .map_err(|_| "needs the layouts".to_owned())
+            });
+            checks.report("hover style", || {
+               gpui
+                  .as_ref()
+                  .ok()
+                  .zip(layouts.as_ref().ok())
+                  .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
+                  .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
+                  .map(|hover| {
+                     let init = hover.default.map_or_else(|| "inlined".to_owned(), at);
+                     format!("slot +{:#x}, initializer {init}", hover.slot)
+                  })
+            });
+            checks.report("img builders", || {
+               layouts
+                  .as_ref()
+                  .map_err(|_| "needs the layouts".to_owned())
+                  .and_then(|l| locate::image::img_builders(ix, &l.div))
+                  .map(|img| format!("{img:x?}"))
+            });
+            checks.report("icon names", || {
+               locate::menu::icon_names(image).map(|names| format!("{} names", names.len()))
+            });
+            checks.report("native modal", || {
+               gpui
+                  .as_ref()
+                  .map_err(|_| "needs the builders".to_owned())
+                  .and_then(|gpui| {
+                     let layout = layouts
+                        .as_ref()
+                        .map_err(|_| "needs the layouts".to_owned())?;
+                     locate::modal::modal(ix, gpui.div_into_any, &layout.div)
+                  })
+                  .map(|found| modal_line(&found))
+            });
+            checks.report("header name style", || {
+               header
+                  .as_ref()
+                  .map_err(|_| "needs the message header".to_owned())
+                  .and_then(|header| locate::header::name_style(ix, header))
+                  .map(|style| {
+                     format!(
+                        "typography {} style {:#x}, scale {}, line_height {} {}px",
+                        at(style.typography),
+                        style.style,
+                        match style.scale {
+                           locate::header::Scale::Call(scale) => at(scale),
+                           locate::header::Scale::Inline {
+                              skip_second,
+                              read,
+                              first,
+                              second,
+                           } =>
+                              format!(
+                                 "inline (skip {}, read {}, {first:#x} {second:#x})",
+                                 at(skip_second),
+                                 at(read)
+                              ),
+                        },
+                        at(style.line_height),
+                        style.height
+                     )
+                  })
+            });
+         },
+         // Desktop Phoenix built for arm64, on macOS or Linux.
+         Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
+            // macOS re-execs itself with its malloc settings; Linux doesn't.
+            if macho {
+               checks.report("malloc re-exec", || {
+                  image
+                     .find_data(phoenix_sigs::MACOS_REEXEC.as_bytes())
+                     .first()
+                     .map(|&found| at(found))
+                     .ok_or_else(|| {
+                        "the loader waits for a re-exec this build never does".to_owned()
+                     })
+               });
+               checks.report("malloc settings", || {
+                  image
+                     .find_data(phoenix_sigs::MACOS_MALLOC.as_bytes())
+                     .first()
+                     .map(|&found| at(found))
+                     .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned())
+               });
+            }
+            checks.report("http transport", || {
+               http.as_ref().map_err(Clone::clone).map(|http| {
+                  format!(
+                     "send {} ({} slots), poll {} ({} slots), request {:x?}",
+                     at(http.send_fn),
+                     http.send_slots.len(),
+                     at(http.poll_fn),
+                     http.poll_slots.len(),
+                     http.request
+                  )
+               })
+            });
+            checks.report("http responses", || {
+               http.as_ref().map_err(Clone::clone).and_then(|http| {
+                  http
+                     .response
+                     .clone()
+                     .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                     .map_err(|err| format!("{} {err}", at(http.poll_fn)))
+               })
+            });
+            checks.report("plugin requests", || {
+               http
+                  .as_ref()
+                  .map_err(Clone::clone)
+                  .and_then(|http| locate::http::plugin_requests(ix, http))
+                  .map(|found| format!("{found:x?}"))
+            });
+            checks.report("gateway send", || {
+               locate::gateway::send(ix).map(|gw| {
+                  format!(
+                     "{} ({} slots, ok {:#x})",
+                     at(gw.start_send_fn),
+                     gw.start_send_slots.len(),
+                     gw.ok_tag
+                  )
+               })
+            });
+            checks.report("gateway receive", || {
+               locate::gateway::recv(ix).map(|recv| {
+                  recv
+                     .streams
+                     .iter()
+                     .map(|stream| {
+                        format!("{} ({} slots)", at(stream.poll_next), stream.slots.len())
+                     })
+                     .collect::<Vec<_>>()
+                     .join(", ")
+               })
+            });
+            checks.report("dispatch observers", || {
+               locate::gateway::dispatch_observers(ix)
+                  .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock))
+            });
+            checks.report("host allocator", || {
+               gpui
+                  .as_ref()
+                  .map_err(|_| "needs gpui builders".to_owned())
+                  .and_then(|gpui| locate::http::host_allocator(ix, gpui.alloc_or_oom))
+                  .map(|(alloc, dealloc)| format!("alloc {}, dealloc {}", at(alloc), at(dealloc)))
+            });
+            checks.report("gpui layouts", || {
+               layouts
+                  .as_ref()
+                  .map(|layout| format!("{layout:x?}"))
+                  .map_err(Clone::clone)
+            });
+            checks.report("scale fade", || {
+               locate::scale_fade::scale_fade(ix).map(|sf| {
+                  format!(
+                     "{} (loc {}) {:x?}",
+                     at(sf.into_any),
+                     sf.caller_loc.map_or_else(|| "none".to_owned(), at),
+                     sf.layout
+                  )
+               })
+            });
+            checks.report("native modal", || {
+               gpui
+                  .as_ref()
+                  .map_err(|_| "needs gpui builders".to_owned())
+                  .and_then(|gpui| {
+                     let layout = layouts
+                        .as_ref()
+                        .map_err(|_| "needs gpui layouts".to_owned())?;
+                     locate::modal::modal(ix, gpui.div_into_any, &layout.div)
+                  })
+                  .map(|found| modal_line(&found))
+            });
+            checks.report("img builders", || {
+               layouts
+                  .as_ref()
+                  .map_err(|_| "needs gpui layouts".to_owned())
+                  .and_then(|l| locate::image::img_builders(ix, &l.div))
+                  .map(|img| format!("{img:x?}"))
+            });
+            checks.report("mouse down", || {
+               layouts
+                  .as_ref()
+                  .map_err(|_| "needs gpui layouts".to_owned())
+                  .and_then(|layout| locate::modal::dismiss(ix, &layout.div))
+                  .map(|dismiss| format!("{dismiss:x?}"))
+            });
+            checks.report("access enforced", || {
+               phoenix_sigs::locate::access_enforced(ix)
+                  .map(|func| at(func.start))
+                  .or_else(|_| {
+                     phoenix_sigs::locate::access_enforced_inline(ix)
+                        .map(|patches| format!("inline {patches:x?}"))
+                  })
+            });
+            if macho {
+               checks.report("pages under frame", || {
+                  locate::macos::pages_under_frame(ix).map(|found| {
+                     match found {
+                        locate::macos::PagesGate::Func(func) => at(func),
+                        loads @ locate::macos::PagesGate::Loads(_) => format!("{loads:x?}"),
+                     }
+                  })
+               });
+               checks.report("relaunch", || {
+                  locate::macos::relaunch(ix).map(|found| format!("{found:x?}"))
+               });
+            } else if image.format != Format::Pe {
+               checks.report("va scaler", || {
+                  locate::video::va_scaler(ix).map(|skip| at(skip.site))
+               });
+            }
+         },
+         Machine::Aarch64 if macho => {
+            checks.report("guest bridge", || {
+               ios::bridge(image).map(|bridge| {
+                  format!(
+                     "{:#x}, vtable {:#x}, dispatch at +{:#x}, host vtable {:#x}",
+                     bridge.call, bridge.vtable, bridge.dispatch, bridge.host_vtable
+                  )
+               })
+            });
+            let names = ["Networking.request", "@http", "headers"];
+            checks.report("host names", move || {
+               match ios::host_names(image, &names)[..] {
+                  [Some(request), Some(http), Some(headers)] => {
+                     Ok(format!(
+                        "request {request}, @http {http}, headers {headers}"
+                     ))
+                  },
+                  ref numbers => Err(format!("{names:?} read as {numbers:?}")),
+               }
+            });
+            checks.report("access gate", || {
+               locate::mobile::access_gate(ix)
+                  .map(|[first, second]| format!("{first:#x}, {second:#x}"))
+            });
+            checks.report("build expiry", || {
+               locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}"))
+            });
+         },
+         Machine::Aarch64 | Machine::Arm => {},
+      }
+      if family == Family::Desktop && !macho && image.pdata.is_none() {
+         checks.report("wayland frame", || {
+            locate::wayland_frame(ix).map(|found| format!("{found:x?}"))
          });
-         report(
-            "access gate",
-            locate::mobile::access_gate(ix)
-               .map(|[first, second]| format!("{first:#x}, {second:#x}")),
-         );
-         report(
-            "build expiry",
-            locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}")),
-         );
-      },
-      Machine::Aarch64 | Machine::Arm => {},
-   }
-   if family == Family::Desktop && !macho && image.pdata.is_none() {
-      report(
-         "wayland frame",
-         locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
-      );
-      report(
-         "primary display",
-         locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
-      );
-   }
-   for locator in LOCATORS
-      .iter()
-      .filter(|locator| locator.families.contains(&family))
-   {
-      report(locator.name, (locator.run)(ix));
-   }
-   if family == Family::Mobile {
-      report(
-         "color slot list",
-         mobile_theme::color_tables(ix).and_then(|found| fits(ix, &found)),
-      );
-   }
+         checks.report("primary display", || {
+            locate::linux_primary_display(ix).map(|found| format!("{found:x?}"))
+         });
+      }
+      for locator in LOCATORS
+         .iter()
+         .filter(|locator| locator.families.contains(&family))
+      {
+         checks.report(locator.name, || (locator.run)(ix));
+      }
+      if family == Family::Mobile {
+         checks.report("color slot list", || {
+            mobile_theme::color_tables(ix).and_then(|found| fits(ix, &found))
+         });
+      }
+      for selected in only {
+         if !checks.pending.iter().any(|(name, _)| selected == name) {
+            return Err(misstep::Report::msg(format!(
+               "no locator {selected:?} on this platform"
+            )));
+         }
+      }
+
+      let mut missed = 0;
+      for (name, handle) in checks.pending {
+         let found = handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+         match found {
+            Ok(detail) => println!("ok    {name:<20} {detail}"),
+            Err(why) => {
+               missed += 1;
+               println!("MISS  {name:<20} {why}");
+            },
+         }
+      }
+      Ok(missed)
+   })?;
    if missed > 0 {
       return Err(misstep::Report::msg(format!(
          "{missed} locators missed this build"
@@ -663,18 +925,50 @@ fn ops(image: &Image<'_>, ix: &Index<'_>, at: usize, count: usize) {
    }
 }
 
-/// Prints the gateway registry's event names, one per line, for
-/// `plugin-harness`.
-fn events(image: &Image<'_>) -> misstep::Result<()> {
-   for (_, entry) in GatewayRegistry::locate(image)?.iter() {
-      println!("{}", entry.name);
-   }
+/// Runs [`check`], then with `out` writes `events` to `out.events`.
+fn check_build(
+   parsed: &BinaryFile<'_>,
+   out: Option<&Path>,
+   only: &[String],
+) -> misstep::Result<()> {
+   let image = parsed.image();
+   let machine = parsed.machine();
+   let family = if machine == Machine::X86_64
+      || machine == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
+   {
+      Family::Desktop
+   } else {
+      Family::Mobile
+   };
+   let ix = Index::new(image, isa_of(image, machine));
+   check(
+      image,
+      &ix,
+      family,
+      machine,
+      matches!(parsed, BinaryFile::MachO(_)),
+      only,
+   )?;
+   let Some(out) = out else {
+      return Ok(());
+   };
+   let mut buffer = Vec::new();
+   events(image, &mut buffer)?;
+   fs::write(beside(out, ".events"), &buffer)?;
    Ok(())
 }
 
-fn commands(ix: &Index<'_>) -> misstep::Result<()> {
-   for name in locate::commands::names(ix).map_err(misstep::Report::msg)? {
-      println!("{name}");
+fn beside(out: &Path, suffix: &str) -> PathBuf {
+   let mut name = out.as_os_str().to_owned();
+   name.push(suffix);
+   PathBuf::from(name)
+}
+
+/// Prints the gateway registry's event names, one per line, for
+/// `plugin-harness`.
+fn events(image: &Image<'_>, out: &mut impl Write) -> misstep::Result<()> {
+   for (_, entry) in GatewayRegistry::locate(image)?.iter() {
+      writeln!(out, "{}", entry.name)?;
    }
    Ok(())
 }
@@ -870,7 +1164,8 @@ impl Tools<'_> {
    }
 
    fn scan(&self, pattern: &str) -> misstep::Result<()> {
-      let pattern = Pattern::leak(pattern.to_owned()).context(USAGE)?;
+      let pattern = Pattern::leak(pattern.to_owned())
+         .with_context(|| format!("{pattern} is not a byte pattern"))?;
       let found = self.image.scan(pattern);
       println!("{} matches", found.len());
       for at in found.into_iter().take(64) {
@@ -992,7 +1287,7 @@ impl Tools<'_> {
 
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
-      "overlay {:#x} ({} args, scope {:x?}), push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, \
+      "overlay {:#x} ({} args, scope {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
        footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
       found.overlay_render,
       found.overlay_args,

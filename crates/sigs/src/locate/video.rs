@@ -27,13 +27,17 @@ use crate::{
    one,
 };
 
-/// `mov edi, 1`, the URI type Discord passes to `gst_uri_protocol_is_supported`
-/// before it falls back to downloading.
-const URI_SINK: [u8; 5] = [0xbf, 1, 0, 0, 0];
+/// `mov edi, <type>`, the URI type Discord passes to
+/// `gst_uri_protocol_is_supported` before it falls back to downloading.
+const MOV_EDI: u8 = 0xbf;
+const GST_URI_SINK: u8 = 1;
+const GST_URI_SRC: u8 = 2;
 
 /// The URI type the HTTP fallback asks `GStreamer` about, as a patch to 2.
+///
 /// Discord passes 1, `GST_URI_SINK`, so no HTTP source ever matches and every
-/// video downloads whole before it plays. 2 is `GST_URI_SRC`.
+/// video downloads whole before it plays. 2 is `GST_URI_SRC`, which 2.0.101557
+/// passes itself, and then the patch writes what is already there.
 pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
    let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
    let fallback = ix.literal(
@@ -50,16 +54,20 @@ pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
                   return None;
                };
                let call = rest.iter().position(flow::calls)?;
-               (kind.op == (Op::Imm { reg: arg0, value: 1 })
+               let passes_type = matches!(kind.op, Op::Imm { reg, .. } if reg == arg0)
+                  && matches!(
+                     ix.image.read(kind.at, 5),
+                     Some([MOV_EDI, GST_URI_SINK | GST_URI_SRC, 0, 0, 0])
+                  );
+               (passes_type
                   && rest[call].op == Op::Other
-                  && rest[..call].iter().all(|step| step.writes & 1 << arg0 == 0)
-                  && ix.image.read(kind.at, URI_SINK.len()) == Some(&URI_SINK[..]))
+                  && rest[..call].iter().all(|step| step.writes & 1 << arg0 == 0))
                .then_some(kind.at + 1)
             })
             .collect::<Vec<_>>()
       })
       .collect::<Vec<_>>();
-   CodePatch::at(ix, one("HTTP video source check", &sites)?, &[2])
+   CodePatch::at(ix, one("HTTP video source check", &sites)?, &[GST_URI_SRC])
 }
 
 /// The allowed `(plugin, element)` fallbacks, in Discord's order. Newer

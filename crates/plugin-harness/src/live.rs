@@ -26,7 +26,6 @@ use phoenix_runtime::{
 use serde::Deserialize;
 
 use crate::{
-   discord,
    probe::{
       self,
       Error,
@@ -42,8 +41,9 @@ use crate::{
    },
 };
 
-/// How long a client gets from its start to having the account signed in.
-const START: Duration = Duration::from_secs(180);
+/// How long a client gets from its start to having the account signed in. Windows under QEMU
+/// took 150 seconds to its first window, most of it the loader's first locator scan.
+const START: Duration = Duration::from_secs(if cfg!(windows) { 360 } else { 180 });
 /// How long the client gets to take in an event or a link.
 const TAKEN: Duration = Duration::from_secs(20);
 /// How long the client gets to draw a channel a link opened.
@@ -178,17 +178,20 @@ fn wait<T>(
    mut step: impl FnMut() -> Option<T>,
 ) -> Result<T, Error> {
    let start = Instant::now();
+   let mut poll = Duration::from_millis(25);
+
    loop {
       if let Some(found) = step() {
          return Ok(found);
       }
-      if start.elapsed() > limit {
+      if start.elapsed() >= limit {
          return Err(Error::Never {
             what,
             seconds: limit.as_secs(),
          });
       }
-      thread::sleep(Duration::from_millis(250));
+      thread::sleep(poll.min(limit.saturating_sub(start.elapsed())));
+      poll = (poll * 2).min(Duration::from_millis(250));
    }
 }
 
@@ -349,15 +352,9 @@ impl Live<'_> {
       })?;
       let token = token.trim();
       wait("the account signing in", START, || {
-         let guilds = ask(
-            shell,
-            token,
-            "POST",
-            "/commands",
-            br#"{"type":"list_guilds"}"#,
-         )
-         .ok()?;
-         discord::first_guild(&guilds)
+         probe::count(shell, token, "SELECT k FROM guilds")
+            .ok()
+            .filter(|&servers| servers > 0)
       })?;
       // Plugins start once the account is in.
       thread::sleep(probe::SETTLE);
@@ -403,8 +400,24 @@ impl Live<'_> {
       // A second start hands its link to the running client and ends, on
       // some builds only when that client does.
       thread::spawn(move || second.wait());
-      thread::sleep(DRAWN);
-      report.take(probe::canary(shell, token, self.canary)?);
+
+      report.take(probe::check_canary(shell, token, self.canary, || {
+         let start = Instant::now();
+
+         loop {
+            let log = ask(shell, token, "GET", "/logs", &[])?;
+            let remaining = (DRAWN + probe::DRAW).saturating_sub(start.elapsed());
+            let initialized = log.contains("canary: got cache");
+            let drew_message = log.contains("canary: drew message-");
+
+            if remaining.is_zero() || (initialized && drew_message) {
+               return Ok(log);
+            }
+
+            thread::sleep(remaining.min(Duration::from_millis(250)));
+         }
+      })?);
+
       report.take(probe::buttons(shell, token)?);
 
       let pushes = SAID

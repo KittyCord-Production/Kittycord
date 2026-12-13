@@ -28,7 +28,10 @@ use phoenix_runtime::{
    Platform,
    UiRefusal,
 };
-use phoenix_sigs::locate::gpui::composer_input::ComposerInput;
+use phoenix_sigs::locate::gpui::composer_input::{
+   ComposerInput,
+   Insert,
+};
 
 use crate::{
    Desktop,
@@ -215,7 +218,80 @@ struct BorrowedString {
    len:      usize,
 }
 
-type Insert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString);
+type BorrowedInsert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString);
+
+/// The `&mut dyn FnMut` GPUI's entity update calls with the leased state:
+/// the `&str` to insert, which the callback takes, the entity, and the flag
+/// it sets once it ran.
+#[repr(C)]
+struct InsertClosure {
+   text:   *mut [usize; 2],
+   entity: *const u8,
+   ran:    *mut bool,
+}
+
+type Update = unsafe extern "C" fn(
+   *mut c_void,
+   *const u8,
+   *const u8,
+   usize,
+   *mut InsertClosure,
+   *const c_void,
+);
+
+/// Inserts `text` into the editor `entity` the way the located `insert` does.
+///
+/// # Safety
+///
+/// `entity` and `app` are live, on GPUI's thread, with no lease on the
+/// entity held.
+unsafe fn insert_text(insert: Insert, entity: *const u8, app: *mut c_void, text: &str) -> bool {
+   match insert {
+      Insert::Borrowed(insert) => {
+         let string = BorrowedString {
+            capacity: text.len(),
+            bytes:    text.as_ptr(),
+            len:      text.len(),
+         };
+         // SAFETY: the located helper borrows the buffer for this call,
+         // updates the editor through GPUI and drops its own Context before
+         // returning.
+         unsafe {
+            std::mem::transmute::<usize, BorrowedInsert>(insert)(entity, app, &raw const string);
+         }
+         true
+      },
+      Insert::Update {
+         update,
+         name,
+         name_len,
+         vtable,
+      } => {
+         let mut words = [text.as_ptr() as usize, text.len()];
+         let mut ran = false;
+         let mut closure = InsertClosure {
+            text: &raw mut words,
+            entity,
+            ran: &raw mut ran,
+         };
+         // SAFETY: the locator checked that the callback behind `vtable`
+         // only inserts the closure's `&str`, clones the entity and sets the
+         // flag. `name` is the state's type name the update reports panics
+         // with.
+         unsafe {
+            std::mem::transmute::<usize, Update>(update)(
+               app,
+               entity,
+               ptr::with_exposed_provenance(name),
+               name_len,
+               &raw mut closure,
+               ptr::with_exposed_provenance(vtable),
+            );
+         }
+         ran
+      },
+   }
+}
 
 /// # Safety
 ///
@@ -253,22 +329,11 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    drop(pending);
    // SAFETY: the pane owns this editor entity. Its render has returned and
    // released its child leases. The Context still borrows the App.
-   let (editor, app, insert) = unsafe {
-      (
-         pane.add(input.editor),
-         cx.read(),
-         std::mem::transmute::<usize, Insert>(input.insert),
-      )
-   };
+   let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
    for edit in edits {
-      let string = BorrowedString {
-         capacity: edit.text.capacity(),
-         bytes:    edit.text.as_ptr(),
-         len:      edit.text.len(),
-      };
-      // SAFETY: the located helper borrows the buffer for this call, updates
-      // the editor through GPUI and drops its own Context before returning.
-      unsafe { insert(editor, app, &raw const string) };
-      let _ = edit.done.send(());
+      // SAFETY: as above, on GPUI's thread.
+      if unsafe { insert_text(input.insert, editor, app, &edit.text) } {
+         let _ = edit.done.send(());
+      }
    }
 }

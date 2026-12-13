@@ -38,7 +38,6 @@ use crate::{
 
 type ScrollNewFn = unsafe extern "C" fn() -> usize;
 type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
-type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
 
 /// What a code box needs to scroll itself while a drag runs past its sides.
 #[derive(Clone, Copy)]
@@ -196,7 +195,8 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
    }
    // SAFETY: `interactivity` is the div's live `Interactivity`, whose
    // `tracked_scroll_handle` starts empty and takes one counted reference;
-   // `push` is Discord's own listener `Vec` push, and `edge` lives forever.
+   // `push` was located for its mouse-move listeners, and `edge` lives
+   // forever.
    unsafe {
       let strong = std::ptr::with_exposed_provenance_mut::<usize>(edge.handle);
       strong.write(strong.read() + 1);
@@ -204,7 +204,8 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
          .add(layout.tracked)
          .cast::<usize>()
          .write_unaligned(edge.handle);
-      std::mem::transmute::<usize, PushFn>(edges.moves.push)(
+      crate::gpui::push_listener(
+         edges.moves.push,
          interactivity.add(edges.moves.listeners).cast::<c_void>(),
          std::ptr::from_ref(edge).cast_mut().cast::<u8>(),
          &raw const MOVE_VTBL,

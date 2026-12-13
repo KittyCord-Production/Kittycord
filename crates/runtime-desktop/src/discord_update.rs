@@ -12,18 +12,15 @@
 //! together.
 
 use std::{
-   fmt::Write as _,
    fs::{
       self,
       File,
    },
    io::{
-      BufReader,
       BufWriter,
       Write as _,
    },
    path::{
-      Component,
       Path,
       PathBuf,
    },
@@ -52,9 +49,15 @@ use sha2::{
    Sha256,
 };
 
-use crate::discord_pins::{
-   self,
-   parts,
+use crate::{
+   discord_pins::{
+      self,
+      parts,
+   },
+   distro::{
+      MAX_SIZE,
+      hex,
+   },
 };
 
 /// Discord's Phoenix manifest platform parameter for this OS.
@@ -78,9 +81,6 @@ const MANUAL_LABEL: &str = "manual.label";
 const CHUNK: u64 = 4 << 20;
 const RETRIES: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(2);
-/// Discord's packages are a few hundred MB, so a wrong `size` can't fill the
-/// disk.
-const MAX_SIZE: u64 = 1 << 30;
 
 #[derive(serde::Deserialize)]
 struct ManifestResponse {
@@ -796,13 +796,7 @@ fn allowed_url(url: &str) -> bool {
    {
       return path.starts_with("/distro/phoenix/");
    }
-   let Some(rest) = url.strip_prefix("https://") else {
-      return false;
-   };
-   let Some((host, path)) = rest.split_once('/') else {
-      return false;
-   };
-   host.ends_with(".dl2.discordapp.net") && path.starts_with("distro/phoenix/")
+   crate::distro::allowed_url(url)
 }
 
 pub fn cancel() {
@@ -974,44 +968,10 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
    Ok(())
 }
 
-/// Unpacks the `files/` of a package, a brotli-compressed tar, into `to`.
 fn unpack(package: &Path, to: &Path) -> Result<(), String> {
-   let file = File::open(package).map_err(|err| err.to_string())?;
-   let reader = brotli_decompressor::Decompressor::new(BufReader::new(file), 1 << 16);
-   let mut archive = tar::Archive::new(reader);
-   let unpacked = (|| -> std::io::Result<()> {
-      for entry in archive.entries()? {
-         let mut entry = entry?;
-         if !entry.header().entry_type().is_file() {
-            continue;
-         }
-         let path = entry.path()?.into_owned();
-         let Ok(rel) = path.strip_prefix("files") else {
-            continue;
-         };
-         if rel.as_os_str().is_empty()
-            || !rel
-               .components()
-               .all(|part| matches!(part, Component::Normal(_)))
-         {
-            continue;
-         }
-         let dest = to.join(rel);
-         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-         }
-         entry.unpack(&dest)?;
-      }
-      Ok(())
-   })();
-   unpacked.map_err(|err| format!("unpacking Discord's package: {err}"))
-}
-
-fn hex(bytes: &[u8]) -> String {
-   bytes.iter().fold(String::new(), |mut out, byte| {
-      let _ = write!(out, "{byte:02x}");
-      out
-   })
+   File::open(package)
+      .and_then(|file| crate::distro::unpack(file, to))
+      .map_err(|err| format!("unpacking Discord's package: {err}"))
 }
 
 /// The row's line, and the fraction downloaded while it downloads.
@@ -1173,19 +1133,5 @@ mod tests {
       assert!(parse_custom_manifest("canary ../2.0.1", &known).is_err());
       assert!(parse_custom_manifest("beta 2.0.1", &known).is_err());
       assert!(parse_custom_manifest("", &known).is_err());
-   }
-
-   #[test]
-   fn validates_discord_distro_urls() {
-      assert!(allowed_url(
-         "https://canary.dl2.discordapp.net/distro/phoenix/canary/win/x64/2.0.100809/full.distro"
-      ));
-      assert!(!allowed_url(
-         "http://canary.dl2.discordapp.net/distro/phoenix/canary/win/x64/2.0.100809/full.distro"
-      ));
-      assert!(!allowed_url(
-         "https://example.com/distro/phoenix/canary/win/x64/2.0.100809/full.distro"
-      ));
-      assert!(!allowed_url("https://canary.dl2.discordapp.net/other/file"));
    }
 }

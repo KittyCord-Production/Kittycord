@@ -34,7 +34,11 @@ jobs:
 
             - run: rustup toolchain install "$RUST-x86_64-pc-windows-msvc" --profile minimal
 
+            - run: git config --global core.symlinks true
+
             - run: cargo "+$RUST-x86_64-pc-windows-msvc" build --locked --release -p phoenix-loader -p phoenix-inject
+              env:
+                  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
             - run: |
                   mkdir out

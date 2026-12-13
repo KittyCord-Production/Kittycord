@@ -239,13 +239,13 @@ fn copies(ix: &Index<'_>, target: usize, regs: &flow::Regs) -> bool {
 
 /// The picker's render loads the search input's id, `gif-search`, and builds
 /// the bar from functions favorites mode's header calls too: callees of the
-/// render with exactly one other caller, itself called from a callee of the
-/// render. Older builds return the finished bar from one builder. 2498 only
-/// styles the bar there and adds the input and icon after it through two
-/// `Div::child` copies (two calls each, where the builder makes more), so the
-/// last of those in the render returns the finished bar. Only calls before
-/// the first exit count, since arm64 copies tail-jump to `memcpy` and macOS
-/// puts unwind cleanup after that jump.
+/// render with exactly one other caller, itself called from the render or a
+/// callee of it. Older builds return the finished bar from one builder. 2498
+/// only styles the bar there and adds the input and icon after it through two
+/// `Div::child` copies (two or three calls each, where the builder makes
+/// more), so the last of those in the render returns the finished bar. Only
+/// calls before the first exit count, since arm64 copies tail-jump to `memcpy`
+/// and macOS puts unwind cleanup after that jump.
 fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
    let calls = render.calls();
    let found = calls
@@ -265,10 +265,11 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
             return false;
          };
          other.callers().iter().any(|caller| {
-            caller
-               .callers()
-               .iter()
-               .any(|grand| grand.start == render.start)
+            caller.start == render.start
+               || caller
+                  .callers()
+                  .iter()
+                  .any(|grand| grand.start == render.start)
                || calls.contains(&caller.start)
          })
       })
@@ -278,7 +279,7 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
       .into_iter()
       .filter_map(|callee| Some((callee, hot_calls(&ix.function(callee)?))))
       .filter(|&(_, hot)| hot > 0)
-      .partition(|&(_, hot)| hot <= 2);
+      .partition(|&(_, hot)| hot <= 3);
    let children = children
       .into_iter()
       .map(|(callee, _)| callee)

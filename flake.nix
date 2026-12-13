@@ -37,7 +37,7 @@
             }
           ))
           {
-            x86_64-linux = nixpkgs.lib.genAttrs [ "site" "site-prerelease" ] (
+            x86_64-linux = nixpkgs.lib.genAttrs [ "site" "site-prerelease" "site-local" ] (
               name:
               let
                 pkgsFor = forAllSystems (
@@ -60,6 +60,7 @@
                   rev = self.rev or self.dirtyRev;
                 };
                 prerelease = name == "site-prerelease";
+                local = name == "site-local";
               }
             );
           };
@@ -145,6 +146,13 @@
         };
         fenix = fenix.packages.aarch64-darwin;
         inherit crane;
+        inherit
+          (import ./nix/packages.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            fenix = fenix.packages.x86_64-linux;
+          })
+          plugins
+          ;
       };
 
       # Circus's jobsets on GitHub: main tags each new workspace version, the tag's push releases

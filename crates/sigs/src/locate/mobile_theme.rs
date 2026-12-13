@@ -742,6 +742,7 @@ mod tests {
          eh_frame_hdr:    None,
          arm_exidx:       None,
          pdata:           None,
+         guard_dispatch:  None,
          pointer_width:   width,
          function_starts: None,
          data_hits:       DataHits::default(),

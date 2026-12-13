@@ -274,6 +274,12 @@ pub fn follow(
          },
          _ => (None, None),
       };
+      let written = match step.op {
+         Op::Store { base, offset, .. } => [Some((base, offset)), None],
+         Op::StorePair { base, offset, .. } => [Some((base, offset)), Some((base, offset + 8))],
+         _ => [None; 2],
+      };
+      spills.retain(|slot| !written.contains(&Some(*slot)));
       copies &= !step.writes;
       if calls(step) && !probes_stack(isa, steps, index) {
          copies &= !isa.caller_saved();
@@ -306,4 +312,36 @@ pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
 #[cfg(not(desktop_locators))]
 pub(crate) const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
    false
+}
+
+/// Where `steps` first read or write through what `entry` held on entry.
+#[must_use]
+pub fn dereferenced(isa: Isa, steps: &[Step], entry: Reg) -> Option<usize> {
+   let mut found = None;
+   follow(isa, steps, entry, |step, holds| {
+      if found.is_none() && base(step.op).is_some_and(holds) {
+         found = Some(step.at);
+      }
+   });
+   found
+}
+
+/// The register `op` reads or writes memory through.
+#[must_use]
+pub const fn base(op: Op) -> Option<Reg> {
+   match op {
+      Op::Load { base, .. }
+      | Op::LoadIndexed { base, .. }
+      | Op::Store { base, .. }
+      | Op::LoadPair { base, .. }
+      | Op::StorePair { base, .. }
+      | Op::VecLoad { base, .. }
+      | Op::VecStore { base, .. }
+      | Op::VecLoadPair { base, .. }
+      | Op::VecStorePair { base, .. }
+      | Op::CmpMem { base, .. }
+      | Op::TestMem { base, .. }
+      | Op::Atomic { base, .. } => Some(base),
+      _ => None,
+   }
 }

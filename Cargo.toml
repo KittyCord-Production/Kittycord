@@ -26,7 +26,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.8.1"
+version = "0.8.2"
 
 [workspace.dependencies]
 android_logger          = { default-features = false, version = "0.15" }
@@ -56,6 +56,7 @@ phoenix-themes          = { path = "crates/themes" }
 phoenix-ui-desktop      = { path = "crates/ui-desktop" }
 phoenix-ui-mobile       = { path = "crates/ui-mobile" }
 phoenix-wire            = { path = "crates/wire" }
+pound                   = "0.6.2"
 proc-macro2             = "1"
 quote                   = "1"
 regress                 = "0.12"
@@ -76,8 +77,8 @@ wasmtime                = { default-features = false, features = [
   "runtime",
   "std"
 ], version = "51" }
-wasmparser              = { default-features = false, features = [ "component-model", "std" ], version = "0.263" }
-wit-component           = "0.263"
+wasmparser              = { default-features = false, features = [ "component-model", "std" ], version = "0.264" }
+wit-component           = "0.264"
 wit-parser              = "0.263"
 zip                     = { default-features = false, version = "9" }
 

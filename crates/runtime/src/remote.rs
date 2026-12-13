@@ -6,7 +6,10 @@
 //! since `/eval` runs with the Discord session.
 
 use std::{
-   collections::VecDeque,
+   collections::{
+      HashMap,
+      VecDeque,
+   },
    io::{
       BufRead,
       BufReader,
@@ -26,12 +29,17 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
-         AtomicBool,
+         AtomicU8,
+         AtomicU64,
          Ordering,
       },
    },
    thread,
-   time::Duration,
+   time::{
+      Duration,
+      SystemTime,
+      UNIX_EPOCH,
+   },
 };
 
 use serde::{
@@ -58,8 +66,13 @@ const MAX_BODY: usize = 4 << 20;
 const MAX_EVENTS_LOG: usize = 256;
 
 static SHELL: Mutex<Shell> = Mutex::new(Shell::Off);
-/// Trace producers read this on every event, so keep the disabled path lock-free.
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// [`Shell::bits`] of `SHELL`, which only [`enter`] stores. Trace producers
+/// read it on every event, so the path that records nothing takes no lock.
+static BITS: AtomicU8 = AtomicU8::new(0);
+/// The user's switch is on.
+const ON: u8 = 1;
+/// The listener thread is up.
+const BOUND: u8 = 2;
 
 static EVENTS: Ring = Ring::new(MAX_EVENTS_LOG);
 
@@ -67,6 +80,17 @@ static EVENTS: Ring = Ring::new(MAX_EVENTS_LOG);
 pub struct Ring {
    entries: LazyLock<Mutex<VecDeque<Box<RawValue>>>>,
    max:     usize,
+   next:    AtomicU64,
+}
+
+/// A [`Ring`] entry with what tells it apart from an identical one: its
+/// place in the ring's order and the Unix time in milliseconds it came in.
+#[derive(Serialize)]
+struct Stamped<'a, T> {
+   id:    u64,
+   time:  u64,
+   #[serde(flatten)]
+   entry: &'a T,
 }
 
 impl Ring {
@@ -75,16 +99,24 @@ impl Ring {
       Self {
          entries: LazyLock::new(|| Mutex::new(VecDeque::new())),
          max,
+         next: AtomicU64::new(1),
       }
    }
 
-   /// Keeps `entry` when the debug shell is on, dropping the oldest past the
-   /// capacity.
+   /// Keeps `entry` while the debug shell listens, dropping the oldest past
+   /// the capacity.
    pub fn push(&self, entry: &impl Serialize) {
-      if !enabled() {
+      if !listening() {
          return;
       }
-      let entry = match serde_json::value::to_raw_value(entry) {
+      let time = SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+         .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+      let entry = match serde_json::value::to_raw_value(&Stamped {
+         id: self.next.fetch_add(1, Ordering::Relaxed),
+         time,
+         entry,
+      }) {
          Ok(entry) => entry,
          Err(err) => {
             log::warn!("remote: a debug entry did not serialize: {err}");
@@ -140,8 +172,13 @@ pub type Reply = (&'static str, &'static str, Vec<u8>);
 #[derive(Serialize)]
 #[serde(tag = "source", rename_all = "camelCase")]
 pub enum Trace<'a> {
-   /// A gateway event, by name and payload size.
-   Gateway { event: &'a str, bytes: usize },
+   /// A gateway event, by name, payload size and what it is about.
+   Gateway {
+      event: &'a str,
+      bytes: usize,
+      #[serde(flatten)]
+      about: About,
+   },
    /// One of Discord's own API requests.
    Http {
       method: &'a str,
@@ -150,7 +187,51 @@ pub enum Trace<'a> {
    },
 }
 
-/// Records `trace` into the debug event log when the debug shell is on.
+/// What a gateway event is about: the ids at the top of its payload, and of
+/// the user or author it carries, and a presence's status. Never text a
+/// person wrote or a name, so it fits a [`Trace`].
+#[derive(Default, PartialEq, Eq, Debug, Serialize)]
+pub struct About {
+   #[serde(skip_serializing_if = "Option::is_none")]
+   guild:   Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   channel: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   user:    Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   message: Option<String>,
+   /// The payload's own `id`, which names the message, role, channel or
+   /// whatever else the event is about. Not `id`, which is the entry's.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   object:  Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   status:  Option<String>,
+}
+
+impl About {
+   /// Reads `payload`'s top level, leaving out what does not parse.
+   #[must_use]
+   pub fn of(payload: &str) -> Self {
+      let Ok(top) = serde_json::from_str::<HashMap<&str, &RawValue>>(payload) else {
+         return Self::default();
+      };
+      let text = |key: &str| top.get(key).and_then(|raw| serde_json::from_str(raw.get()).ok());
+      let id_in = |key: &str| {
+         let object: HashMap<&str, &RawValue> = serde_json::from_str(top.get(key)?.get()).ok()?;
+         serde_json::from_str(object.get("id")?.get()).ok()
+      };
+      Self {
+         guild:   text("guild_id"),
+         channel: text("channel_id"),
+         user:    text("user_id").or_else(|| id_in("author")).or_else(|| id_in("user")),
+         message: text("message_id"),
+         object:  text("id"),
+         status:  text("status"),
+      }
+   }
+}
+
+/// Records `trace` into the debug event log while the debug shell listens.
 pub fn record(trace: &impl Serialize) {
    EVENTS.push(trace);
 }
@@ -171,25 +252,60 @@ enum Shell {
    Stopping(SocketAddr),
 }
 
+impl Shell {
+   const fn bits(&self) -> u8 {
+      match self {
+         Self::Off => 0,
+         Self::Armed => ON,
+         Self::Listening(_) => ON | BOUND,
+         Self::Stopping(_) => BOUND,
+      }
+   }
+}
+
 fn shell() -> MutexGuard<'static, Shell> {
    SHELL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Moves the shell to `next`. Every change of state goes through here, so
+/// [`enabled`] and [`listening`] never disagree with it.
+fn enter(state: &mut Shell, next: Shell) {
+   BITS.store(next.bits(), Ordering::Relaxed);
+   *state = next;
+}
+
+/// Whether the user's switch is on, with or without a listener.
 #[must_use]
 pub fn enabled() -> bool {
-   ENABLED.load(Ordering::Relaxed)
+   BITS.load(Ordering::Relaxed) & ON != 0
+}
+
+/// Whether the switch is on and a listener is up to read what is recorded.
+///
+/// Producers record on this and not on [`enabled`]: desktop restores the
+/// saved switch at every start and listens only once `DevTools` opens. A
+/// phone binds at launch whenever the switch is on, so there the switch
+/// alone counts and what plugins do while starting is still recorded.
+#[must_use]
+pub fn listening() -> bool {
+   let bits = BITS.load(Ordering::Relaxed);
+   if cfg!(any(target_os = "android", target_os = "ios")) {
+      bits & ON != 0
+   } else {
+      bits == ON | BOUND
+   }
 }
 
 /// Flips the switch without starting a listener.
 pub fn set_flag(on: bool) {
    let mut state = shell();
-   *state = match (on, &*state) {
+   let next = match (on, &*state) {
       (true, Shell::Off | Shell::Armed) => Shell::Armed,
       (true, Shell::Listening(addr) | Shell::Stopping(addr)) => Shell::Listening(*addr),
       (false, Shell::Off | Shell::Armed) => Shell::Off,
       (false, Shell::Listening(addr) | Shell::Stopping(addr)) => Shell::Stopping(*addr),
    };
-   ENABLED.store(on, Ordering::Relaxed);
+   enter(&mut state, next);
    drop(state);
    if !on {
       crate::traffic::clear();
@@ -346,7 +462,7 @@ pub fn ensure_started() {
          return;
       },
    };
-   *state = Shell::Listening(addr);
+   enter(&mut state, Shell::Listening(addr));
    drop(state);
    write_token_file();
    let _ = listener.set_nonblocking(true);
@@ -356,8 +472,7 @@ pub fn ensure_started() {
       loop {
          let mut state = shell();
          if matches!(*state, Shell::Stopping(_)) {
-            *state = Shell::Off;
-            ENABLED.store(false, Ordering::Relaxed);
+            enter(&mut state, Shell::Off);
             break;
          }
          drop(state);
@@ -774,6 +889,10 @@ enum ControlJson<'a> {
    Notice {
       danger: bool,
    },
+   Shortcut {
+      value:   &'a str,
+      default: &'a str,
+   },
 }
 
 #[derive(Serialize)]
@@ -824,6 +943,12 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
          Control::Number(value) => ControlJson::Number { value: *value },
          Control::Button => ControlJson::Button,
          Control::Notice { danger } => ControlJson::Notice { danger: *danger },
+         Control::Shortcut { keys, default } => {
+            ControlJson::Shortcut {
+               value: keys,
+               default,
+            }
+         },
       };
       Self {
          key: &setting.key,
@@ -910,7 +1035,7 @@ fn update_state() -> Reply {
 /// Installs a JS bundle, or a wasm component by its magic bytes.
 fn install(name: &str, body: &[u8]) -> Reply {
    let saved = if body.starts_with(crate::WASM_MAGIC) {
-      crate::save_wasm(name, body.to_vec())
+      crate::save_wasm(name, body)
    } else {
       save_js(name, body)
    };
@@ -1101,9 +1226,124 @@ pub fn err(status: &'static str, message: &str) -> Reply {
    )
 }
 
+/// The shell for tests, whose state is one per process while tests run in
+/// parallel.
+#[cfg(test)]
+pub(crate) mod testing {
+   use super::*;
+
+   static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+   /// Keeps other tests off the shell until dropped.
+   pub struct Held(#[expect(dead_code, reason = "held for its drop")] MutexGuard<'static, ()>);
+
+   /// Takes the shell switched off with nothing recorded, and leaves it so.
+   pub fn hold() -> Held {
+      let held = Held(ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner));
+      reset();
+      held
+   }
+
+   /// What [`ensure_started`] does once it has bound, with no socket behind
+   /// it: a test must not take the port of a client running on this machine.
+   pub fn listen() {
+      let mut state = shell();
+      if matches!(*state, Shell::Armed) {
+         enter(
+            &mut state,
+            Shell::Listening(SocketAddr::from(([127, 0, 0, 1], 0))),
+         );
+      }
+   }
+
+   // No listener thread runs here to leave `Stopping`, so switching off is
+   // not enough.
+   fn reset() {
+      enter(&mut shell(), Shell::Off);
+      clear_events();
+      crate::traffic::clear();
+   }
+
+   impl Drop for Held {
+      fn drop(&mut self) {
+         reset();
+      }
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn records_only_while_listening() {
+      let _shell = testing::hold();
+      let request = |channel: &str| {
+         let url = format!("https://discord.com/api/v9/channels/{channel}/pins");
+         crate::discord::watch_logged("GET", &url, &[], b"", None).is_some()
+      };
+      let requests = || String::from_utf8(crate::traffic::list().2).unwrap();
+      let event = |name: &str| {
+         record(&Trace::Gateway {
+            event: name,
+            bytes: 0,
+            about: About::default(),
+         });
+         String::from_utf8(EVENTS.recent(&format!("match={name}"), 50).2)
+            .unwrap()
+            .contains(name)
+      };
+
+      set_flag(true);
+      assert!(enabled());
+      assert!(!request("armed"));
+      assert!(!requests().contains("/channels/armed/pins"));
+      assert!(!event("ARMED_PROBE"));
+
+      testing::listen();
+      assert!(enabled());
+      assert!(request("listening"));
+      assert!(requests().contains("/channels/listening/pins"));
+      assert!(event("LISTENING_PROBE"));
+      let newest: serde_json::Value = serde_json::from_slice(&EVENTS.recent("", 1).2).unwrap();
+      assert!(newest[0]["id"].as_u64().is_some() && newest[0]["time"].as_u64().is_some());
+
+      set_flag(false);
+      assert!(!enabled());
+      assert!(!requests().contains("/channels/listening/pins"));
+      assert!(!request("stopping"));
+      assert!(!event("STOPPING_PROBE"));
+
+      set_flag(true);
+      assert!(request("again"));
+      assert!(requests().contains("/channels/again/pins"));
+      assert!(event("AGAIN_PROBE"));
+   }
+
+   #[test]
+   fn tells_what_an_event_is_about_without_its_text() {
+      let message = r#"{"id":"30","channel_id":"20","guild_id":"10","content":"secret","author":{"id":"40","username":"someone"}}"#;
+      assert_eq!(About::of(message), About {
+         guild: Some("10".into()),
+         channel: Some("20".into()),
+         user: Some("40".into()),
+         object: Some("30".into()),
+         ..About::default()
+      });
+      let presence = r#"{"user":{"id":"40"},"status":"idle","activities":[]}"#;
+      assert_eq!(About::of(presence), About {
+         user: Some("40".into()),
+         status: Some("idle".into()),
+         ..About::default()
+      });
+      // A status that is not text, and a payload that is not an object.
+      assert_eq!(About::of(r#"{"status":{"x":1},"user_id":"40"}"#), About {
+         user: Some("40".into()),
+         ..About::default()
+      });
+      assert_eq!(About::of("[1]"), About::default());
+      assert_eq!(About::of("not json"), About::default());
+   }
 
    #[test]
    fn validates_loopback_hosts_and_origins() {

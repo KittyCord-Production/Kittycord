@@ -50,7 +50,7 @@
     display: flex;
     align-items: center;
     gap: 14px;
-    height: 44px;
+    height: 52px;
     padding: 0 14px;
     background: var(--bar);
     border-bottom: 1px solid var(--line);
@@ -62,18 +62,18 @@
 
   /* Segmented controls: the panel tabs, log levels and detail tabs. */
   .levels { display: flex; padding: 2px; gap: 2px; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; }
-  .levels button { border: 0; border-radius: 5px; background: transparent; padding: 3px 10px; color: var(--muted); }
+  .levels button { border: 0; border-radius: 5px; background: transparent; padding: 5px 12px; color: var(--muted); }
   .levels button[aria-pressed="true"] { background: var(--raised); color: var(--text); box-shadow: 0 0 0 1px var(--line-strong); }
-  #tabs button { padding: 4px 14px; font-weight: 500; }
+  #tabs button { padding: 6px 16px; font-weight: 500; }
 
   button {
     font: inherit;
-    font-size: 12px;
+    font-size: 13px;
     color: var(--soft);
     background: var(--raised);
     border: 1px solid var(--line-strong);
     border-radius: 6px;
-    padding: 4px 10px;
+    padding: 6px 14px;
     cursor: pointer;
   }
   button:hover { color: var(--text); border-color: #3a3c43; }
@@ -82,16 +82,16 @@
   button:focus-visible, input:focus-visible, textarea:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   input[type="search"] {
     font: inherit;
-    font-size: 12px;
+    font-size: 13px;
     width: 220px;
     color: var(--text);
     background: var(--bg);
     border: 1px solid var(--line-strong);
     border-radius: 6px;
-    padding: 4px 9px;
+    padding: 6px 10px;
   }
   input[type="search"]::placeholder { color: var(--faint); }
-  label.follow { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+  label.follow { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; cursor: pointer; user-select: none; }
   label.follow input { accent-color: var(--accent); margin: 0; }
   .tools { display: flex; align-items: center; gap: 10px; }
   .hidden { display: none !important; }
@@ -182,8 +182,8 @@
   /* Network */
   #network { flex: 1; display: flex; min-height: 0; }
   #requests { flex: 1; min-width: 0; overflow: auto; }
-  #requests table { width: 100%; border-collapse: collapse; table-layout: fixed; font: 12px/1.5 var(--mono); }
-  #requests th {
+  :is(#requests, #events) table { width: 100%; border-collapse: collapse; table-layout: fixed; font: 12px/1.5 var(--mono); }
+  :is(#requests, #events) th {
     position: sticky;
     top: 0;
     z-index: 1;
@@ -196,11 +196,11 @@
     padding: 7px 10px;
     border-bottom: 1px solid var(--line);
   }
-  #requests td { padding: 5px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #requests tbody tr { cursor: default; }
-  #requests tbody tr:hover { background: var(--hover); }
-  #requests tbody tr.selected { background: var(--select); box-shadow: inset 2px 0 0 var(--accent); }
-  #requests tbody tr.failed .p { color: #ffb3b3; }
+  :is(#requests, #events) td { padding: 5px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  :is(#requests, #events) tbody tr { cursor: default; }
+  :is(#requests, #events) tbody tr:hover { background: var(--hover); }
+  :is(#requests, #events) tbody tr.selected { background: var(--select); box-shadow: inset 2px 0 0 var(--accent); }
+  :is(#requests, #events) tbody tr.failed .p { color: #ffb3b3; }
   .c-method { width: 82px; }
   .c-status { width: 74px; }
   .c-ms { width: 150px; }
@@ -238,6 +238,33 @@
   .took.slow .bar i { background: #e9b64999; }
   .took.very-slow span { color: var(--red); }
   .took.very-slow .bar i { background: #ff7b7b99; }
+  /* Events */
+  #events { flex: 1; min-height: 0; overflow: auto; }
+  #events tbody tr { cursor: pointer; }
+  #events tr.more td { white-space: normal; background: var(--panel); padding: 8px 14px; }
+  #events tr.more:hover { background: var(--panel); }
+  .c-src { width: 96px; }
+  .c-count { width: 82px; text-align: right; }
+  td.c-count { color: var(--soft); }
+  .d { color: var(--faint); }
+  .src-gateway { color: var(--violet); background: #c79bff14; }
+  .src-http { color: var(--blue); background: #7cb0ff14; }
+  .src-native { color: var(--amber); background: #e9b64914; }
+  #ev-count { white-space: nowrap; }
+  #ev-filter { width: 170px; }
+  #ev-group[aria-pressed="true"], #ev-pause[aria-pressed="true"] { color: var(--accent); border-color: #f2a33a66; }
+  /* Elements */
+  #elements { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; font: 13px/1.5 var(--mono); }
+  .node { display: flex; align-items: center; gap: 8px; padding: 3px 14px 3px 0; cursor: pointer; border-left: 3px solid transparent; }
+  .node:hover { background: var(--hover); }
+  .node.lit { background: #ff404026; border-left-color: var(--red); }
+  .node .caret { width: 26px; height: 26px; padding: 0; border: 0; background: transparent; color: var(--faint); flex: none; }
+  .node .caret:hover { color: var(--text); }
+  .node .name { color: var(--blue); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .node .times { color: var(--faint); font-size: 12px; flex: none; }
+  .node .copy { margin-left: auto; flex: none; opacity: 0; padding: 3px 10px; }
+  .node:hover .copy, .node .copy:focus-visible { opacity: 1; }
+  #el-record[aria-pressed="true"] { color: var(--red); border-color: #ff7b7b66; }
   .empty { color: var(--faint); padding: 28px 14px; margin: 0; text-align: center; }
 
   #detail {
@@ -361,6 +388,8 @@
   <div class="levels" id="tabs" role="group" aria-label="Panels">
     <button data-tab="console" aria-pressed="true">Console</button>
     <button data-tab="network" aria-pressed="false">Network</button>
+    <button data-tab="events" aria-pressed="false">Events</button>
+    <button data-tab="elements" aria-pressed="false">Elements</button>
   </div>
   <div class="status" id="status">Connected</div>
   <div class="spacer"></div>
@@ -382,8 +411,41 @@
     <input type="search" id="net-filter" placeholder="Filter, -term hides" aria-label="Filter requests, a leading minus hides matches" />
     <button id="net-clear" class="ghost" title="Clear the list">Clear</button>
   </div>
+  <div class="tools hidden" data-for="events">
+    <span id="ev-count" class="status"></span>
+    <div class="levels" id="ev-sources" role="group" aria-label="Sources">
+      <button data-source="all" aria-pressed="true">All</button>
+      <button data-source="gateway" aria-pressed="false">Gateway</button>
+      <button data-source="http" aria-pressed="false">HTTP</button>
+      <button data-source="native" aria-pressed="false">Hooks</button>
+    </div>
+    <input type="search" id="ev-filter" placeholder="Filter, -term hides" aria-label="Filter events, a leading minus hides matches" />
+    <button id="ev-group" class="ghost" aria-pressed="false" title="Count each event instead of listing every one">Group</button>
+    <button id="ev-pause" class="ghost" aria-pressed="false" title="Stop taking new events into the view">Pause</button>
+    <button id="ev-clear" class="ghost" title="Clear the list">Clear</button>
+  </div>
+  <div class="tools hidden" data-for="elements">
+    <span id="el-note" role="status"></span>
+    <span id="el-count" class="status"></span>
+    <input type="search" id="el-filter" placeholder="Filter IDs" aria-label="Filter element IDs" />
+    <button id="el-expand" class="ghost" title="Open or close every branch">Expand all</button>
+    <button id="el-unlight" class="ghost hidden" title="Stop painting over the selected element">Clear highlight</button>
+    <button id="el-reset" class="ghost" title="Forget what the recording saw">Reset</button>
+    <button id="el-record" aria-pressed="false" title="Record the IDs of the containers Discord lays out">Record</button>
+  </div>
 </header>
+<main id="elements" class="hidden" data-for="elements" role="tree" aria-label="Element IDs">
+  <div id="el-tree"></div>
+  <p class="empty" id="el-empty"></p>
+</main>
 <div id="console" data-for="console" role="log" aria-live="polite"></div>
+<main id="events" class="hidden" data-for="events">
+  <table>
+    <thead id="ev-head"></thead>
+    <tbody id="ev-rows"></tbody>
+  </table>
+  <p class="empty" id="ev-empty"></p>
+</main>
 <main id="network" class="hidden" data-for="network">
   <div id="requests">
     <table>
@@ -857,7 +919,7 @@ let menuEntry = null;
 let noteTimer = null;
 
 function showTab(name) {
-  tab = name === 'network' ? 'network' : 'console';
+  tab = ['network', 'events', 'elements'].includes(name) ? name : 'console';
   for (const button of document.querySelectorAll('#tabs button')) {
     button.setAttribute('aria-pressed', String(button.dataset.tab === tab));
   }
@@ -866,6 +928,8 @@ function showTab(name) {
   }
   try { localStorage.setItem('sunbird.tab', tab); } catch {}
   if (tab === 'network') pollNet();
+  else if (tab === 'events') pollEvents();
+  else if (tab === 'elements') elements();
   else if ($('follow').checked) view.scrollTop = view.scrollHeight;
 }
 
@@ -1088,9 +1152,10 @@ function snippet(found) {
 }
 
 function note(text) {
-  $('net-note').textContent = text;
+  const at = $(tab === 'elements' ? 'el-note' : 'net-note');
+  at.textContent = text;
   clearTimeout(noteTimer);
-  noteTimer = setTimeout(() => { $('net-note').textContent = ''; }, 3000);
+  noteTimer = setTimeout(() => { at.textContent = ''; }, 3000);
 }
 
 async function copy(text, what) {
@@ -1205,6 +1270,306 @@ for (const button of document.querySelectorAll('#tabs button')) {
   button.onclick = () => showTab(button.dataset.tab);
 }
 
+// Elements: the ID paths Discord's containers were laid out at while
+// recording, as a tree. Clicking one paints over it in Discord.
+let recorded = { supported: true, recording: false, lit: null, elements: [] };
+let lastElements = '';
+const open = new Set();
+const shut = new Set();
+let expandAll = false;
+const KEY = '\u0000';
+
+function selector(path) {
+  return path.map((name) => '#' + name).join(' ');
+}
+
+function elementTree() {
+  const root = { children: new Map(), total: 0 };
+  for (const seen of recorded.elements) {
+    let node = root;
+    seen.path.forEach((name, depth) => {
+      if (!node.children.has(name)) {
+        node.children.set(name, { name, path: seen.path.slice(0, depth + 1), count: 0, total: 0, children: new Map() });
+      }
+      node = node.children.get(name);
+      node.total += seen.count;
+    });
+    node.count += seen.count;
+  }
+  return root;
+}
+
+function renderElements() {
+  const query = $('el-filter').value.trim().toLowerCase();
+  const lit = recorded.lit ? recorded.lit.join(KEY) : null;
+  const record = $('el-record');
+  record.setAttribute('aria-pressed', String(recorded.recording));
+  record.textContent = recorded.recording ? 'Stop' : 'Record';
+  record.disabled = !recorded.supported;
+  $('el-unlight').classList.toggle('hidden', !recorded.lit);
+  $('el-count').textContent = recorded.elements.length ? recorded.elements.length + ' paths' : '';
+  const rows = [];
+  const matches = (node) => !query || node.name.toLowerCase().includes(query)
+    || [...node.children.values()].some(matches);
+  const walk = (node, depth) => {
+    const children = [...node.children.values()].filter(matches).sort((a, b) => b.total - a.total);
+    for (const child of children) {
+      const key = child.path.join(KEY);
+      const expanded = query || open.has(key) || (!shut.has(key) && (expandAll || depth < 2));
+      const row = document.createElement('div');
+      row.className = 'node' + (key === lit ? ' lit' : '');
+      row.setAttribute('role', 'treeitem');
+      row.style.paddingLeft = depth * 18 + 'px';
+      row.title = selector(child.path);
+      const caret = document.createElement('button');
+      caret.className = 'caret';
+      if (child.children.size) {
+        caret.textContent = expanded ? '▾' : '▸';
+        caret.setAttribute('aria-label', expanded ? 'Collapse' : 'Expand');
+        row.setAttribute('aria-expanded', String(Boolean(expanded)));
+        caret.onclick = (event) => {
+          event.stopPropagation();
+          if (expanded) { open.delete(key); shut.add(key); } else { shut.delete(key); open.add(key); }
+          renderElements();
+        };
+      } else {
+        caret.tabIndex = -1;
+      }
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = '#' + child.name;
+      const times = document.createElement('span');
+      times.className = 'times';
+      times.textContent = (child.count || child.total).toLocaleString() + '×';
+      const copyButton = document.createElement('button');
+      copyButton.className = 'ghost copy';
+      copyButton.textContent = 'Copy';
+      copyButton.title = 'Copy ' + selector(child.path);
+      copyButton.onclick = (event) => {
+        event.stopPropagation();
+        copy(selector(child.path), 'selector');
+      };
+      row.append(caret, name, times, copyButton);
+      row.onclick = () => {
+        const again = key === lit;
+        if (child.children.size) {
+          if (again) { open.delete(key); shut.add(key); } else { shut.delete(key); open.add(key); }
+        }
+        light(again ? null : child.path);
+      };
+      rows.push(row);
+      if (expanded) walk(child, depth + 1);
+    }
+  };
+  walk(elementTree(), 0);
+  $('el-tree').replaceChildren(...rows);
+  $('el-empty').classList.toggle('hidden', rows.length > 0);
+  $('el-empty').textContent = !recorded.supported
+    ? 'Element rules are off on this build, so nothing can be recorded. The log says why.'
+    : recorded.elements.length
+      ? 'No ID matches the filter.'
+      : 'Press Record, then use Discord: the IDs of the containers it lays out show up here as a tree. Click one to paint it red in Discord.';
+}
+
+async function elements(path, body) {
+  try {
+    const opts = body && { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+    const text = await api(path || '/themes/elements', opts);
+    if (text === lastElements) return;
+    lastElements = text;
+    recorded = JSON.parse(text);
+    renderElements();
+  } catch (err) {
+    note('Elements: ' + err.message);
+  }
+}
+
+function light(path) {
+  return elements('/themes/elements/light', { path });
+}
+
+$('el-record').onclick = () => elements(null, { record: !recorded.recording });
+$('el-reset').onclick = () => elements(null, { record: recorded.recording, reset: true });
+$('el-unlight').onclick = () => light(null);
+$('el-expand').onclick = () => {
+  expandAll = !expandAll;
+  open.clear();
+  shut.clear();
+  if (!expandAll) recorded.elements.forEach((seen) => shut.add(seen.path[0]));
+  $('el-expand').textContent = expandAll ? 'Collapse all' : 'Expand all';
+  renderElements();
+};
+$('el-filter').oninput = renderElements;
+
+// Events: the debug shell's trace ring, by name and size only, never
+// payloads. Each poll returns its newest 256, merged here by id.
+const evRows = $('ev-rows');
+const traces = new Map();
+const MAX_TRACES = 2000;
+let evFloor = 0;
+let evNewest = 0;
+let evSource = 'all';
+let evGroup = false;
+let evPaused = false;
+let evOpen = null;
+let lastEvents = '';
+
+// What a gateway event is about, in the order it reads best.
+const ABOUT = [['status', 'status'], ['guild', 'guild'], ['channel', 'channel'], ['user', 'user'], ['message', 'message'], ['object', 'id']];
+
+// A name to list and group by, a detail line, and a size when there is one.
+function describe(entry) {
+  const { id, time, source, ...rest } = entry;
+  switch (source) {
+    case 'gateway': return [rest.event, ABOUT.filter(([key]) => rest[key] != null).map(([key, label]) => `${label} ${rest[key]}`).join('  '), rest.bytes];
+    case 'http': return [`${rest.method} ${rest.path}`, '', rest.bytes];
+    case 'native': return [`hook ${rest.hook} at ${rest.at}`, `${rest.args.join(' ')} from ${rest.caller}, thread ${rest.thread}`, null];
+    default: return [source, JSON.stringify(rest), null];
+  }
+}
+
+function headRow(...columns) {
+  const row = document.createElement('tr');
+  row.append(...columns.map(([text, className]) => {
+    const th = document.createElement('th');
+    th.textContent = text;
+    th.className = className;
+    return th;
+  }));
+  return row;
+}
+
+function renderEvents() {
+  const terms = $('ev-filter').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const wanted = terms.filter((term) => !term.startsWith('-'));
+  const unwanted = terms.filter((term) => term.length > 1 && term.startsWith('-')).map((term) => term.slice(1));
+  const shown = [...traces.values()]
+    .filter((entry) => {
+      if (entry.id <= evFloor || (evSource !== 'all' && entry.source !== evSource)) return false;
+      const [name, detail] = describe(entry);
+      const text = `${entry.source} ${name} ${detail}`.toLowerCase();
+      return wanted.every((term) => text.includes(term)) && !unwanted.some((term) => text.includes(term));
+    })
+    .sort((a, b) => b.id - a.id);
+  $('ev-count').textContent = shown.length ? `${shown.length.toLocaleString()} events` : '';
+  const badge = (source) => span('badge src-' + source, source);
+  if (evGroup) {
+    const groups = new Map();
+    for (const entry of shown) {
+      const [name, , bytes] = describe(entry);
+      const key = entry.source + KEY + name;
+      const group = groups.get(key) ?? { source: entry.source, name, count: 0, bytes: 0, time: entry.time };
+      group.count++;
+      group.bytes += bytes ?? 0;
+      groups.set(key, group);
+    }
+    $('ev-head').replaceChildren(headRow(['Source', 'c-src'], ['Name', ''], ['Count', 'c-count'], ['Size', 'c-size'], ['Last', 'c-time']));
+    evRows.replaceChildren(...[...groups.values()].sort((a, b) => b.count - a.count).map((group) => {
+      const row = document.createElement('tr');
+      row.dataset.name = group.name;
+      row.title = 'List these';
+      row.append(
+        holding('c-src', badge(group.source)),
+        holding('', span('p', group.name)),
+        cell(group.count.toLocaleString(), 'c-count'),
+        cell(group.bytes ? size(group.bytes) : '', 'c-size'),
+        cell(new Date(group.time).toLocaleTimeString(), 'c-time'),
+      );
+      return row;
+    }));
+  } else {
+    $('ev-head').replaceChildren(headRow(['Source', 'c-src'], ['Name', ''], ['Size', 'c-size'], ['Time', 'c-time']));
+    evRows.replaceChildren(...shown.flatMap((entry) => {
+      const [name, detail, bytes] = describe(entry);
+      const row = document.createElement('tr');
+      row.dataset.id = entry.id;
+      row.classList.toggle('selected', entry.id === evOpen);
+      const what = holding('', span('p', name));
+      if (detail) what.append(' ', span('d', detail));
+      what.title = detail ? `${name} ${detail}` : name;
+      row.append(
+        holding('c-src', badge(entry.source)),
+        what,
+        cell(bytes == null ? '' : size(bytes), 'c-size'),
+        cell(new Date(entry.time).toLocaleTimeString(), 'c-time'),
+      );
+      if (entry.id !== evOpen) return [row];
+      const more = document.createElement('tr');
+      more.className = 'more';
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.append(treeOf(entry, true));
+      more.append(td);
+      return [row, more];
+    }));
+  }
+  $('ev-empty').classList.toggle('hidden', shown.length > 0);
+  $('ev-empty').textContent = traces.size > 0 && [...traces.keys()].some((id) => id > evFloor)
+    ? 'No event matches the filter.'
+    : 'No events yet. Gateway events, Discord\'s API requests and calls into functions hooked with phoenix.native.hook show up here as they happen, by name and size only.';
+}
+
+async function pollEvents() {
+  if (evPaused) return;
+  try {
+    const text = await api('/events?limit=256');
+    if (text === lastEvents) return;
+    lastEvents = text;
+    const list = JSON.parse(text);
+    // A restarted Discord numbers its events from 1 again.
+    if ((list[0]?.id ?? 0) < evNewest) {
+      traces.clear();
+      evFloor = 0;
+    }
+    evNewest = list[0]?.id ?? evNewest;
+    for (const entry of list) traces.set(entry.id, entry);
+    const extra = traces.size - MAX_TRACES;
+    if (extra > 0) [...traces.keys()].sort((a, b) => a - b).slice(0, extra).forEach((id) => traces.delete(id));
+    renderEvents();
+  } catch (err) {
+    setOnline(false, err.message);
+  }
+}
+
+evRows.addEventListener('click', (event) => {
+  const row = event.target.closest('tr');
+  if (!row || row.classList.contains('more')) return;
+  if (row.dataset.name != null) {
+    $('ev-filter').value = row.dataset.name;
+    $('ev-group').click();
+    return;
+  }
+  const id = Number(row.dataset.id);
+  evOpen = evOpen === id ? null : id;
+  renderEvents();
+});
+for (const button of document.querySelectorAll('#ev-sources button')) {
+  button.onclick = () => {
+    evSource = button.dataset.source;
+    for (const other of document.querySelectorAll('#ev-sources button')) {
+      other.setAttribute('aria-pressed', String(other === button));
+    }
+    renderEvents();
+  };
+}
+$('ev-filter').addEventListener('input', renderEvents);
+$('ev-group').onclick = () => {
+  evGroup = !evGroup;
+  $('ev-group').setAttribute('aria-pressed', String(evGroup));
+  renderEvents();
+};
+$('ev-pause').onclick = () => {
+  evPaused = !evPaused;
+  $('ev-pause').setAttribute('aria-pressed', String(evPaused));
+  $('ev-pause').textContent = evPaused ? 'Resume' : 'Pause';
+  if (!evPaused) pollEvents();
+};
+$('ev-clear').onclick = () => {
+  evFloor = evNewest;
+  evOpen = null;
+  renderEvents();
+};
+
 let savedTab = 'console';
 try { savedTab = localStorage.getItem('sunbird.tab') || 'console'; } catch {}
 showTab(savedTab);
@@ -1213,6 +1578,8 @@ setInterval(() => {
   if (document.hidden) return;
   poll();
   if (tab === 'network') pollNet();
+  if (tab === 'events') pollEvents();
+  if (tab === 'elements' && recorded.recording) elements();
 }, 1500);
 prompt.focus();
 </script>

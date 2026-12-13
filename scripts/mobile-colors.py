@@ -43,11 +43,11 @@ OUT_DIR = REPO / "crates" / "themes" / "src" / "mobile"
 BASES = ["dark", "light", "midnight", "darker"]
 
 SOURCES = {
-   # Android alpha 359204; 359201 and iOS 358.0 have byte-identical tables.
+   # Android alpha 359211, which added 6 slots over 359204's 463.
    "android": {
-      "file": "android-359204/config.arm64_v8a.apk",
-      "url": "https://tracker.vendetta.rocks/tracker/download/359204/config.arm64_v8a",
-      "sha256": "497b81b5cabbeb76aae9a17b63a4fcf19415045efded77c56171a0319e514334",
+      "file": "android-359211/config.arm64_v8a.apk",
+      "url": "https://tracker.vendetta.rocks/tracker/download/359211/config.arm64_v8a",
+      "sha256": "287f15e76cf4da8bb58e9949430354da1cf3a3ad37dc64178f7b43df9aa771ec",
       "member": "lib/arm64-v8a/libapp.so",
    },
    # The web/discord.json pin for macos-aarch64 (2.0.100825).

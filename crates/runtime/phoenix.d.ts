@@ -1042,8 +1042,9 @@ declare namespace Phoenix {
     /// while a gateway hook runs, and throws elsewhere. Returns whether the handler accepted it.
     dispatch<P>(sig: Sig<P>, payload: Partial<P>): boolean;
     /// Like `dispatch`, for use outside a gateway hook. The payload reaches the client's handler
-    /// just before the next gateway event it handles, usually well under a second later, once for
-    /// each signed-in account.
+    /// once for each signed-in account. Desktop hands it to the open gateways right away; on
+    /// mobile, before a gateway is open, or where Desktop can't inject frames, it runs just before
+    /// the next gateway event the client handles.
     enqueue<P>(sig: Sig<P>, payload: Partial<P>): void;
     /// Present with `messages`.
     readonly messages: Messages;
@@ -1276,7 +1277,8 @@ declare namespace Phoenix {
     /// nothing to pass it through unchanged. Dropping a message send or edit marks it failed.
     /// On desktop the result may be a Promise: the request waits for it (without holding a
     /// thread) up to 60s and is dropped after that, and the client's later messages queue behind
-    /// it. Mobile sends the request on unchanged while a Promise is pending.
+    /// it. Mobile sends the request on unchanged while a Promise is pending. No hook sees
+    /// `/auth/*` or `/oauth2/*`, whose bodies carry passwords, MFA codes and tokens.
     onRequest(
       filter: RequestFilter,
       handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>
@@ -1284,19 +1286,14 @@ declare namespace Phoenix {
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
     /// change the status too (desktop only: mobile keeps the reply's status), synchronously or as
-    /// a Promise; runs off Phoenix's UI thread with a 4s fallback to the original reply.
+    /// a Promise; runs off Phoenix's UI thread with a 4s fallback to the original reply. Like
+    /// `onRequest`, never sees `/auth/*` or `/oauth2/*`.
     onResponse(
       filter: RequestFilter,
       handler: (res: InterceptedResponse) => ResponseHookResult | Promise<ResponseHookResult>
     ): Remover;
     /// The signed-in user from the app's cache, or null before the first login has synced.
     me(): Promise<CurrentUser | null>;
-    /// Runs one of the client's own named commands with `args`, against its live stores, and
-    /// resolves to the command's result: `command("list_guilds")`, `command("get_pending_reply",
-    /// { channel_id })`. Names and argument names are libdiscord's (`"hello"` lists them). Desktop
-    /// only; elsewhere, and for commands that wait on the network, it rejects with why. Many
-    /// commands act as the account (send, delete, ban), so treat it like `post`.
-    command<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;

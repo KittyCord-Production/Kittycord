@@ -350,7 +350,8 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
 /// single flat table (Android) and one or more per-domain descriptor tables
 /// (Desktop `libdiscord`).
 fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
+   let mut groups = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
+   let mut seeds = groups.next().unwrap_or_default();
    seeds.sort_unstable();
    seeds.dedup();
    if seeds.is_empty() {
@@ -369,6 +370,15 @@ fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
       merge_entries(&mut domain_entries, found);
    }
    if all_domains && !domain_entries.is_empty() {
+      // 2.0.101557 on Windows keeps a second copy of the domain table naming
+      // its events through its own strings, and dispatches relationships
+      // through that copy.
+      for (slot, _) in groups.flatten() {
+         let slice_start = walk_slice_start(image, slot);
+         if let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) {
+            merge_entries(&mut domain_entries, found);
+         }
+      }
       return Ok(domain_entries);
    }
 
@@ -448,7 +458,9 @@ fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
 /// record is skipped: 2.0.101086 keeps a `&str` naming `READY_SUPPLEMENTAL`
 /// right before a vtable whose first word starts a function.
 fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, seed, 2 * image.pointer_width);
+   let mut seeds = table_entries(image, seed, 2 * image.pointer_width)
+      .next()
+      .unwrap_or_default();
    seeds.sort_unstable();
    seeds.dedup();
    let mut tables = seeds
@@ -594,30 +606,29 @@ fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<
 }
 
 /// `(slot, code)` for every `{name ptr, name len, ...}` entry named `key` whose
-/// pointer `field` bytes in starts a function.
-fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usize)> {
+/// pointer `field` bytes in starts a function, grouped by the copy of `key`
+/// they name it through, in address order.
+fn table_entries<'image>(
+   image: &'image Image<'_>,
+   key: &'image str,
+   field: usize,
+) -> impl Iterator<Item = Vec<(usize, usize)>> + 'image {
    let ptr_size = image.pointer_width;
    let field = if field == GATEWAY_HANDLER_FIELD {
       2 * ptr_size
    } else {
       field
    };
-   let mut out = Vec::new();
-   for string in image.find_bytes_iter(key.as_bytes()) {
-      for slot in image.pointers_to(string) {
-         if image.read_usize(slot + ptr_size) != Some(key.len()) {
-            continue;
-         }
-         let Some(code) = image.read_usize(slot + field) else {
-            continue;
-         };
-         if image.is_function(code) {
-            out.push((slot, code));
-         }
-      }
-      if !out.is_empty() {
-         break;
-      }
-   }
-   out
+   image
+      .find_bytes_iter(key.as_bytes())
+      .map(move |string| {
+         image
+            .pointers_to(string)
+            .into_iter()
+            .filter(|&slot| image.read_usize(slot + ptr_size) == Some(key.len()))
+            .filter_map(|slot| Some((slot, image.read_usize(slot + field)?)))
+            .filter(|&(_, code)| image.is_function(code))
+            .collect::<Vec<_>>()
+      })
+      .filter(|group| !group.is_empty())
 }

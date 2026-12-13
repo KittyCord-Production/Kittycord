@@ -4,9 +4,9 @@
 #
 #   nu scripts/test-plugins.nu --linux ~/discord/bin/discord-phoenix quick_delete
 #
-# Each flag names a Discord binary of that client, whose gateway events and
-# libdiscord commands the tests run with, and the tests run once as every client given. The rest is
-# passed to the test binary, so a module name runs one plugin's tests.
+# Each flag names a Discord binary of that client, whose gateway events the tests run with, and the
+# tests run once as every client given. The rest is passed to the test binary, so a module name runs
+# one plugin's tests.
 def main [
    --android: path # libapp.so, or liblibdiscord_wasm_host.so before 358207
    --ios: path # PhoenixFatClient
@@ -34,11 +34,6 @@ def main [
    for client in $binaries {
       ^($target | path join release sigscan) $client.binary events
          | save --force ($out | path join events $"($client.host).events")
-      # The command tables are read on desktop builds only.
-      if $client.host in [linux macos windows] {
-         ^($target | path join release sigscan) $client.binary commands
-            | save --force ($out | path join events $"($client.host).commands")
-      }
    }
 
    let tested = glob crates/plugin-harness/tests/plugins/*.rs
