@@ -502,9 +502,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("clients", || clients::install(&image, &ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("mark_read", || read_state::install(&ix));
-   if std::env::var_os("KITTYCORD_PLUGIN_COMMANDS").is_some() {
-      feature("builtin_commands", || builtins::install(&image, &ix));
-   }
+   feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));

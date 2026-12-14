@@ -77,7 +77,7 @@ use crate::{
 type Word = MaybeUninit<usize>;
 const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
-type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
+type ConvertFn = unsafe extern "C" fn(*mut u8, *const u8, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
@@ -1325,10 +1325,9 @@ fn named(text: &str) -> Option<(usize, &'static Entry, &str)> {
 ///
 /// # Safety
 ///
-/// `out` holds a command, and `state`, `intl` and `intl_vtable` are a lookup's.
+/// `out` holds a command, and `intl` and `intl_vtable` are a lookup's.
 unsafe fn convert(
    out: *mut u8,
-   state: Word,
    entry: usize,
    command: &Entry,
    intl: Word,
@@ -1340,7 +1339,7 @@ unsafe fn convert(
    // SAFETY: forwarded from the caller, and `entry` is a plugin command's,
    // shaped as Discord's.
    unsafe {
-      (located.convert)(out, state, entry as *const u8, intl, intl_vtable);
+      (located.convert)(out, entry as *const u8, intl, intl_vtable);
       made(located, out, command)
    }
 }
@@ -1396,7 +1395,7 @@ unsafe extern "C" fn matcher(
    // SAFETY: `out` holds a whole match: the command, the section's `String`
    // it owns, the flag byte and the rest of `text`, which outlives it.
    unsafe {
-      convert(out, state, entry, command, intl, intl_vtable);
+      convert(out, entry, command, intl, intl_vtable);
       for (index, word) in section.into_iter().enumerate() {
          write_word(out, tail + index * WORD, word);
       }
@@ -1467,7 +1466,7 @@ unsafe extern "C" fn by_id(
       return unsafe { orig(out, state, channel, id, len, intl, intl_vtable) };
    };
    // SAFETY: `out` holds an optional command, which this fills.
-   unsafe { convert(out, state, entry, command, intl, intl_vtable) };
+   unsafe { convert(out, entry, command, intl, intl_vtable) };
    out
 }
 
