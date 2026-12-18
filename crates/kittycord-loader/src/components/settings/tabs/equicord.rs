@@ -433,12 +433,10 @@ const POSITION_CHOICES: [Choice; 2] = [
 pub fn render(g: &Gpui) -> Div {
     let text = |title, description| g.heading(SharedString::new(title), SharedString::new(description));
     let padding = if cfg!(windows) { 20.0 } else { 18.0 };
-    let banner_width = 740.0 - padding * 2.0;
-    let support = g.card(12.0, padding, SURFACE, true);
-    let support = g.child(
-        support,
-        g.rounded_wide_image(artwork::BANNER, banner_width, banner_width * 9.0 / 16.0, 6.0),
-    );
+    let support = g.style(g.card(12.0, padding, SURFACE, true), |style| {
+        style.put(style.layout.overflow, [2u8; 2]);
+    });
+    let support = g.child(support, g.rounded_fill_width_image(artwork::BANNER, 6.0));
     let support = g.child(support, g.card_text("Community", 16.0, true, false));
     let support = g.child(
         support,

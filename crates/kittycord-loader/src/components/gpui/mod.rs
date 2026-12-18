@@ -1793,6 +1793,10 @@ fn controls(image: &Image, basics: &Basics) -> Result<Controls, String> {
     })
 }
 
+fn percent_length(fraction: f32) -> u64 {
+    (u64::from(fraction.to_bits()) << 32) | 2
+}
+
 pub struct Gpui;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2551,8 +2555,18 @@ impl Gpui {
         self.raster(asset, [width, height], 0.0, false, None)
     }
 
-    pub fn rounded_wide_image(&self, asset: &str, width: f32, height: f32, radius: f32) -> Div {
-        self.raster(asset, [width, height], radius, false, None)
+    pub fn rounded_fill_width_image(&self, asset: &str, radius: f32) -> Div {
+        let frame = self.style(self.div(), |style| {
+            style.width(1.0);
+            style.put(style.layout.padding, percent_length(9.0 / 16.0));
+            style.put(style.layout.overflow, [2u8; 2]);
+        });
+        let full = [percent_length(1.0); 2];
+        let image = self.style(self.sized_raster(asset, full, radius, false, None), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<4>(style.layout.inset, 0.0);
+        });
+        self.child(frame, image)
     }
 
     fn raster(&self, asset: &str, size: [f32; 2], radius: f32, cover: bool, animation_id: Option<u64>) -> Div {
@@ -3299,6 +3313,26 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SWITCH: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn banner_frame_keeps_16_9_within_the_column_maximum() {
+        let fraction = |encoded: u64| {
+            assert_eq!(encoded as u32, 2);
+            f32::from_bits((encoded >> 32) as u32)
+        };
+        let width_scale = fraction(percent_length(1.0));
+        let height_scale = fraction(percent_length(9.0 / 16.0));
+        assert_eq!(width_scale, 1.0);
+        assert_eq!(height_scale, 9.0 / 16.0);
+        for &(available_width, zoom) in &[(740.0f32, 1.0f32), (636.0, 1.1), (480.0, 1.25), (320.0, 2.0)] {
+            let column = available_width.min(740.0) * zoom;
+            let width = width_scale * column;
+            let height = height_scale * column;
+            assert!((width / height - 16.0 / 9.0).abs() < 1e-5);
+            assert!(width <= 740.0 * zoom);
+            assert!(height <= 740.0 * 9.0 / 16.0 * zoom);
+        }
+    }
 
     fn change(id: &'static str, checked: bool) {
         SWITCH.store(id.len() * 2 + usize::from(checked), Ordering::Relaxed);
