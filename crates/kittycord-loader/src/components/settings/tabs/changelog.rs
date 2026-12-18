@@ -288,7 +288,7 @@ fn check() {
         changes.error = Some("This build has no commit hash.".to_owned());
         return;
     }
-    compare(HASH, "main", |result| {
+    compare(HASH, crate::branding::BRANCH, |result| {
         let commits = match result {
             Ok(commits) => commits,
             Err(err) => {
