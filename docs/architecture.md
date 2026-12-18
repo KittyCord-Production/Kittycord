@@ -100,11 +100,14 @@ The loader keeps everything in one folder: `%LOCALAPPDATA%\Kittycord\phoenix-nex
 | `cache/` | The located answers of the current Phoenix build |
 | `plugins/` | Plugins loaded from disk, read by dev builds only |
 | `import-previous-version.done` | Summary of the one-time import from a previous version, which skips the import once present |
+| `import-previous-defaults.done` | Summary of the one-time defaults pass for plugins the previous version ran unless turned off |
 | `import-pending.json` | Imported settings waiting for their plugin to define them |
 
 ## Importing from a previous version
 
-On first start, when `import-previous-version.done` is absent and an earlier data folder holds a `plugins.json`, the loader imports what it can carry over. It maps old plugin names to bundled plugin names and copies enable states, settings whose keys and value types still match a declared setting, and plugin storage files whose format still fits. Existing keys and existing storage files are never overwritten. Settings that a plugin declares only after its script runs are kept in `import-pending.json` and written when that plugin's settings are defined. Themes, launcher settings, `staff` and `remote_shell` are not imported. The marker file records the counts, the unmatched names and the skipped storage files with reasons, so later starts skip the import. The earlier folder is only read.
+On first start, when `import-previous-version.done` is absent, the loader imports what it can carry over from the earlier data folder. An earlier folder that exists without a `plugins.json` counts as empty choices; when no earlier folder exists, nothing is imported and no marker is written. It maps old plugin names to bundled plugin names and copies enable states, settings whose keys and value types still match a declared setting, and plugin storage files whose format still fits. Existing keys and existing storage files are never overwritten. Settings that a plugin declares only after its script runs are kept in `import-pending.json` and written when that plugin's settings are defined. Themes, launcher settings, `staff` and `remote_shell` are not imported. The marker file records the counts, the unmatched names, the skipped storage files with reasons and whether the choices file was missing, so later starts skip the import.
+
+A separate defaults pass runs after it whenever `import-previous-defaults.done` is absent, including when `import-previous-version.done` already exists. For each mapped old plugin that the previous version ran by default, was not disabled and was installed there, it writes `plugins.<name>.enabled = true` only when that key is absent. Existing keys and required plugins stay untouched, and a disabled old name wins over another old name for the same plugin. The marker file records the counts, the enabled plugin names and the skipped names with reasons, and one log line reports the counts. The earlier folder is only read.
 
 ## Tests
 

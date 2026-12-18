@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::api::settings_model;
 
 const MARKER: &str = "import-previous-version.done";
+const DEFAULTS_MARKER: &str = "import-previous-defaults.done";
 const PENDING: &str = "import-pending.json";
 const OLD_FORMAT: &str = "old format not compatible with the new plugin";
 
@@ -173,6 +174,20 @@ const OLD_PLUGINS: &[&str] = &[
     "voice-log",
 ];
 
+const OLD_DEFAULT_OFF: &[&str] = &[
+    "canary",
+    "collapse-channels",
+    "example",
+    "fake-voice",
+    "follow-majority",
+    "ghost-typing",
+    "mass-mover",
+    "modes",
+    "no-accidental-calls",
+    "no-haptics",
+    "split-large-messages",
+];
+
 const ALIASES: &[(&str, &str)] = &[
     ("copy-emoji", "CopyEmojiMarkdown"),
     ("double-click-voice-channel", "VoiceChatDoubleClick"),
@@ -209,6 +224,14 @@ struct Summary {
     storage_skipped: usize,
     unmatched: Vec<String>,
     skipped_storage: BTreeMap<String, String>,
+    choices_missing: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DefaultsSummary {
+    enabled: Vec<String>,
+    skipped: BTreeMap<String, String>,
     error: Option<String>,
 }
 
@@ -594,10 +617,38 @@ fn marker_json(summary: &Summary) -> Value {
             "remote_shell": "not imported",
         }),
     );
+    if summary.choices_missing {
+        map.insert("choicesFile".to_owned(), json!("no previous choices file"));
+    }
     if let Some(error) = &summary.error {
         map.insert("error".to_owned(), json!(error));
     }
     Value::Object(map)
+}
+
+fn defaults_marker_json(summary: &DefaultsSummary) -> Value {
+    let mut map = Map::new();
+    map.insert("enabledCount".to_owned(), json!(summary.enabled.len()));
+    map.insert("enabled".to_owned(), json!(summary.enabled));
+    map.insert("skippedCount".to_owned(), json!(summary.skipped.len()));
+    map.insert("skipped".to_owned(), json!(summary.skipped));
+    if let Some(error) = &summary.error {
+        map.insert("error".to_owned(), json!(error));
+    }
+    Value::Object(map)
+}
+
+fn load_old_choices(old_home: &Path) -> Result<(OldChoices, bool), String> {
+    let old_path = old_home.join("plugins.json");
+    let text = match std::fs::read_to_string(&old_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((OldChoices::default(), true)),
+        Err(_) => return Err("the previous settings file could not be read".to_owned()),
+    };
+    match parse_old(&text) {
+        Ok(old) => Ok((old, false)),
+        Err(err) => Err(format!("previous plugins.json could not be read: {err}")),
+    }
 }
 
 fn run_import(
@@ -610,24 +661,11 @@ fn run_import(
     if new_home.join(MARKER).exists() {
         return None;
     }
-    let old_path = old_home.join("plugins.json");
-    let text = match std::fs::read_to_string(&old_path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => {
+    let (old, choices_missing) = match load_old_choices(old_home) {
+        Ok(loaded) => loaded,
+        Err(error) => {
             let summary = Summary {
-                error: Some("the previous settings file could not be read".to_owned()),
-                ..Summary::default()
-            };
-            let _ = write_json(&new_home.join(MARKER), &marker_json(&summary));
-            return Some(summary);
-        }
-    };
-    let old = match parse_old(&text) {
-        Ok(old) => old,
-        Err(err) => {
-            let summary = Summary {
-                error: Some(format!("previous plugins.json could not be read: {err}")),
+                error: Some(error),
                 ..Summary::default()
             };
             let _ = write_json(&new_home.join(MARKER), &marker_json(&summary));
@@ -653,6 +691,7 @@ fn run_import(
         enabled_flags: flags.len(),
         settings: settings_count,
         unmatched: unmatched_names(&old, &map),
+        choices_missing,
         ..Summary::default()
     };
     let storage_dir = old_home.join("storage");
@@ -807,42 +846,191 @@ fn legacy_homes() -> Vec<PathBuf> {
     homes
 }
 
+fn installed_plugins(old_home: &Path) -> Option<BTreeSet<String>> {
+    let entries = std::fs::read_dir(old_home.join("plugins")).ok()?;
+    let mut names = BTreeSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".wasm"))
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    Some(names)
+}
+
+fn plan_defaults(
+    old: &OldChoices,
+    mapping: &BTreeMap<String, String>,
+    required: &BTreeSet<String>,
+    existing: &BTreeMap<String, Value>,
+    installed: Option<&BTreeSet<String>>,
+) -> (BTreeMap<String, bool>, BTreeMap<String, String>) {
+    let disabled_targets: BTreeSet<&str> = old
+        .disabled
+        .iter()
+        .filter_map(|name| mapping.get(name).map(String::as_str))
+        .collect();
+    let mut flags = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
+    for (old_name, new_name) in mapping {
+        if old.disabled.contains(old_name) || disabled_targets.contains(new_name.as_str()) {
+            skipped.insert(old_name.clone(), "disabled in the previous version".to_owned());
+            continue;
+        }
+        if OLD_DEFAULT_OFF.contains(&old_name.as_str()) {
+            skipped.insert(old_name.clone(), "off by default in the previous version".to_owned());
+            continue;
+        }
+        if installed.is_some_and(|names| !names.contains(old_name)) {
+            skipped.insert(old_name.clone(), "not installed in the previous version".to_owned());
+            continue;
+        }
+        if required.contains(new_name) {
+            skipped.insert(old_name.clone(), "required plugin".to_owned());
+            continue;
+        }
+        let key = format!("plugins.{new_name}.enabled");
+        if existing.contains_key(&key) || flags.contains_key(&key) {
+            skipped.insert(old_name.clone(), "the new setting already exists".to_owned());
+            continue;
+        }
+        flags.insert(key, true);
+    }
+    (flags, skipped)
+}
+
+fn run_defaults(
+    old_home: &Path,
+    new_home: &Path,
+    bundled: &[BundledPlugin],
+    existing: &BTreeMap<String, Value>,
+    mut write_setting: impl FnMut(&str, &Value),
+) -> Option<DefaultsSummary> {
+    if new_home.join(DEFAULTS_MARKER).exists() {
+        return None;
+    }
+    let (old, _) = match load_old_choices(old_home) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            let summary = DefaultsSummary {
+                error: Some(error),
+                ..DefaultsSummary::default()
+            };
+            let _ = write_json(&new_home.join(DEFAULTS_MARKER), &defaults_marker_json(&summary));
+            return Some(summary);
+        }
+    };
+    let map = mapping(bundled);
+    let required: BTreeSet<String> = bundled
+        .iter()
+        .filter(|plugin| plugin.required)
+        .map(|plugin| plugin.name.clone())
+        .collect();
+    let installed = installed_plugins(old_home);
+    let (flags, skipped) = plan_defaults(&old, &map, &required, existing, installed.as_ref());
+    for (key, on) in &flags {
+        write_setting(key, &Value::Bool(*on));
+    }
+    let enabled = flags
+        .keys()
+        .filter_map(|key| {
+            key.strip_prefix("plugins.")
+                .and_then(|name| name.strip_suffix(".enabled"))
+                .map(str::to_owned)
+        })
+        .collect();
+    let summary = DefaultsSummary {
+        enabled,
+        skipped,
+        error: None,
+    };
+    let _ = write_json(&new_home.join(DEFAULTS_MARKER), &defaults_marker_json(&summary));
+    Some(summary)
+}
+
+fn run_start(
+    old_home: Option<&Path>,
+    new_home: &Path,
+    bundled: &[BundledPlugin],
+    current: impl Fn() -> BTreeMap<String, Value>,
+    mut write_setting: impl FnMut(&str, &Value),
+) -> (Option<Summary>, Option<DefaultsSummary>) {
+    let Some(old_home) = old_home else {
+        return (None, None);
+    };
+    let first = if new_home.join(MARKER).exists() {
+        None
+    } else {
+        let existing = current();
+        let summary = run_import(old_home, new_home, bundled, &existing, &mut write_setting);
+        if let Some(summary) = &summary {
+            if let Some(error) = &summary.error {
+                crate::log(&format!("import: {error}"));
+            } else {
+                if summary.settings > 0 {
+                    PENDING_ACTIVE.store(true, Ordering::Release);
+                }
+                crate::log(&format!("import: enabled flags: {}", summary.enabled_flags));
+                crate::log(&format!("import: settings: {}", summary.settings));
+                crate::log(&format!(
+                    "import: storage files: {} imported, {} skipped",
+                    summary.storage_imported, summary.storage_skipped
+                ));
+                crate::log(&format!("import: unmatched: {}", summary.unmatched.len()));
+            }
+        }
+        summary
+    };
+    let defaults = if new_home.join(DEFAULTS_MARKER).exists() {
+        None
+    } else {
+        let existing = current();
+        let summary = run_defaults(old_home, new_home, bundled, &existing, &mut write_setting);
+        if let Some(summary) = &summary {
+            if let Some(error) = &summary.error {
+                crate::log(&format!("import defaults: {error}"));
+            } else {
+                crate::log(&format!(
+                    "import defaults: {} enabled, {} skipped",
+                    summary.enabled.len(),
+                    summary.skipped.len()
+                ));
+            }
+        }
+        summary
+    };
+    (first, defaults)
+}
+
 fn legacy_home() -> Option<PathBuf> {
-    legacy_homes()
-        .into_iter()
-        .find(|home| home.join("plugins.json").is_file())
+    let homes = legacy_homes();
+    if let Some(home) = homes.iter().find(|home| home.join("plugins.json").is_file()) {
+        return Some(home.clone());
+    }
+    homes.into_iter().find(|home| home.is_dir())
 }
 
 pub(crate) fn start() {
     let new_home = crate::home();
-    if new_home.join(MARKER).exists() {
+    if new_home.join(MARKER).exists() && new_home.join(DEFAULTS_MARKER).exists() {
         return;
     }
     let Some(old_home) = legacy_home() else { return };
     let bundled = crate::bridge::bundled_plugins();
-    let existing = match std::fs::read_to_string(old_home.join("plugins.json")).map(|text| parse_old(&text)) {
-        Ok(Ok(_)) => settings_model::with_read(|values| values.clone()),
-        _ => BTreeMap::new(),
-    };
-    let Some(summary) = run_import(&old_home, &new_home, &bundled, &existing, |key, value| {
-        settings_model::write_quiet(key, Some(value.clone()));
-    }) else {
-        return;
-    };
-    if let Some(error) = &summary.error {
-        crate::log(&format!("import: {error}"));
-        return;
-    }
-    if summary.settings > 0 {
-        PENDING_ACTIVE.store(true, Ordering::Release);
-    }
-    crate::log(&format!("import: enabled flags: {}", summary.enabled_flags));
-    crate::log(&format!("import: settings: {}", summary.settings));
-    crate::log(&format!(
-        "import: storage files: {} imported, {} skipped",
-        summary.storage_imported, summary.storage_skipped
-    ));
-    crate::log(&format!("import: unmatched: {}", summary.unmatched.len()));
+    run_start(
+        Some(&old_home),
+        &new_home,
+        &bundled,
+        || settings_model::with_read(|values| values.clone()),
+        |key, value| settings_model::write_quiet(key, Some(value.clone())),
+    );
 }
 
 pub(crate) fn apply_pending_defs(plugin: &str, defined: &Value) {
@@ -950,6 +1138,25 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    fn map_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(old, new)| ((*old).to_owned(), (*new).to_owned()))
+            .collect()
+    }
+
+    fn installed(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn write_wasm(old_home: &Path, names: &[&str]) {
+        let dir = old_home.join("plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in names {
+            std::fs::write(dir.join(format!("{name}.wasm")), "").unwrap();
+        }
+    }
+
     #[test]
     fn normalized_names_match_bundled_plugins() {
         let bundled = bundled(
@@ -1011,6 +1218,9 @@ mod tests {
         let aliased = ALIASES.iter().filter(|(old, _)| map.contains_key(*old)).count();
         let unmatched = unmatched_names(&OldChoices::default(), &map);
         assert_eq!(OLD_PLUGINS.len(), 114);
+        assert_eq!(OLD_DEFAULT_OFF.len(), 11);
+        assert!(OLD_DEFAULT_OFF.iter().all(|name| OLD_PLUGINS.contains(name)));
+        assert!(OLD_DEFAULT_OFF.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(normalized, 92);
         assert_eq!(aliased, 8);
         assert_eq!(unmatched.len(), 14);
@@ -1261,13 +1471,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_old_file_does_nothing_and_writes_no_marker() {
+    fn missing_old_file_runs_with_empty_choices_and_writes_marker() {
         let fixture = Fixture::new("missing");
         let old_home = fixture.path.join("old");
         let new_home = fixture.path.join("new");
         std::fs::create_dir_all(&old_home).unwrap();
         let mut writes = 0;
-        let result = run_import(
+        let summary = run_import(
             &old_home,
             &new_home,
             &bundled(&["AlwaysSuper"], &[]),
@@ -1275,12 +1485,15 @@ mod tests {
             |_, _| {
                 writes += 1;
             },
-        );
-        assert!(result.is_none());
+        )
+        .unwrap();
         assert_eq!(writes, 0);
-        assert!(!new_home.join(MARKER).exists());
+        assert_eq!(summary.enabled_flags, 0);
+        assert!(summary.choices_missing);
         assert!(!new_home.join(PENDING).exists());
         assert!(!new_home.join("plugins-data").exists());
+        let marker: Value = serde_json::from_str(&std::fs::read_to_string(new_home.join(MARKER)).unwrap()).unwrap();
+        assert_eq!(marker["choicesFile"], "no previous choices file");
     }
 
     #[test]
@@ -1588,5 +1801,429 @@ mod tests {
                 local.join("DiscordPhoenix").join("sunbird"),
             ]
         );
+    }
+
+    #[test]
+    fn defaults_plan_enables_untouched_default_on_plugins() {
+        let map = map_of(&[("always-super", "AlwaysSuper"), ("no-ads", "NoAds")]);
+        let names = installed(&["always-super", "no-ads"]);
+        let (flags, skipped) = plan_defaults(
+            &OldChoices::default(),
+            &map,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            Some(&names),
+        );
+        assert_eq!(
+            flags,
+            [
+                ("plugins.AlwaysSuper.enabled".to_owned(), true),
+                ("plugins.NoAds.enabled".to_owned(), true),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn defaults_plan_leaves_old_disabled_off() {
+        let old = OldChoices {
+            disabled: ["always-super"].into_iter().map(str::to_owned).collect(),
+            ..OldChoices::default()
+        };
+        let map = map_of(&[("always-super", "AlwaysSuper")]);
+        let names = installed(&["always-super"]);
+        let (flags, skipped) = plan_defaults(&old, &map, &BTreeSet::new(), &BTreeMap::new(), Some(&names));
+        assert!(flags.is_empty());
+        assert_eq!(
+            skipped.get("always-super").map(String::as_str),
+            Some("disabled in the previous version")
+        );
+    }
+
+    #[test]
+    fn defaults_plan_skips_plugins_off_by_default_in_the_old_version() {
+        let map = map_of(&[
+            ("collapse-channels", "CollapseChannels"),
+            ("always-super", "AlwaysSuper"),
+        ]);
+        let names = installed(&["collapse-channels", "always-super"]);
+        let (flags, skipped) = plan_defaults(
+            &OldChoices::default(),
+            &map,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            Some(&names),
+        );
+        assert_eq!(
+            flags,
+            [("plugins.AlwaysSuper.enabled".to_owned(), true)].into_iter().collect()
+        );
+        assert_eq!(
+            skipped.get("collapse-channels").map(String::as_str),
+            Some("off by default in the previous version")
+        );
+    }
+
+    #[test]
+    fn missing_wasm_file_is_not_enabled() {
+        let fixture = Fixture::new("wasm");
+        let old_home = fixture.path.join("old");
+        write_wasm(&old_home, &["always-super"]);
+        let names = installed_plugins(&old_home).unwrap();
+        assert!(names.contains("always-super"));
+        assert!(!names.contains("no-ads"));
+        let map = map_of(&[("always-super", "AlwaysSuper"), ("no-ads", "NoAds")]);
+        let (flags, skipped) = plan_defaults(
+            &OldChoices::default(),
+            &map,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            Some(&names),
+        );
+        assert_eq!(
+            flags,
+            [("plugins.AlwaysSuper.enabled".to_owned(), true)].into_iter().collect()
+        );
+        assert_eq!(
+            skipped.get("no-ads").map(String::as_str),
+            Some("not installed in the previous version")
+        );
+    }
+
+    #[test]
+    fn unreadable_plugins_dir_treats_all_as_installed() {
+        let fixture = Fixture::new("unreadable");
+        let old_home = fixture.path.join("old");
+        write_text(&old_home.join("plugins"), "not a directory");
+        assert!(installed_plugins(&old_home).is_none());
+        let map = map_of(&[("always-super", "AlwaysSuper"), ("no-ads", "NoAds")]);
+        let (flags, skipped) = plan_defaults(&OldChoices::default(), &map, &BTreeSet::new(), &BTreeMap::new(), None);
+        assert_eq!(flags.len(), 2);
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn existing_new_settings_stay_untouched_by_defaults() {
+        let map = map_of(&[
+            ("always-super", "AlwaysSuper"),
+            ("no-ads", "NoAds"),
+            ("anti-move", "AntiMove"),
+        ]);
+        let names = installed(&["always-super", "no-ads", "anti-move"]);
+        let existing: BTreeMap<String, Value> = [
+            ("plugins.AlwaysSuper.enabled".to_owned(), json!(true)),
+            ("plugins.NoAds.enabled".to_owned(), json!(false)),
+        ]
+        .into_iter()
+        .collect();
+        let (flags, skipped) = plan_defaults(&OldChoices::default(), &map, &BTreeSet::new(), &existing, Some(&names));
+        assert_eq!(
+            flags,
+            [("plugins.AntiMove.enabled".to_owned(), true)].into_iter().collect()
+        );
+        assert_eq!(
+            skipped.get("always-super").map(String::as_str),
+            Some("the new setting already exists")
+        );
+        assert_eq!(
+            skipped.get("no-ads").map(String::as_str),
+            Some("the new setting already exists")
+        );
+    }
+
+    #[test]
+    fn required_plugins_are_not_enabled_by_defaults() {
+        let map = map_of(&[("always-super", "AlwaysSuper"), ("no-ads", "NoAds")]);
+        let names = installed(&["always-super", "no-ads"]);
+        let required = installed(&["AlwaysSuper"]);
+        let (flags, skipped) = plan_defaults(&OldChoices::default(), &map, &required, &BTreeMap::new(), Some(&names));
+        assert_eq!(
+            flags,
+            [("plugins.NoAds.enabled".to_owned(), true)].into_iter().collect()
+        );
+        assert_eq!(skipped.get("always-super").map(String::as_str), Some("required plugin"));
+    }
+
+    #[test]
+    fn two_old_names_for_one_plugin_keep_disabled_in_defaults() {
+        let old = OldChoices {
+            disabled: ["first-old"].into_iter().map(str::to_owned).collect(),
+            enabled: ["second-old"].into_iter().map(str::to_owned).collect(),
+            ..OldChoices::default()
+        };
+        let map = map_of(&[("first-old", "Same"), ("second-old", "Same")]);
+        let names = installed(&["first-old", "second-old"]);
+        let (flags, skipped) = plan_defaults(&old, &map, &BTreeSet::new(), &BTreeMap::new(), Some(&names));
+        assert!(flags.is_empty());
+        assert_eq!(
+            skipped.get("first-old").map(String::as_str),
+            Some("disabled in the previous version")
+        );
+        assert_eq!(
+            skipped.get("second-old").map(String::as_str),
+            Some("disabled in the previous version")
+        );
+    }
+
+    #[test]
+    fn defaults_marker_makes_second_run_a_noop() {
+        let fixture = Fixture::new("defaults-marker");
+        let old_home = fixture.path.join("old");
+        let new_home = fixture.path.join("new");
+        write_text(
+            &old_home.join("plugins.json"),
+            r#"{"disabled":[],"enabled":[],"settings":{}}"#,
+        );
+        write_wasm(&old_home, &["always-super"]);
+        let plugins = bundled(&["AlwaysSuper", "NoAds"], &[]);
+        let settings = std::cell::RefCell::new(BTreeMap::new());
+        let mut writes = 0;
+        let (_, first_defaults) = run_start(
+            Some(&old_home),
+            &new_home,
+            &plugins,
+            || settings.borrow().clone(),
+            |key, value| {
+                writes += 1;
+                settings.borrow_mut().insert(key.to_owned(), value.clone());
+            },
+        );
+        assert_eq!(first_defaults.unwrap().enabled, vec!["AlwaysSuper".to_owned()]);
+        assert_eq!(writes, 1);
+        let marker_before = std::fs::read_to_string(new_home.join(DEFAULTS_MARKER)).unwrap();
+        let (first, defaults) = run_start(
+            Some(&old_home),
+            &new_home,
+            &plugins,
+            || settings.borrow().clone(),
+            |key, value| {
+                writes += 1;
+                settings.borrow_mut().insert(key.to_owned(), value.clone());
+            },
+        );
+        assert!(first.is_none());
+        assert!(defaults.is_none());
+        assert_eq!(writes, 1);
+        assert_eq!(
+            std::fs::read_to_string(new_home.join(DEFAULTS_MARKER)).unwrap(),
+            marker_before
+        );
+    }
+
+    #[test]
+    fn first_marker_present_runs_only_the_defaults_pass() {
+        let fixture = Fixture::new("only-defaults");
+        let old_home = fixture.path.join("old");
+        let new_home = fixture.path.join("new");
+        write_text(
+            &old_home.join("plugins.json"),
+            r#"{"disabled":["always-super"],"enabled":[],"settings":{}}"#,
+        );
+        write_wasm(&old_home, &["always-super", "no-ads"]);
+        write_text(&new_home.join(MARKER), "keep");
+        let plugins = bundled(&["AlwaysSuper", "NoAds"], &[]);
+        let settings = std::cell::RefCell::new(BTreeMap::new());
+        let (first, defaults) = run_start(
+            Some(&old_home),
+            &new_home,
+            &plugins,
+            || settings.borrow().clone(),
+            |key, value| {
+                settings.borrow_mut().insert(key.to_owned(), value.clone());
+            },
+        );
+        assert!(first.is_none());
+        assert_eq!(defaults.unwrap().enabled, vec!["NoAds".to_owned()]);
+        assert_eq!(std::fs::read_to_string(new_home.join(MARKER)).unwrap(), "keep");
+        assert_eq!(
+            settings.borrow().keys().cloned().collect::<Vec<_>>(),
+            vec!["plugins.NoAds.enabled".to_owned()]
+        );
+        assert!(new_home.join(DEFAULTS_MARKER).exists());
+    }
+
+    #[test]
+    fn old_home_without_choices_file_runs_with_empty_choices_and_writes_both_markers() {
+        let fixture = Fixture::new("empty-choices");
+        let old_home = fixture.path.join("old");
+        let new_home = fixture.path.join("new");
+        std::fs::create_dir_all(&old_home).unwrap();
+        let plugins = bundled(&["AlwaysSuper", "NoAds"], &[]);
+        let settings = std::cell::RefCell::new(BTreeMap::new());
+        let (first, defaults) = run_start(
+            Some(&old_home),
+            &new_home,
+            &plugins,
+            || settings.borrow().clone(),
+            |key, value| {
+                settings.borrow_mut().insert(key.to_owned(), value.clone());
+            },
+        );
+        let first = first.unwrap();
+        assert_eq!(first.enabled_flags, 0);
+        assert!(first.choices_missing);
+        let defaults = defaults.unwrap();
+        assert_eq!(defaults.enabled, vec!["AlwaysSuper".to_owned(), "NoAds".to_owned()]);
+        assert!(new_home.join(MARKER).exists());
+        assert!(new_home.join(DEFAULTS_MARKER).exists());
+        let marker: Value = serde_json::from_str(&std::fs::read_to_string(new_home.join(MARKER)).unwrap()).unwrap();
+        assert_eq!(marker["choicesFile"], "no previous choices file");
+        assert_eq!(settings.borrow().len(), 2);
+    }
+
+    #[test]
+    fn no_old_home_writes_nothing() {
+        let fixture = Fixture::new("no-old-home");
+        let new_home = fixture.path.join("new");
+        let plugins = bundled(&["AlwaysSuper", "NoAds"], &[]);
+        let mut writes = 0;
+        let (first, defaults) = run_start(None, &new_home, &plugins, BTreeMap::new, |_, _| writes += 1);
+        assert!(first.is_none());
+        assert!(defaults.is_none());
+        assert_eq!(writes, 0);
+        assert!(!new_home.join(MARKER).exists());
+        assert!(!new_home.join(DEFAULTS_MARKER).exists());
+    }
+
+    #[test]
+    fn owner_shaped_defaults_fixture_turns_on_expected_keys() {
+        let fixture = Fixture::new("owner-defaults");
+        let old_home = fixture.path.join("old");
+        let new_home = fixture.path.join("new");
+        let old_settings = json!({
+            "disabled": [
+                "always-super", "anti-move", "block-keywords", "blur-nsfw", "ctrl-enter-send",
+                "font-changer", "no-animations", "no-profile-themes", "reverse-image-search",
+                "show-me-your-name", "signature", "silent-message-toggle", "spoiler-mode"
+            ],
+            "enabled": ["fake-voice", "follow-majority", "mass-mover"],
+            "settings": {}
+        });
+        write_text(&old_home.join("plugins.json"), &old_settings.to_string());
+        let owner_installed = [
+            "always-expand-roles",
+            "always-super",
+            "anonymise-file-names",
+            "anti-move",
+            "anti-ping",
+            "bigger-stream-preview",
+            "block-keywords",
+            "blur-nsfw",
+            "bookmarks",
+            "call-timer",
+            "clear-urls",
+            "collapse-channels",
+            "command-studio",
+            "ctrl-enter-send",
+            "dearrow",
+            "desktop-themes",
+            "disable-call-idle",
+            "emoji-spam",
+            "fake-nitro",
+            "fake-voice",
+            "favorite-anything",
+            "fix-embeds",
+            "follow-majority",
+            "font-changer",
+            "game-activity-toggle",
+            "gif-names",
+            "gif-paste",
+            "gif-shuffle",
+            "hide-composer-buttons",
+            "icon-export",
+            "in-role",
+            "invite-leaderboard",
+            "kitty-search",
+            "kittycord-badges",
+            "kittycord-studio",
+            "mass-mover",
+            "member-count",
+            "message-latency",
+            "message-logger",
+            "message-tags",
+            "more-quick-reactions",
+            "move-to-me",
+            "native-titlebar",
+            "new-guild-settings",
+            "no-accidental-calls",
+            "no-ads",
+            "no-animations",
+            "no-blocked-messages",
+            "no-f1",
+            "no-haptics",
+            "no-pending-count",
+            "no-profile-themes",
+            "no-reply-mention",
+            "no-telemetry",
+            "notification-volume",
+            "permissions-viewer",
+            "platform-indicators",
+            "questify",
+            "quick-delete",
+            "read-all",
+            "relationship-notifier",
+            "reminders",
+            "reverse-image-search",
+            "scheduled-messages",
+            "scroll-speed-fix",
+            "send-and-forget",
+            "send-timestamps",
+            "server-info",
+            "server-list-indicators",
+            "session-notifier",
+            "show-me-your-name",
+            "show-timeout-duration",
+            "signature",
+            "silent-message-toggle",
+            "silent-typing",
+            "split-large-messages",
+            "spoiler-mode",
+            "spotify-share",
+            "spotify-tweaks",
+            "status-watch",
+            "taptap",
+            "text-replace",
+            "timezones",
+            "translate",
+            "typing-indicator",
+            "unsuppress-embeds",
+            "user-tags",
+            "valid-user",
+            "view-icons",
+            "view-raw",
+            "voice-channel-info",
+            "voice-indicator",
+            "voice-log",
+        ];
+        assert_eq!(owner_installed.len(), 93);
+        write_wasm(&old_home, &owner_installed);
+        let plugins = crate::bridge::bundled_plugins();
+        let settings = std::cell::RefCell::new(BTreeMap::new());
+        let (first, defaults) = run_start(
+            Some(&old_home),
+            &new_home,
+            &plugins,
+            || settings.borrow().clone(),
+            |key, value| {
+                settings.borrow_mut().insert(key.to_owned(), value.clone());
+            },
+        );
+        let first = first.unwrap();
+        let defaults = defaults.unwrap();
+        assert_eq!(first.enabled_flags, 14);
+        assert_eq!(defaults.enabled.len(), 66);
+        let saved = settings.borrow();
+        assert_eq!(saved.len(), 80);
+        assert_eq!(saved.get("plugins.AlwaysSuper.enabled"), Some(&json!(false)));
+        assert_eq!(saved.get("plugins.FollowMajority.enabled"), Some(&json!(true)));
+        assert_eq!(saved.get("plugins.NoAds.enabled"), Some(&json!(true)));
+        assert_eq!(saved.get("plugins.SpoilerMode.enabled"), Some(&json!(false)));
+        assert!(!saved.contains_key("plugins.CollapseChannels.enabled"));
+        let marker: Value =
+            serde_json::from_str(&std::fs::read_to_string(new_home.join(DEFAULTS_MARKER)).unwrap()).unwrap();
+        assert_eq!(marker["enabledCount"], 66);
+        assert_eq!(marker["enabled"].as_array().map(Vec::len), Some(66));
     }
 }
