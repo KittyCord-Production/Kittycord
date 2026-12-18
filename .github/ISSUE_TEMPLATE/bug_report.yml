@@ -1,0 +1,106 @@
+name: Bug report
+description: Something in Kittycord for Discord Phoenix does not work the way it should.
+labels: [bug]
+
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Issues are for bugs in this repository. For help with installing or using Kittycord, ask in the [Discord server](https://discord.gg/KagQ48RCSH).
+
+              This is Kittycord for Discord Phoenix, the native client. Bugs in Kittycord for the normal Discord app belong in [Kittycord/Kittycord](https://github.com/KittyCord-Production/Kittycord/issues).
+
+              If Discord crashes, freezes or does not start, use the crash report form instead.
+
+    - type: dropdown
+      id: platform
+      attributes:
+          label: Platform
+          options:
+              - Windows
+              - Linux
+              - macOS
+      validations:
+          required: true
+
+    - type: dropdown
+      id: architecture
+      attributes:
+          label: Architecture
+          options:
+              - x64
+              - arm64
+      validations:
+          required: true
+
+    - type: input
+      id: phoenix-build
+      attributes:
+          label: Discord Phoenix build
+          description: The Phoenix version this happens on. On Linux the AppImage file name has it.
+          placeholder: "2.0.100825"
+      validations:
+          required: true
+
+    - type: input
+      id: kittycord-commit
+      attributes:
+          label: Kittycord commit
+          description: The commit you built. `git rev-parse --short HEAD` in your checkout prints it.
+          placeholder: 511991f
+      validations:
+          required: true
+
+    - type: textarea
+      id: what-happens
+      attributes:
+          label: What happens?
+          description: What you did and what Kittycord or Discord did. Name the plugin if one is involved.
+      validations:
+          required: true
+
+    - type: textarea
+      id: expected
+      attributes:
+          label: What should happen instead?
+      validations:
+          required: true
+
+    - type: textarea
+      id: steps
+      attributes:
+          label: Steps to reproduce
+          placeholder: |
+              1. Turn on ...
+              2. Open ...
+              3. See ...
+      validations:
+          required: true
+
+    - type: textarea
+      id: log
+      attributes:
+          label: Log
+          description: |
+              The lines of `kittycord.log` from around the time it happened.
+
+              Windows: `%LOCALAPPDATA%\Kittycord\phoenix-next\kittycord.log`
+              Linux and macOS: `~/.local/share/kittycord/phoenix-next/kittycord.log`
+
+              Read it before you paste it and take out anything private.
+          render: text
+      validations:
+          required: false
+
+    - type: checkboxes
+      id: checks
+      attributes:
+          label: Before you send this
+          options:
+              - label: I searched the open and closed issues and this one is not there.
+                required: true
+              - label: This is not a support request.
+                required: true
+              - label: I want to fix this myself.
+              - label: I understand that an issue that breaks these is closed and can get me blocked.
+                required: true

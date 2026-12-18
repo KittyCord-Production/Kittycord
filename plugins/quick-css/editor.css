@@ -1,0 +1,25 @@
+html, body, #editor {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+}
+
+body {
+    background: Canvas;
+    color: CanvasText;
+}
+
+#status {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 10;
+    max-width: min(540px, calc(100% - 56px));
+    padding: 8px 12px;
+    border: 1px solid GrayText;
+    border-radius: 6px;
+    background: Canvas;
+    color: CanvasText;
+    font: 13px/1.4 system-ui, sans-serif;
+}

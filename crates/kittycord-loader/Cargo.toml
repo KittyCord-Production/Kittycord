@@ -1,0 +1,30 @@
+[package]
+name = "kittycord-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+name = "kittycord"
+
+[features]
+dev = []
+
+[dependencies]
+memchr = "2"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info"] }
+
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+sha2 = "0.11"
+tiny_http = "0.12"
+getrandom = "0.3"
+cssparser = { version = "0.37", default-features = false }
+regex-lite = "0.1"

@@ -1,0 +1,11 @@
+export const getQuickCss = equicord.styles.getQuickCss.bind(equicord.styles);
+export const setQuickCss = equicord.styles.setQuickCss.bind(equicord.styles);
+export const listThemes = equicord.styles.listThemes.bind(equicord.styles);
+export const readTheme = equicord.styles.readTheme.bind(equicord.styles);
+export const writeTheme = equicord.styles.writeTheme.bind(equicord.styles);
+export const deleteTheme = equicord.styles.deleteTheme.bind(equicord.styles);
+export const registerStyle = equicord.styles.register.bind(equicord.styles);
+export const setStyleEnabled = equicord.styles.setEnabled.bind(equicord.styles);
+export const unregisterStyle = equicord.styles.unregister.bind(equicord.styles);
+export const listStyles = equicord.styles.list.bind(equicord.styles);
+export const onThemeChange = equicord.styles.onThemeChange.bind(equicord.styles);

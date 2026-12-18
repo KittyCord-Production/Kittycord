@@ -1,24 +1,50 @@
+# Pull requests go to dev, where all work lands. Their titles follow the
+# type(area): summary rule in CONTRIBUTING.md.
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: "/"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    cooldown:
-      default-days: 7
-  - package-ecosystem: github-actions
-    directory: "/"
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
-    groups:
-      actions:
-        patterns: ["*"]
-  - package-ecosystem: nix
-    directory: "/"
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
+    - package-ecosystem: cargo
+      directories:
+          - /
+          - /tools/kittycord-devkit
+          - /tools/kittycord-images
+      target-branch: dev
+      schedule:
+          interval: weekly
+      cooldown:
+          default-days: 7
+      commit-message:
+          prefix: chore(build)
+      groups:
+          cargo:
+              update-types:
+                  - minor
+                  - patch
+
+    - package-ecosystem: npm
+      directory: /plugins
+      target-branch: dev
+      schedule:
+          interval: weekly
+      cooldown:
+          default-days: 7
+      commit-message:
+          prefix: chore(build)
+      groups:
+          plugin-toolchain:
+              update-types:
+                  - minor
+                  - patch
+
+    - package-ecosystem: github-actions
+      directory: /
+      target-branch: dev
+      schedule:
+          interval: weekly
+      cooldown:
+          default-days: 7
+      commit-message:
+          prefix: chore(ci)
+      groups:
+          actions:
+              patterns:
+                  - "*"

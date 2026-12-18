@@ -1,0 +1,11 @@
+export const addContextMenuItem = equicord.ui.contextMenus.add.bind(equicord.ui.contextMenus);
+export const updateContextMenuItem = equicord.ui.contextMenus.update.bind(equicord.ui.contextMenus);
+export const removeContextMenuItem = equicord.ui.contextMenus.remove.bind(equicord.ui.contextMenus);
+export const listContextMenuItems = equicord.ui.contextMenus.list.bind(equicord.ui.contextMenus);
+export const addContextMenuPatch = equicord.ui.contextMenus.addPatch.bind(equicord.ui.contextMenus);
+export const removeContextMenuPatch = equicord.ui.contextMenus.removePatch.bind(equicord.ui.contextMenus);
+export const addGlobalContextMenuPatch = equicord.ui.contextMenus.addGlobalPatch.bind(equicord.ui.contextMenus);
+export const removeGlobalContextMenuPatch = equicord.ui.contextMenus.removeGlobalPatch.bind(equicord.ui.contextMenus);
+export const findGroupChildrenByChildId = equicord.ui.contextMenus.findGroupChildrenByChildId;
+export type NavContextMenuPatchCallback = Equicord.NavContextMenuPatchCallback;
+export type GlobalContextMenuPatchCallback = Equicord.GlobalContextMenuPatchCallback;

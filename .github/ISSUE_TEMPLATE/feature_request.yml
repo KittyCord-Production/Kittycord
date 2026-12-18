@@ -1,0 +1,52 @@
+name: Feature request
+description: Something Kittycord for Discord Phoenix should be able to do. For a new plugin, use the plugin request form.
+labels: [enhancement]
+
+body:
+    - type: textarea
+      id: what
+      attributes:
+          label: What should it do?
+          description: The behavior you want, as the user would see it.
+      validations:
+          required: true
+
+    - type: textarea
+      id: why
+      attributes:
+          label: What is it for?
+          description: The problem this solves, and what you do today instead.
+      validations:
+          required: true
+
+    - type: checkboxes
+      id: platforms
+      attributes:
+          label: Where do you need it?
+          options:
+              - label: Windows
+              - label: Linux
+              - label: macOS
+
+    - type: textarea
+      id: more
+      attributes:
+          label: Anything else
+          description: Screenshots, how Kittycord for the normal Discord app does it, what you already know about how Phoenix does it.
+      validations:
+          required: false
+
+    - type: checkboxes
+      id: checks
+      attributes:
+          label: Before you send this
+          options:
+              - label: I searched the open and closed issues and this one is not there.
+                required: true
+              - label: This is not a plugin request. Those use the plugin request form.
+                required: true
+              - label: It would help most users, not one specific case.
+                required: true
+              - label: I want to work on this myself.
+              - label: I understand that an issue that breaks these is closed and can get me blocked.
+                required: true

@@ -1,0 +1,49 @@
+name: Plugin request
+description: A plugin you would like to see in Kittycord for Discord Phoenix.
+labels: [enhancement]
+
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Read the [plugin rules](https://github.com/KittyCord-Production/Kittycord/blob/phoenix/docs/plugins.md#rules) first. A request that breaks them is closed.
+
+              Phoenix is a native client, so a plugin from Kittycord for the normal Discord app cannot be copied over. Each one is written again on top of what the loader can hook so far.
+
+    - type: input
+      id: name
+      attributes:
+          label: Plugin
+          description: The name, and a link if it already exists for the normal Discord app.
+          placeholder: SilentTyping
+      validations:
+          required: true
+
+    - type: textarea
+      id: what
+      attributes:
+          label: What should it do?
+          description: What the user sees and can set. Leave out how the other client does it inside.
+      validations:
+          required: true
+
+    - type: textarea
+      id: more
+      attributes:
+          label: Anything else
+          description: Screenshots, or what you already know about where Phoenix does this.
+      validations:
+          required: false
+
+    - type: checkboxes
+      id: checks
+      attributes:
+          label: Before you send this
+          options:
+              - label: It follows the plugin rules. No selfbot, no API abuse, nothing that uses the account outside of Discord.
+                required: true
+              - label: I searched the open and closed issues and this one is not there.
+                required: true
+              - label: I want to write it myself.
+              - label: I understand that an issue that breaks these is closed and can get me blocked.
+                required: true

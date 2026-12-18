@@ -1,14 +1,22 @@
+# https://editorconfig.org
 root = true
 
 [*]
-end_of_line          = lf
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
 insert_final_newline = true
+trim_trailing_whitespace = true
 
-[*.{rs,nu}]
-indent_style = space
-indent_size  = 3
-max_line_length = 100
+[*.rs]
+max_line_length = 120
 
-[*.{ts,json,nix}]
-indent_style = space
-indent_size  = 2
+[*.md]
+indent_size = unset
+
+[pnpm-lock.yaml]
+indent_size = 2
+
+[*.svg]
+insert_final_newline = unset

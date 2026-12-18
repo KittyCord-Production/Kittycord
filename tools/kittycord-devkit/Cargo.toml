@@ -1,0 +1,25 @@
+[package]
+name = "kittycord-devkit"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+# Standalone: kept out of the root workspace so GUI deps don't land in loader builds.
+[workspace]
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe"]
+
+[dependencies]
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "nasm"] }
+serde_json = "1"
+eframe = { version = "0.28", optional = true, default-features = false, features = ["glow", "default_fonts"] }
+
+[[bin]]
+name = "kittycord-devkit"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2

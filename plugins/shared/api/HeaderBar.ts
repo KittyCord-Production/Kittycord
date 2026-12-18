@@ -1,0 +1,9 @@
+export const addHeaderBarButton = equicord.ui.headerBar.addHeaderBarButton.bind(equicord.ui.headerBar);
+export const addChannelToolbarButton = equicord.ui.headerBar.addChannelToolbarButton.bind(equicord.ui.headerBar);
+export const updateHeaderBarButton = equicord.ui.headerBar.update.bind(equicord.ui.headerBar);
+export const removeHeaderBarButton = equicord.ui.headerBar.remove.bind(equicord.ui.headerBar);
+export const removeChannelToolbarButton = equicord.ui.headerBar.remove.bind(equicord.ui.headerBar);
+export const listHeaderBarButtons = equicord.ui.headerBar.list.bind(equicord.ui.headerBar);
+export const openHeaderBarButtonMenu = equicord.ui.headerBar.openMenu.bind(equicord.ui.headerBar);
+export type HeaderBarButtonFactory = Equicord.HeaderBarButtonFactory;
+export type HeaderBarButtonData = Equicord.HeaderBarButtonData;

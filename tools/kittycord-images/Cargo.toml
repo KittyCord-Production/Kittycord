@@ -1,0 +1,17 @@
+[package]
+name = "kittycord-images"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: kept out of the root workspace so the download and TLS deps don't land in loader builds.
+[workspace]
+
+[dependencies]
+brotli-decompressor = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4.46", default-features = false }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }

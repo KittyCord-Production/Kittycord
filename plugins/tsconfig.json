@@ -1,13 +1,18 @@
 {
-  "compilerOptions": {
-    "target": "ES2023",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "noEmit": true,
-    "lib": ["ES2023"],
-    "types": [],
-    "moduleDetection": "force"
-  },
-  "include": ["*/src", "*/manifest.ts", "../crates/runtime/phoenix.d.ts"]
+    "compilerOptions": {
+        "noEmit": true,
+        "strict": true,
+        "target": "es2023",
+        "lib": ["es2023"],
+        "module": "preserve",
+        "moduleDetection": "force",
+        "types": [],
+        "skipLibCheck": true,
+        "paths": {
+            "@api/*": ["./shared/api/*"],
+            "@utils/*": ["./shared/utils/*"]
+        }
+    },
+    "include": ["../crates/kittycord-loader/equicord.d.ts", "*/**/*.ts"],
+    "exclude": ["node_modules"]
 }

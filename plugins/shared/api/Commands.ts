@@ -1,0 +1,12 @@
+export const registerCommand = equicord.commands.register.bind(equicord.commands);
+export const unregisterCommand = equicord.commands.unregister.bind(equicord.commands);
+export const listCommands = equicord.commands.list.bind(equicord.commands);
+export const sendBotMessage = equicord.commands.sendBotMessage.bind(equicord.commands);
+export const findOption = equicord.commands.findOption.bind(equicord.commands);
+export const generateId = equicord.commands.generateId.bind(equicord.commands);
+export const ApplicationCommandType = equicord.commands.ApplicationCommandType;
+export const ApplicationCommandInputType = equicord.commands.ApplicationCommandInputType;
+export const ApplicationCommandOptionType = equicord.commands.ApplicationCommandOptionType;
+export const OptionalMessageOption = equicord.commands.OptionalMessageOption;
+export const RequiredMessageOption = equicord.commands.RequiredMessageOption;
+export const prepareOption = equicord.commands.prepareOption.bind(equicord.commands);

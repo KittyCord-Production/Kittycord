@@ -1,0 +1,43 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# Run `cargo deny check` in the repository root. It covers the workspace that
+# ships (the loader, the injector and discord-types). The tools under tools/
+# are separate workspaces with their own dependency trees and are not checked
+# by this file.
+
+[graph]
+all-features = true
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+
+# Everything linked into the loader has to be compatible with GPL-3.0-or-later.
+# Add a license here only after checking that it is.
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

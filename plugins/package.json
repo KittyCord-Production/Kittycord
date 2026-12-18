@@ -1,0 +1,14 @@
+{
+    "name": "kittycord-plugins",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "check": "tsc -p .",
+        "bundle": "node bundle.ts"
+    },
+    "devDependencies": {
+        "esbuild": "^0.28.2",
+        "monaco-editor": "0.55.1",
+        "typescript": "^7.0.2"
+    }
+}

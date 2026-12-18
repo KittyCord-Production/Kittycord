@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+    - name: Help and questions
+      url: https://discord.gg/KagQ48RCSH
+      about: Ask in the Kittycord Discord server. Issues are for bugs and requests.
+    - name: Security vulnerability
+      url: https://github.com/KittyCord-Production/Kittycord/security/advisories/new
+      about: Report it privately, not in an issue. SECURITY.md says what to include.
+    - name: Kittycord for the normal Discord app
+      url: https://github.com/KittyCord-Production/Kittycord/issues
+      about: This repository is the mod for Discord Phoenix, the native client. Bugs in the other one go there.
