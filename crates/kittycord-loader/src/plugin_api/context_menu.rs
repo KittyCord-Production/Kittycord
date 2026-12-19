@@ -676,29 +676,40 @@ fn submenu_callback_for(target: &str, owner: &str, id: &str, path: &str, depth: 
     ptr as *const RcSubmenuCallback
 }
 
-const NATIVE_ID_ALIASES: &[(&str, &str)] = &[
-    ("Bookmark Message", "bookmark"),
-    ("Copy Message ID", "copy-id"),
-    ("Copy Message Link", "copy-link"),
-    ("Create Reminder", "reminder"),
-    ("Create Thread", "thread"),
-    ("Delete Message", "delete"),
-    ("Edit Message", "edit"),
-    ("End Poll Now", "end-poll-early"),
-    ("Mark as Official", "guild-official-set"),
-    ("Pin Message", "pin"),
-    ("Report Message", "report"),
-    ("Resend message", "resend"),
-    ("Speak Message", "tts"),
-    ("Unmark as Official", "guild-official-unset"),
+const NATIVE_ID_ALIASES: &[(&str, &[&str])] = &[
+    ("Add Friend", &["row-add-friend"]),
+    ("Bookmark Message", &["bookmark"]),
+    ("Change Nickname", &["change-identity", "row-friend-nickname"]),
+    ("Copy Channel ID", &["copy-id"]),
+    ("Copy Message ID", &["copy-id"]),
+    ("Copy Message Link", &["copy-link"]),
+    ("Copy User ID", &["devmode-copy-id-", "copy-id"]),
+    ("Create Reminder", &["reminder"]),
+    ("Create Thread", &["thread"]),
+    ("Delete Message", &["delete"]),
+    ("Edit Message", &["edit"]),
+    ("End Poll Now", &["end-poll-early"]),
+    ("Mark as Official", &["guild-official-set"]),
+    ("Mark As Read", &["mark-channel-read"]),
+    ("Mark Unread", &["mark-channel-unread"]),
+    ("Mention", &["row-mention"]),
+    ("Message", &["message-user"]),
+    ("Pin Message", &["pin"]),
+    ("Profile", &["user-profile"]),
+    ("Remove Friend", &["row-remove-friend"]),
+    ("Report Message", &["report"]),
+    ("Resend message", &["resend"]),
+    ("Speak Message", &["tts"]),
+    ("Unmark as Official", &["guild-official-unset"]),
 ];
 
 fn native_id_matches(label: &str, id: &str) -> bool {
-    if let Some((_, alias)) = NATIVE_ID_ALIASES
+    if let Some((_, aliases)) = NATIVE_ID_ALIASES
         .iter()
         .find(|(name, _)| label.trim().eq_ignore_ascii_case(name))
+        && aliases.iter().any(|alias| id.eq_ignore_ascii_case(alias))
     {
-        return id.eq_ignore_ascii_case(alias);
+        return true;
     }
     let mut id_chars = id.bytes();
     let mut separated = false;
@@ -727,16 +738,14 @@ fn classify_menu(labels: &[String], ids: &[String]) -> Option<&'static str> {
     if labels.is_empty() && ids.is_empty() {
         return None;
     }
-    let has = |needle: &str| {
-        labels.iter().any(|l| l.eq_ignore_ascii_case(needle)) || ids.iter().any(|id| native_id_matches(needle, id))
-    };
+    let by_label = |needle: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(needle));
+    let has = |needle: &str| by_label(needle) || ids.iter().any(|id| native_id_matches(needle, id));
     let has_sub = |needle: &str| {
         let n = needle.to_ascii_lowercase();
         labels.iter().any(|l| l.to_ascii_lowercase().contains(&n))
     };
 
     if has("Copy Message Link")
-        || has("Copy Message ID")
         || has("Mark Unread")
         || has("Copy Text")
         || has("Pin Message")
@@ -745,6 +754,7 @@ fn classify_menu(labels: &[String], ids: &[String]) -> Option<&'static str> {
         || has("Edit Message")
         || has("Add Reaction")
         || (has("Reply") && has("Forward"))
+        || by_label("Copy Message ID")
     {
         return Some("message");
     }
@@ -773,8 +783,7 @@ fn classify_menu(labels: &[String], ids: &[String]) -> Option<&'static str> {
     if has("Leave Group") {
         return Some("gdm-context");
     }
-    if has("Copy Channel ID")
-        || has("Mute Channel")
+    if has("Mute Channel")
         || has("Unmute Channel")
         || has("Edit Channel")
         || has("Delete Channel")
@@ -783,6 +792,7 @@ fn classify_menu(labels: &[String], ids: &[String]) -> Option<&'static str> {
         || (has("Mark As Read")
             && (has("Notification Settings") || has("Invite People") || has("Create Invite"))
             && !has("Server Settings"))
+        || by_label("Copy Channel ID")
     {
         return Some("channel-context");
     }
@@ -810,13 +820,13 @@ fn classify_menu(labels: &[String], ids: &[String]) -> Option<&'static str> {
     {
         return Some("stream-context");
     }
-    if has("Copy User ID")
-        || has("Remove Friend")
+    if has("Remove Friend")
         || has("Add Friend")
         || has("Change Nickname")
         || (has("Profile")
             && (has("Message") || has("Mention") || has("Block") || has("Ignore") || has("Call") || has("Roles")))
         || has_sub("Copy User ID")
+        || by_label("Copy User ID")
     {
         return Some("user-context");
     }
@@ -4326,6 +4336,82 @@ mod tests {
         assert_eq!(find_entry_index_by_labels(&rows, &["Copy Text"], false), Some(1));
         assert_eq!(find_entry_index_by_labels(&rows, &["Copy Message ID"], false), Some(2));
         assert_eq!(find_entry_index_by_labels(&rows, &["Reply"], true), Some(0));
+    }
+
+    #[test]
+    fn localised_user_and_channel_menus_classify_by_native_ids_only() {
+        let classify = |labels: &[&str], ids: &[&str]| {
+            super::classify_menu(
+                &labels.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>(),
+                &ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+
+        assert_eq!(
+            classify(
+                &["Profil", "Nachricht", "Nickname ändern"],
+                &["user-profile", "message-user", "change-identity"]
+            ),
+            Some("user-context")
+        );
+        assert_eq!(
+            classify(
+                &["Freund entfernen", "Profil", "Blockieren"],
+                &["row-remove-friend", "user-profile", "block"]
+            ),
+            Some("user-context")
+        );
+        assert_eq!(classify(&[], &["user-profile", "message-user"]), Some("user-context"));
+        assert_eq!(
+            classify(&["Nutzer-ID kopieren"], &["devmode-copy-id-", "user-profile", "block"]),
+            Some("user-context")
+        );
+
+        assert_eq!(
+            classify(
+                &["Kanal stummschalten", "Kanal bearbeiten", "Kanal-ID kopieren"],
+                &["mute-channel", "edit-channel", "copy-id"]
+            ),
+            Some("channel-context")
+        );
+        assert_eq!(
+            classify(&[], &["mute-channel", "unmute-channel"]),
+            Some("channel-context")
+        );
+        assert_eq!(
+            classify(&["Direktnachricht schließen"], &["close-dm"]),
+            Some("channel-context")
+        );
+
+        assert_eq!(classify(&["Kanal-ID kopieren"], &["copy-id"]), None);
+        assert_eq!(
+            classify(
+                &["Kanal-ID kopieren", "Kanal stummschalten"],
+                &["copy-id", "mute-channel"]
+            ),
+            Some("channel-context")
+        );
+        assert_ne!(
+            classify(
+                &["Kanal-ID kopieren", "Kanal stummschalten"],
+                &["copy-id", "mute-channel"]
+            ),
+            Some("user-context")
+        );
+        assert_ne!(
+            classify(
+                &["Nutzer-ID kopieren", "Profil", "Blockieren"],
+                &["copy-id", "user-profile", "block"]
+            ),
+            Some("channel-context")
+        );
+        assert_eq!(
+            classify(
+                &["Nachricht löschen", "Link kopieren", "Nachrichten-ID kopieren"],
+                &["delete", "copy-link", "copy-id"]
+            ),
+            Some("message")
+        );
     }
 
     #[test]
