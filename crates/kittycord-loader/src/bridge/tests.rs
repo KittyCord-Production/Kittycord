@@ -4264,6 +4264,24 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
         assert_eq!(calls[0]["body"]["read_states"][0]["message_id"], "15");
     }
     plugins::unregister("ReadAllNotificationsButton");
+    rig.disable("ReadAllNotificationsButton");
+
+    rest.lock().unwrap().clear();
+    crate::api::state::ingest(
+        "READY",
+        r#"{"read_state":{"entries":[{"id":"c2","last_message_id":"20","read_state_type":0}]},"guilds":[{"id":"g2","channels":[{"id":"c2","last_message_id":"30"}]}]}"#,
+    );
+    rig.builtin("ReadAllNotificationsButton");
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "POST");
+        assert_eq!(calls[0]["path"], "/read-states/ack-bulk");
+        assert_eq!(calls[0]["body"]["read_states"][0]["channel_id"], "c2");
+        assert_eq!(calls[0]["body"]["read_states"][0]["message_id"], "30");
+    }
+    plugins::unregister("ReadAllNotificationsButton");
 
     // UnsuppressEmbeds: the menu item clears SUPPRESS_EMBEDS (4)
     rest.lock().unwrap().clear();
@@ -6870,7 +6888,6 @@ fn batch7_profile_badges_roles_tags_and_mutuals_plugins() {
 
     for p in [
         "CustomUserColors",
-        "PinDMs",
         "ShowBadgesInChat",
         "MoreUserTags",
         "ShowRolesInChat",

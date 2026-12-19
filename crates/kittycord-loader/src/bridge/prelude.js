@@ -1209,6 +1209,7 @@
         guilds: () => queryStore("guilds") ?? [],
         channel: id => queryStore("channel", String(id)),
         channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
+        readStates: () => queryStore("readStates") ?? [],
         activeChannelId: () => queryStore("activeChannelId") ?? null,
         windowFocused: () => queryStore("windowFocused") ?? true,
         relationship: userId => queryStore("relationship", String(userId)),

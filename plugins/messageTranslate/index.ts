@@ -4,6 +4,7 @@ import * as Storage from "@api/Storage";
 import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
+import { log } from "@utils/Logger";
 import { confirmAction } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -187,8 +188,29 @@ async function fetchTranslation(text: string, targetLang: string): Promise<Trans
         q: text,
     });
     const response = await fetch(`https://translate.googleapis.com/translate_a/single?${query}`);
-    if (!response.ok) throw new Error(`Translation HTTP ${response.status}`);
-    return await response.json<TranslateResponse>();
+    if (response.ok) {
+        return await response.json<TranslateResponse>();
+    }
+    if (response.status === 429 || response.status === 403 || response.status >= 500) {
+        const fallbackQuery = new URLSearchParams({
+            client: "dict-chrome-ex",
+            sl: "auto",
+            tl: targetLang,
+            q: text,
+        });
+        const fallback = await fetch(`https://clients5.google.com/translate_a/t?${fallbackQuery}`);
+        if (fallback.ok) {
+            const data = await fallback.json<unknown>();
+            const first: unknown = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : data;
+            if (Array.isArray(first) && typeof first[0] === "string") {
+                return {
+                    src: typeof first[1] === "string" ? first[1] : undefined,
+                    sentences: [{ trans: first[0] }],
+                };
+            }
+        }
+    }
+    throw new Error(`Translation HTTP ${response.status}`);
 }
 
 function removeMessageAccessory(messageId: string): void {
@@ -281,7 +303,8 @@ async function autoTranslateMessage(msg: Record<string, any>): Promise<void> {
             }
         }
         attachTranslationAccessory(messageId, entry);
-    } catch {
+    } catch (error) {
+        log.warn(`translation failed: ${error instanceof Error ? error.message : String(error)}`);
         if (inProgress.get(messageId) === text) failed.set(messageId, text);
     } finally {
         if (inProgress.get(messageId) === text) inProgress.delete(messageId);

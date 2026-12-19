@@ -1,7 +1,7 @@
 import { RestAPI } from "@api/RestAPI";
 import { addServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, ReadStateStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -122,6 +122,10 @@ definePlugin({
 
     start() {
         running = true;
+        for (const { channel_id, message_id } of ReadStateStore.getReadStates()) {
+            rememberAck(channel_id, message_id);
+        }
+        hydratedFromReady = true;
         mountButton(Boolean(settings.store.compact));
     },
 

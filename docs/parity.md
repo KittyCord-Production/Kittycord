@@ -35,7 +35,7 @@ Not ported: MessageEvents, ProfileCollections, Styles, UserSettingDefinitions, U
 
 ## Plugins
 
-355 plugins: 76 at parity, 157 partial, 120 stubs, 2 with no reference.
+354 plugins: 76 at parity, 156 partial, 120 stubs, 2 with no reference.
 
 ### At parity
 
@@ -289,7 +289,6 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, au
 | permissionFreeWill | settings only; permission lockout and onboarding checks not bypassed, lockout and onboarding not read |
 | petpet | no implementation, no /petpet command |
 | pictureInPicture | no picture in picture; the popover button opens the video in the external browser and copies its URL, loop not applied, button shows on every message instead of next to the video download button |
-| pinDms | pins and categories are only stored, the DM list is not reordered or split into categories; no category create, edit, delete or move menu, no collapsible DM section, canCollapseDmSection, dmSectionCollapsed and friendsSidebarGroupDms not read |
 | previewMessage | previews the clipboard text instead of the composer draft, no attachment preview, button shows even when the draft is empty |
 | profileSets | only lists stored presets in an alert from a profile button; no settings tab, cannot save, load, update, rename, delete, reorder, export or import presets, no server section picker, no toolbox action |
 | quickMention | no implementation, no mention button in the message actions bar |

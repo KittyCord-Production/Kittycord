@@ -115,6 +115,7 @@ struct ClientState {
     guilds: HashMap<String, Box<str>>,
     guild_owners: HashMap<u64, u64>,
     channels: HashMap<String, (Option<String>, Box<str>)>,
+    read_states: HashMap<String, Box<str>>,
     relationships: HashMap<String, (Option<u64>, Box<str>)>,
     voice_states: HashMap<String, (String, Box<str>)>,
     presences: HashMap<String, Box<str>>,
@@ -178,6 +179,7 @@ impl Default for ClientState {
             guilds: HashMap::new(),
             guild_owners: HashMap::new(),
             channels: HashMap::new(),
+            read_states: HashMap::new(),
             relationships: HashMap::new(),
             voice_states: HashMap::new(),
             presences: HashMap::new(),
@@ -702,6 +704,7 @@ pub fn ingest(event: &str, data_json: &str) {
             state.guilds.clear();
             state.guild_owners.clear();
             state.channels.clear();
+            state.read_states.clear();
             state.relationships.clear();
             state.voice_states.clear();
             state.presences.clear();
@@ -751,6 +754,27 @@ pub fn ingest(event: &str, data_json: &str) {
                         .as_deref()
                         .and_then(|me_id| ready_self_member(&data, index, me_id));
                     record_guild(state, g, me);
+                }
+            }
+            if let Some(entries) = data
+                .get("read_state")
+                .and_then(|r| r.get("entries"))
+                .and_then(Value::as_array)
+            {
+                for entry in entries {
+                    if entry
+                        .get("read_state_type")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|kind| kind != 0)
+                    {
+                        continue;
+                    }
+                    if let (Some(id), Some(message_id)) = (
+                        entry.get("id").and_then(Value::as_str),
+                        entry.get("last_message_id").and_then(Value::as_str),
+                    ) {
+                        state.read_states.insert(id.to_owned(), Box::from(message_id));
+                    }
                 }
             }
         }
@@ -1060,6 +1084,16 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
                     .filter(|(gid, _)| arg1.is_empty() || gid.as_deref() == Some(arg1))
                     .map(|(_, v)| v.as_ref()),
             )
+        })
+        .unwrap_or_else(|| "[]".to_owned()),
+        "readStates" => with_state(|s| {
+            Value::Array(
+                s.read_states
+                    .iter()
+                    .map(|(channel_id, message_id)| json!({ "channel_id": channel_id, "message_id": message_id }))
+                    .collect(),
+            )
+            .to_string()
         })
         .unwrap_or_else(|| "[]".to_owned()),
         "relationship" => with_state(|s| s.relationships.get(arg1).map_or("null", |(_, v)| v.as_ref()).to_owned())
