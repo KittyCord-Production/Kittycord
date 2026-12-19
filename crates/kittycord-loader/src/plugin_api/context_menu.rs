@@ -676,11 +676,60 @@ fn submenu_callback_for(target: &str, owner: &str, id: &str, path: &str, depth: 
     ptr as *const RcSubmenuCallback
 }
 
-fn classify_menu(labels: &[String]) -> Option<&'static str> {
-    if labels.is_empty() {
+const NATIVE_ID_ALIASES: &[(&str, &str)] = &[
+    ("Bookmark Message", "bookmark"),
+    ("Copy Message ID", "copy-id"),
+    ("Copy Message Link", "copy-link"),
+    ("Create Reminder", "reminder"),
+    ("Create Thread", "thread"),
+    ("Delete Message", "delete"),
+    ("Edit Message", "edit"),
+    ("End Poll Now", "end-poll-early"),
+    ("Mark as Official", "guild-official-set"),
+    ("Pin Message", "pin"),
+    ("Report Message", "report"),
+    ("Resend message", "resend"),
+    ("Speak Message", "tts"),
+    ("Unmark as Official", "guild-official-unset"),
+];
+
+fn native_id_matches(label: &str, id: &str) -> bool {
+    if let Some((_, alias)) = NATIVE_ID_ALIASES
+        .iter()
+        .find(|(name, _)| label.trim().eq_ignore_ascii_case(name))
+    {
+        return id.eq_ignore_ascii_case(alias);
+    }
+    let mut id_chars = id.bytes();
+    let mut separated = false;
+    for b in label.trim().bytes() {
+        if b.is_ascii_alphanumeric() {
+            let Some(want) = id_chars.next() else { return false };
+            if !want.eq_ignore_ascii_case(&b.to_ascii_lowercase()) {
+                return false;
+            }
+            separated = false;
+        } else if !separated {
+            if id_chars.next() != Some(b'-') {
+                return false;
+            }
+            separated = true;
+        }
+    }
+    id_chars.next().is_none()
+}
+
+fn entry_text_matches(label: &str, id: Option<&str>, needle: &str) -> bool {
+    label.eq_ignore_ascii_case(needle) || id.is_some_and(|id| native_id_matches(needle, id))
+}
+
+fn classify_menu(labels: &[String], ids: &[String]) -> Option<&'static str> {
+    if labels.is_empty() && ids.is_empty() {
         return None;
     }
-    let has = |needle: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(needle));
+    let has = |needle: &str| {
+        labels.iter().any(|l| l.eq_ignore_ascii_case(needle)) || ids.iter().any(|id| native_id_matches(needle, id))
+    };
     let has_sub = |needle: &str| {
         let n = needle.to_ascii_lowercase();
         labels.iter().any(|l| l.to_ascii_lowercase().contains(&n))
@@ -973,11 +1022,12 @@ unsafe fn read_shared_string(at: *const u8) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
-unsafe fn read_slice_labels(ptr: *const u8, len: usize) -> Vec<String> {
+unsafe fn read_slice_texts(ptr: *const u8, len: usize) -> (Vec<String>, Vec<String>) {
     if ptr.is_null() || len == 0 || len > 128 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut labels = Vec::with_capacity(len.min(64));
+    let mut ids = Vec::with_capacity(len.min(64));
     for i in 0..len.min(64) {
         let entry = unsafe { ptr.add(i * ENTRY_STRIDE.load(Ordering::Relaxed)) };
         let disc = unsafe { entry.cast::<u64>().read_unaligned() };
@@ -986,14 +1036,17 @@ unsafe fn read_slice_labels(ptr: *const u8, len: usize) -> Vec<String> {
             0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
             _ => None,
         };
-        if let Some(off) = item_offset {
-            let label_ptr = unsafe { entry.add(off + ITEM_LABEL_OFFSET) };
-            if let Some(label) = unsafe { read_shared_string(label_ptr) } {
-                labels.push(label);
-            }
+        let Some(off) = item_offset else { continue };
+        let label_ptr = unsafe { entry.add(off + ITEM_LABEL_OFFSET) };
+        if let Some(label) = unsafe { read_shared_string(label_ptr) } {
+            labels.push(label);
+        }
+        let id_ptr = unsafe { entry.add(off + ITEM_ID_OFFSET) };
+        if let Some(id) = unsafe { read_shared_string(id_ptr) } {
+            ids.push(id);
         }
     }
-    labels
+    (labels, ids)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1430,7 +1483,8 @@ fn find_entry_index_by_labels(entries: &[MenuEntry], needles: &[&str], last: boo
         let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
             continue;
         };
-        if needles.iter().any(|n| label.eq_ignore_ascii_case(n)) {
+        let id = unsafe { read_shared_string(ptr.add(off + ITEM_ID_OFFSET)) };
+        if needles.iter().any(|n| entry_text_matches(&label, id.as_deref(), n)) {
             if !last {
                 return Some(i);
             }
@@ -1492,8 +1546,10 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
         let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
             continue;
         };
+        let id = unsafe { read_shared_string(ptr.add(off + ITEM_ID_OFFSET)) };
+        let matches = |needle: &str| entry_text_matches(&label, id.as_deref(), needle);
         if need_clock
-            && label.eq_ignore_ascii_case("Create Reminder")
+            && matches("Create Reminder")
             && unsafe { ptr.add(off).cast::<u64>().read_unaligned() } == ITEM_ICON_NAME_TAG
         {
             let icon = unsafe { ptr.add(off + ITEM_LEADING_ICON_OFFSET).cast::<u16>().read_unaligned() };
@@ -1505,21 +1561,21 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
             let mut tail = [0u8; 16];
             tail.copy_from_slice(&entry.0[off + tail_at..off + tail_at + 0x10]);
             if normal_tail.is_none()
-                && (label.eq_ignore_ascii_case("Copy Text")
-                    || label.eq_ignore_ascii_case("Copy Message Link")
-                    || label.eq_ignore_ascii_case("Copy Message ID")
-                    || label.eq_ignore_ascii_case("Mark As Read")
-                    || label.eq_ignore_ascii_case("Server Settings")
-                    || label.eq_ignore_ascii_case("Profile"))
+                && (matches("Copy Text")
+                    || matches("Copy Message Link")
+                    || matches("Copy Message ID")
+                    || matches("Mark As Read")
+                    || matches("Server Settings")
+                    || matches("Profile"))
             {
                 normal_tail = Some(tail);
             } else if danger_tail.is_none()
-                && (label.eq_ignore_ascii_case("Report Message")
-                    || label.eq_ignore_ascii_case("Delete Message")
-                    || label.eq_ignore_ascii_case("Leave Server")
-                    || label.eq_ignore_ascii_case("Delete Channel")
-                    || label.eq_ignore_ascii_case("Remove Friend")
-                    || label.eq_ignore_ascii_case("Block"))
+                && (matches("Report Message")
+                    || matches("Delete Message")
+                    || matches("Leave Server")
+                    || matches("Delete Channel")
+                    || matches("Remove Friend")
+                    || matches("Block"))
             {
                 danger_tail = Some(tail);
             }
@@ -1557,7 +1613,10 @@ fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_labels: &[&str], stri
         };
         if let Some(off) = off
             && let Some(label) = unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }
-            && remove_labels.iter().any(|r| label.eq_ignore_ascii_case(r))
+            && remove_labels.iter().any(|r| {
+                let id = unsafe { read_shared_string(ptr.add(off + ITEM_ID_OFFSET)) };
+                entry_text_matches(&label, id.as_deref(), r)
+            })
         {
             continue;
         }
@@ -1617,8 +1676,8 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&
             }
         }
         // SAFETY: `(entries_ptr, entries_len)` is Phoenix's live `&[MenuEntry]`.
-        let labels = unsafe { read_slice_labels(entries_ptr, entries_len) };
-        let mut target = classify_menu(&labels)?;
+        let (labels, ids) = unsafe { read_slice_texts(entries_ptr, entries_len) };
+        let mut target = classify_menu(&labels, &ids)?;
         let mut ctx = extensions::live_context();
         if target == "message"
             && ctx.message_id != 0
@@ -4065,6 +4124,7 @@ mod tests {
     #[test]
     fn classifies_context_menu_targets() {
         let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let classify_menu = |labels: &[String]| super::classify_menu(labels, &[]);
         assert_eq!(
             classify_menu(&s(&["Reply", "Copy Message Link", "Delete Message"])),
             Some("message")
@@ -4235,6 +4295,37 @@ mod tests {
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].owner, "ReviewDB");
         assert_eq!(picked[1].owner, "OtherPlugin");
+    }
+
+    #[test]
+    fn localised_rows_classify_and_anchor_by_native_id() {
+        let labels = vec![
+            "Text kopieren".to_owned(),
+            "Antworten".to_owned(),
+            "Nachricht melden".to_owned(),
+        ];
+        let ids = vec!["copy-text".to_owned(), "reply".to_owned(), "report".to_owned()];
+        assert_eq!(classify_menu(&labels, &ids), Some("message"));
+
+        let localised_row = |id: &str, label: &str| {
+            let mut entry = MenuEntry([0xff; ENTRY_LIMIT]);
+            entry.0[0..8].copy_from_slice(&2u64.to_le_bytes());
+            for (offset, text) in [(ITEM_LABEL_OFFSET, label), (ITEM_ID_OFFSET, id)] {
+                let at = ITEM_OFFSET + offset;
+                entry.0[at] = text.len() as u8;
+                entry.0[at + 1..at + 1 + text.len()].copy_from_slice(text.as_bytes());
+            }
+            entry
+        };
+        let rows = vec![
+            localised_row("reply", "Antworten"),
+            localised_row("copy-text", "Text kopieren"),
+            localised_row("copy-id", "Nachrichten-ID kopieren"),
+            localised_row("", "Copy Text"),
+        ];
+        assert_eq!(find_entry_index_by_labels(&rows, &["Copy Text"], false), Some(1));
+        assert_eq!(find_entry_index_by_labels(&rows, &["Copy Message ID"], false), Some(2));
+        assert_eq!(find_entry_index_by_labels(&rows, &["Reply"], true), Some(0));
     }
 
     #[test]
