@@ -4250,9 +4250,9 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
     // ReadAllNotificationsButton: the button -> POST /read-states/ack-bulk
     rest.lock().unwrap().clear();
     rig.builtin("ReadAllNotificationsButton");
-    rig.after(
+    crate::api::state::ingest(
         "READY",
-        r#"{"read_state":{"entries":[{"id":"c1","last_message_id":"10"}]},"guilds":[{"channels":[{"id":"c1","last_message_id":"15"}]}]}"#,
+        r#"{"read_state":{"entries":[{"id":"c1","last_message_id":"10"}]},"guilds":[{"id":"g1","channels":[{"id":"c1","last_message_id":"15"}]}]}"#,
     );
     rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
     {

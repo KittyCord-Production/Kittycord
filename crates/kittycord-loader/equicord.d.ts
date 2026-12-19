@@ -1385,6 +1385,7 @@ declare const equicord: {
         channel(id: string): Record<string, any> | undefined;
         channels(guildId?: string): Record<string, any>[];
         readStates(): { channel_id: string; message_id: string; }[];
+        unreadChannels(): { channel_id: string; message_id: string; }[];
         activeChannelId(): string | null;
         /** Whether a Phoenix window is in the foreground. Always true off Windows for now. */
         windowFocused(): boolean;

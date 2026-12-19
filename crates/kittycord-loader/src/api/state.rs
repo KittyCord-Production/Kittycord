@@ -313,6 +313,41 @@ fn join_json_array<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     out
 }
 
+fn snowflake(value: &Value) -> Option<u64> {
+    value.as_str().and_then(|id| id.parse().ok()).or_else(|| value.as_u64())
+}
+
+fn advance_read_state(state: &mut ClientState, channel: &str, message: u64) {
+    let acknowledged = state
+        .read_states
+        .get(channel)
+        .and_then(|current| current.parse::<u64>().ok())
+        .unwrap_or(0);
+    if message > acknowledged {
+        state
+            .read_states
+            .insert(channel.to_owned(), message.to_string().into_boxed_str());
+    }
+}
+
+fn advance_channel_last_message(state: &mut ClientState, channel: &str, message: u64) {
+    let Some((_, raw)) = state.channels.get_mut(channel) else {
+        return;
+    };
+    let Ok(mut entry) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    if entry
+        .get("last_message_id")
+        .and_then(snowflake)
+        .is_some_and(|current| current >= message)
+    {
+        return;
+    }
+    entry["last_message_id"] = Value::String(message.to_string());
+    *raw = compact(&entry);
+}
+
 pub fn interested(event: &str) -> bool {
     matches!(
         event,
@@ -336,6 +371,7 @@ pub fn interested(event: &str) -> bool {
             | "THREAD_CREATE"
             | "THREAD_UPDATE"
             | "THREAD_DELETE"
+            | "THREAD_LIST_SYNC"
             | "RELATIONSHIP_ADD"
             | "RELATIONSHIP_UPDATE"
             | "RELATIONSHIP_REMOVE"
@@ -346,6 +382,7 @@ pub fn interested(event: &str) -> bool {
             | "MESSAGE_UPDATE"
             | "MESSAGE_DELETE"
             | "MESSAGE_DELETE_BULK"
+            | "MESSAGE_ACK"
     )
 }
 
@@ -937,6 +974,15 @@ pub fn ingest(event: &str, data_json: &str) {
                 *raw = compact(&g);
             }
         }
+        "THREAD_LIST_SYNC" => {
+            if let Some(guild_id) = data.get("guild_id").and_then(Value::as_str)
+                && let Some(threads) = data.get("threads").and_then(Value::as_array)
+            {
+                for thread in threads {
+                    record_channel(state, thread, Some(guild_id));
+                }
+            }
+        }
         "CHANNEL_DELETE" | "THREAD_DELETE" => {
             if let Some(id) = data.get("id").and_then(Value::as_str) {
                 let cached_gid = state.channels.remove(id).and_then(|(gid, _)| gid);
@@ -986,7 +1032,38 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
         }
-        "MESSAGE_CREATE" => record_message(state, &data),
+        "MESSAGE_CREATE" => {
+            record_message(state, &data);
+            if let (Some(channel), Some(message)) = (
+                data.get("channel_id").and_then(Value::as_str),
+                data.get("id").and_then(snowflake),
+            ) {
+                advance_channel_last_message(state, channel, message);
+                let own = state.me_id.as_deref().is_some_and(|me| {
+                    data.get("author")
+                        .and_then(|author| author.get("id"))
+                        .and_then(Value::as_str)
+                        == Some(me)
+                });
+                if own {
+                    advance_read_state(state, channel, message);
+                }
+            }
+        }
+        "MESSAGE_ACK" => {
+            let plain = data
+                .get("read_state_type")
+                .and_then(Value::as_u64)
+                .is_none_or(|kind| kind == 0);
+            if plain
+                && let (Some(channel), Some(message)) = (
+                    data.get("channel_id").and_then(Value::as_str),
+                    data.get("message_id").and_then(snowflake),
+                )
+            {
+                advance_read_state(state, channel, message);
+            }
+        }
         "MESSAGE_UPDATE" => {
             if let (Some(ch), Some(id)) = (
                 data.get("channel_id").and_then(Value::as_str),
@@ -1094,6 +1171,30 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
                     .collect(),
             )
             .to_string()
+        })
+        .unwrap_or_else(|| "[]".to_owned()),
+        "unreadChannels" => with_state(|s| {
+            let mut unread = Vec::new();
+            for (channel_id, (guild_id, raw)) in &s.channels {
+                if guild_id.is_none() {
+                    continue;
+                }
+                let Ok(channel) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                let Some(message) = channel.get("last_message_id").and_then(snowflake) else {
+                    continue;
+                };
+                let acknowledged = s
+                    .read_states
+                    .get(channel_id)
+                    .and_then(|current| current.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if message > acknowledged {
+                    unread.push(json!({ "channel_id": channel_id, "message_id": message.to_string() }));
+                }
+            }
+            Value::Array(unread).to_string()
         })
         .unwrap_or_else(|| "[]".to_owned()),
         "relationship" => with_state(|s| s.relationships.get(arg1).map_or("null", |(_, v)| v.as_ref()).to_owned())
@@ -2401,5 +2502,108 @@ mod tests {
         assert!(!is_guild_owner(100, 1));
         ingest("GUILD_DELETE", &json!({ "id": "100" }).to_string());
         assert!(!is_guild_owner(100, 848339671629299742));
+    }
+
+    #[test]
+    fn unread_channels_lists_guild_channels_ahead_of_their_read_state() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "848339671629299742", "username": "thororen" },
+                "guilds": [{ "id": "900", "channels": [
+                    { "id": "200", "type": 0, "last_message_id": "15" },
+                    { "id": "201", "type": 0, "last_message_id": "20" },
+                    { "id": "202", "type": 0 }
+                ] }],
+                "private_channels": [{ "id": "300", "type": 1, "last_message_id": "30" }],
+                "read_state": { "entries": [
+                    { "id": "200", "last_message_id": "10" },
+                    { "id": "201", "last_message_id": "20" }
+                ] }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            query("unreadChannels", "", ""),
+            json!([{ "channel_id": "200", "message_id": "15" }])
+        );
+        reset();
+    }
+
+    #[test]
+    fn message_acks_advance_the_read_state_and_an_older_ack_keeps_it() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "848339671629299742", "username": "thororen" },
+                "guilds": [{ "id": "900", "channels": [{ "id": "200", "type": 0, "last_message_id": "15" }] }],
+                "read_state": { "entries": [{ "id": "200", "last_message_id": "10" }] }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            query("unreadChannels", "", ""),
+            json!([{ "channel_id": "200", "message_id": "15" }])
+        );
+        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"15"}"#);
+        assert_eq!(query("unreadChannels", "", ""), json!([]));
+        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"12"}"#);
+        assert_eq!(
+            query("readStates", "", ""),
+            json!([{ "channel_id": "200", "message_id": "15" }])
+        );
+        ingest(
+            "MESSAGE_CREATE",
+            r#"{"id":"25","channel_id":"200","author":{"id":"1","username":"nobody"},"content":"hi"}"#,
+        );
+        assert_eq!(
+            query("unreadChannels", "", ""),
+            json!([{ "channel_id": "200", "message_id": "25" }])
+        );
+        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"25"}"#);
+        assert_eq!(query("unreadChannels", "", ""), json!([]));
+        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"20"}"#);
+        assert_eq!(
+            query("readStates", "", ""),
+            json!([{ "channel_id": "200", "message_id": "25" }])
+        );
+        reset();
+    }
+
+    #[test]
+    fn message_ingest_reads_only_plain_acks_and_treats_own_messages_as_read() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "100", "username": "thororen" },
+                "guilds": [{ "id": "900", "channels": [{ "id": "200", "type": 0, "last_message_id": "15" }] }],
+                "read_state": { "entries": [
+                    { "id": "200", "last_message_id": "10", "read_state_type": 1 }
+                ] }
+            })
+            .to_string(),
+        );
+        ingest(
+            "MESSAGE_ACK",
+            r#"{"channel_id":"200","message_id":"15","read_state_type":1}"#,
+        );
+        assert_eq!(query("readStates", "", ""), json!([]));
+        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"15"}"#);
+        ingest(
+            "MESSAGE_CREATE",
+            r#"{"id":"25","channel_id":"200","author":{"id":"100"},"content":"mine"}"#,
+        );
+        assert_eq!(
+            query("readStates", "", ""),
+            json!([{ "channel_id": "200", "message_id": "25" }])
+        );
+        assert_eq!(query("unreadChannels", "", ""), json!([]));
+        reset();
     }
 }
