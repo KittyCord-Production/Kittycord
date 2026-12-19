@@ -3,6 +3,7 @@ import { addServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, ReadStateStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { log } from "@utils/Logger";
 import definePlugin, { OptionType } from "@utils/types";
 
 let removeBtn: (() => void) | undefined;
@@ -77,8 +78,14 @@ function rememberChannel(channel: Record<string, any>, guildId?: string): void {
 }
 
 async function readAll(): Promise<void> {
-    if (pending) return;
-    if (!hydratedFromReady) return;
+    if (pending) {
+        log.warn("readAll: ignored, a previous run is still in progress");
+        return;
+    }
+    if (!hydratedFromReady) {
+        log.warn("readAll: ignored, not hydrated from READY yet");
+        return;
+    }
     for (const channel of ChannelStore.getChannels()) {
         if (channel.guild_id && GuildStore.getGuild(channel.guild_id)) rememberChannel(channel, channel.guild_id);
     }
@@ -89,6 +96,7 @@ async function readAll(): Promise<void> {
             unread.push({ channel_id: channelId, message_id: messageId, read_state_type: 0 });
         }
     }
+    log.info(`readAll: tracking ${latest.size} channels, ${guildChannels.size} guild channels, ${unread.length} unread`);
     if (!unread.length) return;
     pending = true;
     try {
@@ -99,7 +107,10 @@ async function readAll(): Promise<void> {
             if (!running) return;
             for (const item of chunk) rememberAck(item.channel_id, item.message_id);
         }
-    } catch { } finally {
+        log.info(`readAll: marked ${unread.length} channels as read`);
+    } catch (error) {
+        log.warn(`readAll: request failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
         pending = false;
     }
 }

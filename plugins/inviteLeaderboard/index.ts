@@ -456,7 +456,10 @@ function onAction(action: string, value?: string): void {
         void loadAll();
     } else if (action.startsWith("mode:")) {
         const next = action.slice(5);
-        if (next === "season" || next === "all") mode = next;
+        if (next === "season" || next === "all") {
+            mode = next;
+            redraw();
+        }
     } else if (action === "code" && typeof value === "string") {
         code = value;
     } else if (action === "claim-code" && typeof value === "string") {

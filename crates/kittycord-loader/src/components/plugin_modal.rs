@@ -12,12 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use super::gpui::{
-    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, Places, close_view_modal,
-    forget_text_inputs, interned_placeholder, open_custom_view_modal, redraw_view, set_view_modal_meta, slider_value,
+    Choice, Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, Places, SwitchAction,
+    close_view_modal, forget_text_inputs, interned_placeholder, open_custom_view_modal, redraw_view,
+    set_view_modal_meta, slider_value,
 };
 
 const MODAL_PLACE_PREFIX: &str = "modal\x1f";
 const MOST_PLACES: usize = 256;
+const MOST_SELECT_OPTIONS: usize = 64;
+const MOST_SELECTS: usize = 2 * MOST_PLACES;
 const CLOSE_ACTION: &str = "__eq_close__";
 const CONFIRM_ACTION: &str = "__eq_confirm__";
 const CLOSE_PLACE: &str = "modal\x1fclose";
@@ -32,6 +35,16 @@ static TAB_PLACE_IDS: Places<MOST_PLACES> = Places::new();
 static TAB_PLACE_KEYS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 static TAB_PLACES_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
 static TAB_INPUT_ACTIONS: Mutex<BTreeMap<&'static str, String>> = Mutex::new(BTreeMap::new());
+static SELECT_OPTION_IDS: Places<{ MOST_SELECTS * MOST_SELECT_OPTIONS }> = Places::new();
+static SELECT_SLOTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static SELECT_PICKS: Mutex<BTreeMap<&'static str, SelectPick>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone)]
+struct SelectPick {
+    owner: Option<&'static str>,
+    action: String,
+    value: String,
+}
 
 thread_local! {
     static SEEN_THIS_RENDER: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
@@ -45,6 +58,8 @@ enum PlaceKind {
     Input,
     Button,
     Footer,
+    Select,
+    Switch,
 }
 
 impl PlaceKind {
@@ -55,6 +70,8 @@ impl PlaceKind {
             PlaceKind::Input => "input",
             PlaceKind::Button => "button",
             PlaceKind::Footer => "footer",
+            PlaceKind::Select => "select",
+            PlaceKind::Switch => "switch",
         }
     }
 }
@@ -255,6 +272,23 @@ fn on_modal_input(place: &'static str, value: &str) {
     }
 }
 
+fn on_modal_switch(action: &str, checked: bool) {
+    dispatch_modal_action(action, Some(if checked { "true" } else { "false" }));
+}
+
+fn on_select(option: &'static str) {
+    let Some(pick) = pick(option) else {
+        return;
+    };
+    match pick.owner {
+        Some(owner) => {
+            crate::bridge::tab_action(owner, &pick.action, Some(pick.value));
+            crate::components::gpui::redraw_workspace();
+        }
+        None => dispatch_modal_action(&pick.action, Some(&pick.value)),
+    }
+}
+
 fn dispatch_tab_action(token: &str, value: Option<String>) -> bool {
     let Some((owner, action)) = token.split_once('\x1f') else {
         return false;
@@ -283,6 +317,12 @@ fn on_tab_input(place: &'static str, value: &str) {
         .cloned();
     if let Some(token) = token {
         let _ = dispatch_tab_action(&token, Some(value.to_owned()));
+    }
+}
+
+fn on_tab_switch(token: &str, checked: bool) {
+    if dispatch_tab_action(token, Some(if checked { "true" } else { "false" }.to_owned())) {
+        crate::components::gpui::redraw_workspace();
     }
 }
 
@@ -421,6 +461,70 @@ fn input_place_in(tab: Option<&'static str>, id: &str, action: &str) -> Option<&
         }
     }
     Some(place)
+}
+
+fn pick(option: &'static str) -> Option<SelectPick> {
+    SELECT_PICKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(option)
+        .cloned()
+}
+
+fn select_option_in(place: &'static str, index: usize) -> Option<&'static str> {
+    let mut slots = SELECT_SLOTS.lock().unwrap_or_else(|error| error.into_inner());
+    let slot = match slots.iter().position(|&slot| slot == place) {
+        Some(slot) => slot,
+        None => {
+            if slots.len() >= MOST_SELECTS {
+                return None;
+            }
+            slots.push(place);
+            slots.len() - 1
+        }
+    };
+    drop(slots);
+    SELECT_OPTION_IDS.get(slot * MOST_SELECT_OPTIONS + index, || {
+        format!("modal-select\x1f{slot}\x1f{index}")
+    })
+}
+
+fn select_choices<'a>(
+    place: &'static str,
+    options: &'a [Value],
+    value: &str,
+    tab: Option<&'static str>,
+    action: &str,
+) -> (Vec<Choice<'a>>, &'static str) {
+    let mut current = "";
+    let mut picks = SELECT_PICKS.lock().unwrap_or_else(|error| error.into_inner());
+    let choices = options
+        .iter()
+        .take(MOST_SELECT_OPTIONS)
+        .enumerate()
+        .filter_map(|(index, option)| {
+            let label = option["label"].as_str()?;
+            let option_value = option["value"].as_str()?;
+            let option_id = select_option_in(place, index)?;
+            if option_value == value {
+                current = option_id;
+            }
+            picks.insert(
+                option_id,
+                SelectPick {
+                    owner: tab,
+                    action: action.to_owned(),
+                    value: option_value.to_owned(),
+                },
+            );
+            Some(Choice {
+                label,
+                value: option_id,
+                icon: None,
+            })
+        })
+        .collect();
+    (choices, current)
 }
 
 /// Forget the places, typed text and input actions of the modal that was open, so the next one starts afresh.
@@ -1170,6 +1274,53 @@ fn render_node(g: &Gpui, node: &Value, depth: usize, tab: Option<&'static str>) 
             g.text_input(holder, place, value, placeholder, edited)
                 .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
+        "select" => {
+            let action = node["action"].as_str().unwrap_or("select");
+            let id = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
+            let value = node["value"].as_str().unwrap_or_default();
+            let Some(place) = place_in(tab, PlaceKind::Select, id) else {
+                return g.text(value, 13.0, 0.0, MUTED);
+            };
+            let options = node["options"].as_array().map_or(&[][..], Vec::as_slice);
+            let (choices, current) = select_choices(place, options, value, tab, action);
+            let disabled = node["disabled"].as_bool().unwrap_or(false);
+            let select = g.select(place, &choices, current, disabled, on_select);
+            if node["grow"].as_bool().unwrap_or(false) {
+                let holder = g.style(g.div(), |style| style.flex_grow(1.0));
+                g.child(holder, select)
+            } else {
+                select
+            }
+        }
+        "switch" => {
+            let action = node["action"].as_str().unwrap_or("toggle");
+            let name = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
+            let Some(place) = place_in(tab, PlaceKind::Switch, name) else {
+                return g.div();
+            };
+            let label = node["label"].as_str().unwrap_or_default();
+            let description = node["description"].as_str().unwrap_or_default();
+            let checked = node["value"].as_bool().unwrap_or(false);
+            let disabled = node["disabled"].as_bool().unwrap_or(false);
+            match tab {
+                Some(owner) => g.switch_with_action(
+                    place,
+                    label,
+                    description,
+                    checked,
+                    disabled,
+                    SwitchAction::owned(&tab_token(owner, action), on_tab_switch),
+                ),
+                None => g.switch_with_action(
+                    place,
+                    label,
+                    description,
+                    checked,
+                    disabled,
+                    SwitchAction::owned(action, on_modal_switch),
+                ),
+            }
+        }
         "slider" => {
             let action = node["action"].as_str().unwrap_or("slider");
             let id = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
@@ -1365,5 +1516,67 @@ mod tests {
         open_custom(2, "nobody".to_owned(), "Second".to_owned(), None, json!({}), Vec::new());
         assert!(!super::super::gpui::has_text_input(a));
         assert_eq!(input_action(a), None);
+    }
+
+    #[test]
+    fn a_select_keeps_its_place_and_options_when_a_node_is_added_before_it() {
+        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        forget_places();
+        let options = [
+            json!({ "label": "English", "value": "en" }),
+            json!({ "label": "Spanish", "value": "es" }),
+        ];
+        begin_render();
+        let place = place_in(None, PlaceKind::Select, "tr-sentOutput").unwrap();
+        let (choices, current) = select_choices(place, &options, "es", None, "sentOutput");
+        assert_eq!(current, choices[1].value);
+        assert_eq!(choices[0].label, "English");
+        assert_eq!(
+            pick(choices[1].value).map(|pick| (pick.action, pick.value, pick.owner)),
+            Some(("sentOutput".to_owned(), "es".to_owned(), None))
+        );
+        begin_render();
+        let button = button_place(PlaceKind::Button, "nobody", "click").unwrap();
+        assert_eq!(place_in(None, PlaceKind::Select, "tr-sentOutput"), Some(place));
+        let (again, current_again) = select_choices(place, &options, "en", None, "sentOutput");
+        let option_ids = |choices: &[Choice]| choices.iter().map(|choice| choice.value).collect::<Vec<_>>();
+        assert_eq!(option_ids(&again), option_ids(&choices));
+        assert_eq!(current_again, again[0].value);
+        assert!(![choices[0].value, choices[1].value].contains(&button));
+        assert_eq!(pick(again[1].value).map(|pick| pick.value), Some("es".to_owned()));
+    }
+
+    #[test]
+    fn a_select_in_a_tab_and_in_a_modal_get_places_of_their_own() {
+        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        forget_places();
+        let options = [json!({ "label": "Auto", "value": "auto" })];
+        let modal_place = place_in(None, PlaceKind::Select, "tr-source").unwrap();
+        let tab_place = place_in(Some("Translate"), PlaceKind::Select, "tr-source").unwrap();
+        let (modal, _) = select_choices(modal_place, &options, "auto", None, "receivedInput");
+        let (tab, _) = select_choices(tab_place, &options, "auto", Some("Translate"), "receivedInput");
+        assert_ne!(modal[0].value, tab[0].value);
+        assert_eq!(pick(modal[0].value).unwrap().owner, None);
+        assert_eq!(pick(tab[0].value).unwrap().owner, Some("Translate"));
+    }
+
+    #[test]
+    fn a_switch_keeps_its_place_and_carries_its_action_token() {
+        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        forget_places();
+        begin_render();
+        let place = place_in(None, PlaceKind::Switch, "tr-auto").unwrap();
+        begin_render();
+        let button = button_place(PlaceKind::Button, "tr-auto", "click").unwrap();
+        assert_eq!(place_in(None, PlaceKind::Switch, "tr-auto"), Some(place));
+        assert_ne!(place, button);
+        let action = SwitchAction::owned("autoTranslate", on_modal_switch);
+        assert_eq!(action.text(), "autoTranslate");
+        action.release();
+        let token = tab_token("Translate", "autoTranslate");
+        assert_eq!(token, "Translate\x1fautoTranslate");
+        let tab = SwitchAction::owned(&token, on_tab_switch);
+        assert_eq!(tab.text(), token);
+        tab.release();
     }
 }
