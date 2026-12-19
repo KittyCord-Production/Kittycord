@@ -100,14 +100,29 @@ async function readAll(): Promise<void> {
     if (!unread.length) return;
     pending = true;
     try {
+        let marked = 0;
         for (let i = 0; i < unread.length; i += 100) {
             if (!running) return;
             const chunk = unread.slice(i, i + 100);
-            await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: chunk } });
+            let attempt = 0;
+            for (; ;) {
+                try {
+                    await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: chunk } });
+                    break;
+                } catch (error) {
+                    const status = (error as { status?: number; } | undefined)?.status;
+                    if (status !== 429 || ++attempt > 5) throw error;
+                    const retryAfter = Number((error as { headers?: Record<string, string>; }).headers?.["retry-after"]);
+                    const delay = (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : attempt) * 1000;
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    if (!running) return;
+                }
+            }
             if (!running) return;
             for (const item of chunk) rememberAck(item.channel_id, item.message_id);
+            marked += chunk.length;
         }
-        log.info(`readAll: marked ${unread.length} channels as read`);
+        log.info(`readAll: marked ${marked} channels as read`);
     } catch (error) {
         log.warn(`readAll: request failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
