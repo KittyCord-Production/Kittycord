@@ -32,6 +32,8 @@ const UserContext: NavContextMenuPatchCallback = (children, { user }: { user?: U
     if (!myChannelId) return;
 
     const myChannel = ChannelStore.getChannel(myChannelId);
+    if (!myChannel) return;
+
     const theirChannelId = VoiceStateStore.getUserVoiceChannelId(myChannel.guild_id, user.id);
     if (!theirChannelId || theirChannelId === myChannelId) return;
 
