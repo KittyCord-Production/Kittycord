@@ -241,7 +241,7 @@ export default definePlugin({
             // Nameplate
             find: ".MINI_PREVIEW,[",
             replacement: {
-                match: /function\((\i)\)\{(?=let\{nameplate:\i,[^}]*placement:\i\})/,
+                match: /function \i\((\i)\)\{(?=.{0,20}?\{nameplate:\i,[^}]*placement:\i\})/,
                 replace:
                     '$&if($1.placement!=="preview"&&$1.placement!=="mini_preview")return null;',
             },
@@ -457,7 +457,7 @@ export default definePlugin({
             // Emoji list
             find: "#{intl::EMOJI_PICKER_EXPAND_EMOJI_SECTION}),size:",
             replacement: {
-                match: /(\i)=\i\|\|!\i&&\i.\i.isEmojiCategoryNitroLocked\(\{[^}]*\}\);/,
+                match: /(\i)=!\i&&\(\i\|\|!\i&&\i\.\i\.isEmojiCategoryNitroLocked\(\{[^}]*\}\)\);/,
                 replace: "$&$1||",
             },
             predicate: () => settings.store.removeUnavailableEmojiPicker,

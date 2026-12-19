@@ -90,9 +90,9 @@ export default definePlugin({
         },
         // Threads
         {
-            find: "18V16H9v2H6Zm3",
+            find: "countInVoice:",
             replacement: {
-                match: /mentionsCount:\i.+?null(?<=channel:(\i).+?)/,
+                match: /mentionsCount:\i.{0,30}?null(?<=channel:(\i).{0,100}?)/,
                 replace: "$&,$self.renderTrashIcon({channel:$1})"
             }
         }

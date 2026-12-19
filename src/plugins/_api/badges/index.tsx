@@ -217,7 +217,7 @@ export default definePlugin({
             }
         },
         {
-            find: "badge_directory_closed",
+            find: "isSocialComparisonEnabled:",
             replacement: [
                 {
                     match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\))/,
