@@ -1,4 +1,4 @@
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 
 use crate::utils::arm64::{self, Ins};
 use crate::utils::image::Image;
@@ -26,7 +26,7 @@ fn access_gate(image: &Image) -> String {
 
 fn access(image: &Image) -> Result<usize, String> {
     let refs: Vec<usize> = image
-        .find(b"desktop_access_gate_blocked")
+        .find(b"access gate shown blocked")
         .into_iter()
         .flat_map(|at| image.lea_refs(at))
         .collect();
@@ -76,19 +76,17 @@ fn access(image: &Image) -> Result<usize, String> {
                     at += 4;
                 }
             } else {
-                image
-                    .read(site, 20)
-                    .and_then(|code| {
-                        Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
-                            .into_iter()
-                            .nth(1)
-                    })
-                    .is_some_and(|ins| {
-                        ins.mnemonic() == Mnemonic::Cmp
-                            && ins.op0_register() == Register::AL
-                            && ins.op1_kind() == OpKind::Immediate8
-                            && ins.immediate8() == 2
-                    })
+                image.read(site, 20).is_some_and(|code| {
+                    let mut decoder = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE);
+                    let _call = decoder.decode();
+                    let compare = decoder.decode();
+                    let branch = decoder.decode();
+                    compare.mnemonic() == Mnemonic::Cmp
+                        && compare.op0_register() == Register::AL
+                        && compare.op1_kind() == OpKind::Immediate8
+                        && compare.immediate8() == 2
+                        && branch.flow_control() == FlowControl::ConditionalBranch
+                })
             };
             if compares {
                 found.push(target);

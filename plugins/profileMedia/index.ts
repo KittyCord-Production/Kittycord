@@ -72,12 +72,13 @@ function remember(user: string, profile: Profile): void {
 function fromStore(user: string): boolean {
     const known = UserStore.getUser(user);
     if (!known) return false;
+    const hasBanner = known.banner !== undefined;
     remember(user, {
         avatar: typeof known.avatar === "string" && known.avatar ? known.avatar : null,
         banner: typeof known.banner === "string" && known.banner ? known.banner : null,
-        loaded: true,
+        loaded: hasBanner,
     });
-    return true;
+    return hasBanner;
 }
 
 async function fetchJson(path: string): Promise<unknown> {

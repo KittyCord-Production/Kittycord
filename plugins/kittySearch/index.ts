@@ -10,7 +10,12 @@ import definePlugin, { OptionType } from "@utils/types";
 const SHOW_KEY = "show";
 const DEFAULT_SHORTCUT = "Ctrl+Shift+K";
 const SHOWN = 30;
-const CHANNELS = "SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.type'), COALESCE(json_extract(CAST(v AS TEXT), '$.recipients[0].global_name'), json_extract(CAST(v AS TEXT), '$.recipients[0].username')) FROM channels";
+const CHANNELS = `SELECT c.k,
+    json_extract(CAST(c.v AS TEXT), '$.name'),
+    json_extract(CAST(c.v AS TEXT), '$.type'),
+    COALESCE(json_extract(CAST(u.v AS TEXT), '$.global_name'), json_extract(CAST(u.v AS TEXT), '$.username'))
+FROM channels c
+LEFT JOIN users u ON u.k = substr('00000000000000000000' || json_extract(CAST(c.v AS TEXT), '$.recipient_ids[0]'), -20)`;
 const GUILDS = "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name')) FROM guilds";
 
 type Entry = {

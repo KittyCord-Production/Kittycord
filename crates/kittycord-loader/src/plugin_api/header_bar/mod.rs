@@ -32,6 +32,8 @@ static FACTORIES_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 const FACTORY_GAP: Duration = Duration::from_secs(1);
 static TOOLBAR: OnceLock<Toolbar> = OnceLock::new();
 static APP: AtomicUsize = AtomicUsize::new(0);
+const POPOUT_WIDTH: f32 = 320.0;
+const POPOUT_GAP: f32 = 8.0;
 
 #[repr(C, align(16))]
 struct Clickable([u8; 0x800]);
@@ -448,16 +450,40 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
         } else {
             cell
         };
+        let height = if channel_toolbar { 32.0 } else { 20.0 };
         let cell = crate::plugin_api::button_menu::attach(
             g,
             cell,
             &entry,
-            crate::plugin_api::button_menu::Placement::Below(if channel_toolbar { 32.0 } else { 20.0 }),
+            crate::plugin_api::button_menu::Placement::Below(height),
         );
+        let cell = attach_popout(g, cell, &entry, height);
         let cell = if channel_toolbar { cell } else { g.block_mouse(cell) };
         row = g.child(row, cell);
     }
     Some(row)
+}
+
+fn attach_popout(g: &Gpui, cell: Div, entry: &ExtensionEntry, height: f32) -> Div {
+    let Some(node) = entry.meta.get("popout").filter(|node| node.is_object()) else {
+        return cell;
+    };
+    let panel = gpui::unzoomed(|| {
+        let node = crate::components::settings::tabs::plugins::render_extension_node(
+            g,
+            "header_bar",
+            &entry.owner,
+            &entry.id,
+            node,
+        );
+        g.child(g.menu_panel(POPOUT_WIDTH), node)
+    });
+    let layer = g.style(panel, |style| {
+        style.put(style.layout.position, 1u8);
+        style.px::<1>(style.layout.inset, height + POPOUT_GAP);
+        style.px::<1>(style.layout.inset + 8, 0.0);
+    });
+    g.deferred_overlay(cell, layer, None)
 }
 
 extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64, cx: *const usize) {

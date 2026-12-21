@@ -130,8 +130,8 @@ function getChannelTitle(channelId: string): string {
     return String(channel.name || "Chat");
 }
 
-function panel(): Equicord.UiNode | undefined {
-    if (!activeChannelId) return undefined;
+function panel(): Equicord.UiNode | null {
+    if (!activeChannelId) return null;
     const name = getChannelTitle(activeChannelId);
     const isPopout = openPopoutChannelIds.has(activeChannelId);
     const controls: Equicord.UiNode[] = [
@@ -167,8 +167,8 @@ function panel(): Equicord.UiNode | undefined {
     });
 
     return {
-        type: "card",
-        padding: 6,
+        type: "stack",
+        gap: 6,
         children: [
             { type: "heading", title: name },
             ...(sidebarMessages.length
@@ -189,7 +189,7 @@ function renderPanel() {
         tooltip: active ? `Sidebar Chat: ${getChannelTitle(activeChannelId)}` : "Open Sidebar Chat",
         active,
         color: active ? "brand" : "default",
-        node: panel(),
+        popout: panel(),
     });
 }
 
@@ -268,9 +268,10 @@ definePlugin({
                         void openSidebar(previousChannelId);
                     } else if ((action === "popout" || action === "open") && activeChannelId) {
                         togglePopoutChannel(activeChannelId);
+                    } else if (activeChannelId && (!channelId || activeChannelId === channelId)) {
+                        closeSidebar();
                     } else if (channelId) {
-                        if (activeChannelId === channelId) closeSidebar();
-                        else void openSidebar(channelId);
+                        void openSidebar(channelId);
                     } else if (previousChannelId) {
                         void openSidebar(previousChannelId);
                     }

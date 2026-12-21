@@ -41,17 +41,16 @@ function loadModes() {
 }
 
 function applyMode(mode: Mode): boolean {
-    unregisterStyle(STYLE_ID);
+    let css: string | null = null;
     try {
-        if (mode.themeFile !== null) {
-            registerStyle(STYLE_ID, readTheme(mode.themeFile));
-        } else if (mode.css !== null) {
-            registerStyle(STYLE_ID, mode.css);
-        }
+        if (mode.themeFile !== null) css = readTheme(mode.themeFile);
+        else if (mode.css !== null) css = mode.css;
     } catch {
         showToast?.(mode.themeFile !== null ? "Could not load that theme file." : "Could not apply that theme.", "danger");
         return false;
     }
+    unregisterStyle(STYLE_ID);
+    if (css !== null) registerStyle(STYLE_ID, css);
     activeId = mode.id;
     saveModes();
     return true;
@@ -256,10 +255,11 @@ async function evaluate() {
     if (!running) return;
     const decision = evaluateSchedule(modes, localNow(), guild, runningGames(), activeId, lastBest);
     if (decision === null) return;
-    lastBest = decision.lastBest;
-    if (decision.target && applyMode(decision.target)) {
+    if (decision.target) {
+        if (!applyMode(decision.target)) return;
         showToast?.(`Switched to ${decision.target.name}.`, "success");
     }
+    lastBest = decision.lastBest;
 }
 
 async function check() {

@@ -120,15 +120,15 @@ async function save(): Promise<void> {
         showToast?.("Code must be 3 to 20 letters, numbers, hyphens or underscores.", "danger");
         return;
     }
-    const auth = await authHeader();
-    if (!auth) {
-        showToast?.("Connect Kittycord Cloud in settings first.", "danger");
-        return;
-    }
-    const current = generation;
     saving = true;
     redraw();
+    const current = generation;
     try {
+        const auth = await authHeader();
+        if (!auth) {
+            showToast?.("Connect Kittycord Cloud in settings first.", "danger");
+            return;
+        }
         const response = await fetch(`${API_URL}/invites/setcode`, {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: auth },
@@ -169,9 +169,9 @@ async function claimInvite(): Promise<void> {
         showToast?.("Connect Kittycord Cloud in settings first.", "danger");
         return;
     }
-    const current = generation;
     claiming = true;
     redraw();
+    const current = generation;
     try {
         const response = await fetch(`${API_URL}/invites/claim`, {
             method: "POST",

@@ -15,7 +15,7 @@ use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
 
 const WORKSPACE: &str = "discord_desktop_workspace::workspace::Workspace";
-const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link::{{closure}}";
+const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link_as::{{closure}}";
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);

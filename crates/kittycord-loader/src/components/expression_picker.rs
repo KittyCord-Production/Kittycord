@@ -201,7 +201,7 @@ fn locate_stock_click(image: &Image, builders: impl IntoIterator<Item = usize>) 
 fn locate(image: &Image) -> Result<Routes, String> {
     let background = references(image, b"expression-picker-refresh-tab-bg");
     let text = references(image, b"expression-picker-refresh-tab-text");
-    let navigation: std::collections::BTreeSet<_> = references(image, b"expression-picker-refresh-tabs")
+    let navigation: std::collections::BTreeSet<_> = references(image, b"expression-picker-refresh-tab")
         .into_iter()
         .filter_map(|site| image.function_bounds(site))
         .filter(|&(start, end)| {

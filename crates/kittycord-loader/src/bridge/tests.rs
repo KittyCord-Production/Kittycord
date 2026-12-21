@@ -10058,6 +10058,31 @@ fn a_header_bar_factory_is_asked_again_and_its_newest_click_handler_runs() {
 }
 
 #[test]
+fn sidebar_chat_opens_under_its_header_bar_button_and_its_button_closes_it() {
+    let mut rig = Rig::new();
+    rig.builtin("SidebarChat");
+    let meta = || {
+        crate::plugin_api::extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == "SidebarChat" && entry.slot == "header_bar")
+            .expect("the button was not added")
+            .meta
+    };
+    rig.click(
+        "header_bar",
+        "SidebarChat",
+        "sidebar-chat",
+        json!({ "channelId": "154" }),
+    );
+    let open = meta();
+    assert_eq!(open["popout"]["type"], json!("stack"), "{open}");
+    assert!(open["node"].is_null(), "the panel replaced the button: {open}");
+    rig.click("header_bar", "SidebarChat", "sidebar-chat", json!({}));
+    assert!(meta()["popout"].is_null(), "the panel stayed open");
+    rig.disable("SidebarChat");
+}
+
+#[test]
 fn prepare_option_fills_display_names_down_to_the_choices() {
     let mut rig = Rig::new();
     rig.load(
