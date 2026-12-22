@@ -58,7 +58,7 @@ const PresetRepliesChatButton: ChatBarButtonFactory = ({ isAnyChat }) => isAnyCh
 export default definePlugin({
     name: "PresetReplies",
     description: "Save replies you send often and put them into the chat box with one click. Nothing is sent until you press enter.",
-    authors: [{ name: "slowlytom", id: 0n }],
+    authors: [{ name: "slowlytom", id: 981236725705748521n }],
     tags: ["Chat", "Organisation", "Utility"],
     searchTerms: ["quick replies", "canned responses", "templates", "snippets", "moderation"],
     dependencies: ["ChatInputButtonAPI"],
