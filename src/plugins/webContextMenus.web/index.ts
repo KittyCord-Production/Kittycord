@@ -146,7 +146,7 @@ export default definePlugin({
         },
         // Add back Copy & Save Image
         {
-            find: 'id:"copy-image"',
+            find: /id:"copy-image".{0,500}?id:"save-image"/,
             replacement: [
                 {
                     // if (!IS_WEB || null ==
@@ -236,7 +236,7 @@ export default definePlugin({
             }
         },
         {
-            find: "#{intl::COPY}),hint:",
+            find: "#{intl::COPY}),shortcut:",
             replacement: [
                 {
                     match: /\i\.isPlatformEmbedded/,
