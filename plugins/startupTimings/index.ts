@@ -7,4 +7,5 @@ definePlugin({
     tags: ["Developers"],
     authors: [Devs.Megu],
     isVencord: true,
+    settingsTab: "startupTimings",
 });

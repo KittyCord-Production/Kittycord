@@ -123,9 +123,10 @@ pub enum Op {
     },
     /// `dst = src * by + plus`, `size` bytes wide. An arm64 `umaddl`, `smaddl`, `umull` or `smull` multiplies 32-bit
     /// `src` and `by` into 8 bytes. Their values are taken as held, so a negative `smaddl` source is not sign-extended.
+    /// `src` is memory only in an x86 `imul` of memory by an immediate.
     Multiply {
         dst: Reg,
-        src: Reg,
+        src: Operand,
         by: Operand,
         plus: Option<Reg>,
         size: u8,
@@ -238,6 +239,9 @@ pub enum Flags {
     Compared(Compared),
     /// From a float compare of `lhs` with `rhs`: x86 `ucomiss` and friends, arm64 `fcmp`.
     Float(Compared),
+    /// From a compare made only when the condition holds on the flags before it, else set to a constant: arm64
+    /// `ccmp`, and `ccmn` with an immediate.
+    Conditional(Compared, Cond),
     /// Set some other way, or left undefined.
     Changed,
 }
@@ -639,7 +643,7 @@ fn x86_op(ins: &Instruction) -> Op {
             }
         }
         (Mnemonic::Imul, Some(Operand::Reg(dst)), Some(by)) if scalar => match (x86_operand(ins, 2), by) {
-            (Some(by @ Operand::Imm(_)), Operand::Reg(src)) => Op::Multiply {
+            (Some(by @ Operand::Imm(_)), src @ (Operand::Reg(_) | Operand::Mem(_))) => Op::Multiply {
                 dst,
                 src,
                 by,
@@ -648,7 +652,7 @@ fn x86_op(ins: &Instruction) -> Op {
             },
             (None, by) if ins.op_count() == 2 => Op::Multiply {
                 dst,
-                src: dst,
+                src: Operand::Reg(dst),
                 by,
                 plus: None,
                 size: width,
@@ -692,18 +696,16 @@ fn x86_op(ins: &Instruction) -> Op {
                 shift: 0,
             }
         }
-        (Mnemonic::Push, Some(src @ (Operand::Reg(_) | Operand::Imm(_))), _) if ins.code() != Code::Pushw_imm8 => {
-            Op::Store {
-                src,
-                pair: None,
-                mem: Mem {
-                    base: Some(Reg::SP),
-                    offset: -8,
-                    mode: Addressing::PreIndex,
-                },
-                size: 8,
-            }
-        }
+        (Mnemonic::Push, Some(src), _) if !matches!(ins.code(), Code::Pushw_imm8 | Code::Push_rm16) => Op::Store {
+            src,
+            pair: None,
+            mem: Mem {
+                base: Some(Reg::SP),
+                offset: -8,
+                mode: Addressing::PreIndex,
+            },
+            size: 8,
+        },
         (Mnemonic::Pop, Some(Operand::Reg(dst)), _) if ins.op0_register().is_gpr64() => Op::Load {
             dst,
             pair: None,
@@ -714,6 +716,20 @@ fn x86_op(ins: &Instruction) -> Op {
             },
             size: 8,
         },
+        (Mnemonic::And | Mnemonic::Or, Some(Operand::Mem(mem)), Some(Operand::Imm(imm))) if (1..=8).contains(&size) => {
+            let unused = 64 - 8 * u32::from(size);
+            let src = match (ins.mnemonic(), (imm as u64) << unused) {
+                (Mnemonic::And, 0) => 0,
+                (Mnemonic::Or, low) if low == u64::MAX << unused => -1,
+                _ => return Op::Other,
+            };
+            Op::Store {
+                src: Operand::Imm(src),
+                pair: None,
+                mem,
+                size,
+            }
+        }
         (Mnemonic::Cmp | Mnemonic::Test, Some(lhs), Some(rhs)) => Op::Compare { lhs, rhs },
         _ => Op::Other,
     }
@@ -766,6 +782,7 @@ const ARM64_SHIFT_TYPE: u32 = 0x00c0_0000;
 const ARM64_CONDITIONAL_COMPARE_MASK: u32 = 0x7fe0_0410;
 const ARM64_CONDITIONAL_COMPARE: u32 = 0x7a40_0000;
 const ARM64_CONDITIONAL_COMPARE_IMMEDIATE: u32 = 1 << 11;
+const ARM64_CONDITIONAL_COMPARE_SUBTRACT: u32 = 1 << 30;
 const ARM64_HINT_MASK: u32 = 0xffff_e000;
 const ARM64_HINT: u32 = 0xd503_2000;
 const ARM64_MOVI_BITS_MASK: u32 = 0xbff8_fc00;
@@ -1112,7 +1129,7 @@ fn arm64_op(word: u32, ins: Ins) -> Op {
             let ra = (word >> 10 & 31) as u8;
             Op::Multiply {
                 dst: general((word & 31) as u8),
-                src: general((word >> 5 & 31) as u8),
+                src: Operand::Reg(general((word >> 5 & 31) as u8)),
                 by: Operand::Reg(general((word >> 16 & 31) as u8)),
                 plus: (ra != 31).then_some(Reg(ra)),
                 size: if wide { 8 } else { 4 },
@@ -1214,6 +1231,25 @@ fn arm64_flags(word: u32, ins: Ins) -> (Flags, Option<Condition>) {
             None,
         ),
         Ins::AddReg { flags: true, .. } | Ins::Bl(_) | Ins::Blr(_) => (Flags::Changed, None),
+        _ if word & ARM64_CONDITIONAL_COMPARE_MASK & !ARM64_CONDITIONAL_COMPARE_SUBTRACT == ARM64_CONDITIONAL_FLAGS => {
+            let rm = (word >> 16 & 31) as u8;
+            let rhs = match (
+                word & ARM64_CONDITIONAL_COMPARE_IMMEDIATE != 0,
+                word & ARM64_CONDITIONAL_COMPARE_SUBTRACT != 0,
+            ) {
+                (true, true) => Operand::Imm(i64::from(rm)),
+                (true, false) => Operand::Imm(-i64::from(rm)),
+                (false, true) => Operand::Reg(general(rm)),
+                (false, false) => return (Flags::Changed, None),
+            };
+            let compared = Compared {
+                lhs: Operand::Reg(general((word >> 5 & 31) as u8)),
+                rhs,
+                and: false,
+                size,
+            };
+            (Flags::Conditional(compared, arm64_cond((word >> 12 & 15) as u8)), None)
+        }
         _ if word & ARM64_ANDS_IMMEDIATE_MASK == ARM64_ANDS_IMMEDIATE => {
             let flags = match arm64::decode(word & !ARM64_LOGICAL_OPC, 0) {
                 Ins::And { rn, imm, .. } => compared(Operand::Reg(general(rn)), Operand::Imm(imm as i64), true),
@@ -1397,6 +1433,32 @@ mod tests {
     }
 
     #[test]
+    fn x86_and_with_0_and_or_with_minus_1_decode_as_stores() {
+        // ASM: and word [rsi+0x51], 0, or qword [rdx+0x10], -1, or byte [rax], 0xff, and dword [rcx], 1,
+        // or qword [rdx], 1
+        let ops = x86(&[
+            0x66, 0x83, 0x66, 0x51, 0x00, 0x48, 0x83, 0x4a, 0x10, 0xff, 0x80, 0x08, 0xff, 0x83, 0x21, 0x01, 0x48, 0x83,
+            0x0a, 0x01,
+        ]);
+        let store = |src: i64, mem: Mem, size: u8| Op::Store {
+            src: Operand::Imm(src),
+            pair: None,
+            mem,
+            size,
+        };
+        assert_eq!(
+            ops,
+            [
+                store(0, Mem::at(Reg(6), 0x51), 2),
+                store(-1, Mem::at(Reg(2), 0x10), 8),
+                store(-1, Mem::at(Reg(0), 0), 1),
+                Op::Other,
+                Op::Other,
+            ]
+        );
+    }
+
+    #[test]
     fn x86_flow_and_stack_ops_decode_to_the_shared_form() {
         // ASM: push rbx, sub rsp, 0x28, lea rax, [rip+0x10], call +0, cmp rax, [rbx+0x30], je +0, pop rbx, ret
         let code = x86_code(
@@ -1571,6 +1633,27 @@ mod tests {
                 Op::Call(Target::Direct(AT + 6 * 4 + 8)),
                 Op::Branch(AT + 7 * 4 + 8),
                 Op::Return,
+            ]
+        );
+    }
+
+    #[test]
+    fn arm64_conditional_compares_name_what_they_compare_and_when() {
+        // ASM: ccmp x8, #2, #0, ne, ccmn w8, #1, #4, eq, ccmn x1, x9, #0, ne
+        let bytes: Vec<u8> = [0xfa42_1900u32, 0x3a41_0904, 0xba49_1020]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let flags: Vec<Flags> = arm64_code(&bytes, AT).iter().map(|insn| insn.flags).collect();
+        assert_eq!(
+            flags,
+            [
+                Flags::Conditional(
+                    compared(Operand::Reg(Reg(8)), Operand::Imm(2), false, 8),
+                    Cond::NotEqual
+                ),
+                Flags::Conditional(compared(Operand::Reg(Reg(8)), Operand::Imm(-1), false, 4), Cond::Equal),
+                Flags::Changed,
             ]
         );
     }
@@ -1827,7 +1910,10 @@ mod tests {
                 Flags::Compared(compared(Operand::Reg(Reg(1)), Operand::Reg(Reg(2)), true, 8)),
                 Flags::Compared(compared(Operand::Reg(Reg(1)), Operand::Imm(0), false, 8)),
                 Flags::Float(compared(Operand::Reg(Reg(32)), Operand::Reg(Reg(33)), false, 4)),
-                Flags::Changed,
+                Flags::Conditional(
+                    compared(Operand::Reg(Reg(1)), Operand::Reg(Reg(9)), false, 8),
+                    Cond::NotEqual
+                ),
                 Flags::Changed,
                 Flags::Kept,
                 Flags::Changed,
@@ -1847,14 +1933,14 @@ mod tests {
             [
                 Op::Multiply {
                     dst: Reg(0),
-                    src: Reg(1),
+                    src: Operand::Reg(Reg(1)),
                     by: Operand::Imm(0x38),
                     plus: None,
                     size: 8
                 },
                 Op::Multiply {
                     dst: Reg(0),
-                    src: Reg(0),
+                    src: Operand::Reg(Reg(0)),
                     by: Operand::Reg(Reg(2)),
                     plus: None,
                     size: 8
@@ -1896,14 +1982,14 @@ mod tests {
             [
                 Op::Multiply {
                     dst: Reg(0),
-                    src: Reg(1),
+                    src: Operand::Reg(Reg(1)),
                     by: Operand::Reg(Reg(2)),
                     plus: None,
                     size: 8
                 },
                 Op::Multiply {
                     dst: Reg(0),
-                    src: Reg(1),
+                    src: Operand::Reg(Reg(1)),
                     by: Operand::Reg(Reg(2)),
                     plus: Some(Reg(3)),
                     size: 8
@@ -1939,6 +2025,31 @@ mod tests {
     }
 
     #[test]
+    fn x86_multiplies_of_memory_decode_with_the_memory_operand() {
+        // ASM: imul r9, [rdx+0x10], 0x210, imul eax, [rcx+8]
+        let ops = x86(&[0x4c, 0x69, 0x4a, 0x10, 0x10, 0x02, 0x00, 0x00, 0x0f, 0xaf, 0x41, 0x08]);
+        assert_eq!(
+            ops,
+            [
+                Op::Multiply {
+                    dst: Reg(9),
+                    src: Operand::Mem(Mem::at(Reg(2), 0x10)),
+                    by: Operand::Imm(0x210),
+                    plus: None,
+                    size: 8
+                },
+                Op::Multiply {
+                    dst: Reg(0),
+                    src: Operand::Reg(Reg(0)),
+                    by: Operand::Mem(Mem::at(Reg(1), 8)),
+                    plus: None,
+                    size: 4
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn arm64_long_multiplies_decode_to_a_multiply_into_eight_bytes() {
         // ASM: umaddl x0, w8, w9, x10, smull x1, w2, w3, umull x4, w5, w6, smaddl x7, w8, w9, x10,
         // umsubl x0, w8, w9, x10, umulh x0, x1, x2
@@ -1958,7 +2069,7 @@ mod tests {
         );
         let multiply = |dst: u8, src: u8, by: u8, plus: Option<u8>| Op::Multiply {
             dst: Reg(dst),
-            src: Reg(src),
+            src: Operand::Reg(Reg(src)),
             by: Operand::Reg(Reg(by)),
             plus: plus.map(Reg),
             size: 8,

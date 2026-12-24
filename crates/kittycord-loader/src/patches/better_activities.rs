@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{Value, json};
 
 use super::force_owner_crown;
-use super::locate::functions_referencing;
+use super::locate::{follow_tail_branches, functions_referencing};
 use crate::api::{SharedString, settings_model, state};
 use crate::components::gpui::{self, Gpui};
 use crate::utils::flow;
@@ -196,7 +196,7 @@ fn status_line(image: &Image, row: usize) -> Result<Targets, String> {
             image: 0,
             radius: 0,
             image_size: 0,
-            scale,
+            scale: follow_tail_branches(image, scale),
             scale_key,
         });
     }

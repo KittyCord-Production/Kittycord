@@ -59,9 +59,12 @@ unsafe extern "C-unwind" fn draw_window(window: usize, app: usize) -> usize {
     // SAFETY: this hook has the native GPUI Window rather than its platform handle.
     let token = unsafe {
         super::super::surface_scene::with_native_draw(window, || {
-            super::super::surface_native_hits::transform::with_draw(window, || original(window, app))
+            super::super::surface_native_hits::transform::with_draw(window, || {
+                super::super::render_with_app(app as *mut _, || original(window, app))
+            })
         })
     };
+    crate::components::theme_engine::window_drawn();
     // Anchor a new header transition to the frame that shows its starting layout.
     super::header_cache::frame_drawn(window);
     drop(sidebar_frame);
@@ -164,11 +167,41 @@ fn rendered_frame(code: &[Instruction]) -> Option<(usize, usize)> {
         .windows(4)
         .enumerate()
         .filter_map(|(index, ops)| {
-            let [generation, test, absent, index_key] = ops else {
+            let [generation, test, absent, next] = ops else {
                 return None;
             };
             let window = generation.memory_base();
-            let focus = load(generation, 4, window)?;
+            let mut focus = load(generation, 4, window)?;
+            let mut after = &code[index + 4..];
+            let index_key = if focus == 0 {
+                let reload = code.get(index.checked_sub(1)?)?;
+                let slot = load(reload, 8, Register::RBP)?;
+                if reload.op0_register() != window || next.op0_register() != window {
+                    return None;
+                }
+                let base = load(next, 8, Register::RBP)?;
+                let saved = code[..index].windows(3).rev().find(|ops| {
+                    ops[2].op0_kind() == OpKind::Memory
+                        && ops[2].memory_base() == Register::RBP
+                        && ops[2].memory_displacement64() as usize == slot
+                })?;
+                let [owner, address, store] = saved else { return None };
+                if load(owner, 8, Register::RBP) != Some(base)
+                    || address.mnemonic() != Mnemonic::Lea
+                    || address.memory_base() != owner.op0_register()
+                    || address.memory_index() != Register::None
+                    || store.mnemonic() != Mnemonic::Mov
+                    || address.op0_register() != store.op1_register()
+                {
+                    return None;
+                }
+                focus = address.memory_displacement64() as usize;
+                let (key, tail) = after.split_first()?;
+                after = tail;
+                key
+            } else {
+                next
+            };
             if generation.op0_register() != Register::R8D
                 || test.mnemonic() != Mnemonic::Test
                 || test.op0_register() != Register::R8D
@@ -179,7 +212,6 @@ fn rendered_frame(code: &[Instruction]) -> Option<(usize, usize)> {
             {
                 return None;
             }
-            let after = &code[index + 4..];
             let call = after.iter().take(9).position(|ins| target(ins).is_some())?;
             let target = target(&after[call])?;
             let active = after[call + 1..]

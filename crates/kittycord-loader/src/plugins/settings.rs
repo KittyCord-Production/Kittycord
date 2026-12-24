@@ -61,7 +61,10 @@ pub fn location() -> String {
 }
 
 fn on_setting_changed(key: &str) {
-    if key == SETTINGS_LOCATION_KEY {
+    if matches!(
+        key,
+        SETTINGS_LOCATION_KEY | "plugins.Declutter.enabled" | "plugins.Declutter.removeBillingSettings"
+    ) {
         crate::components::settings::apply_section_location();
     }
 }

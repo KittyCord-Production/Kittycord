@@ -65,13 +65,13 @@ dev: build-dev
 
 # Install the loader from the last release build into Discord Phoenix (Windows)
 [windows]
-inject:
-    {{ if path_exists(justfile_directory() / "target/release/kittycord-inject.exe") == "true" { "" } else { error("No release build. Run just build-inject") } }}target\release\kittycord-inject.exe --install
+inject *args:
+    {{ if path_exists(justfile_directory() / "target/release/kittycord-inject.exe") == "true" { "" } else { error("No release build. Run just build-inject") } }}target\release\kittycord-inject.exe --install {{ args }}
 
 # Build, then inject (Windows)
 [windows]
-build-inject: build
-    target\release\kittycord-inject.exe --install
+build-inject *args: build
+    target\release\kittycord-inject.exe --install {{ args }}
 
 # Remove the installed loader (Windows)
 [windows]

@@ -1,16 +1,16 @@
 import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { ChannelStore, GuildStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 const TAG_DEFS = [
     { name: "WEBHOOK", displayName: "Webhook", description: "Messages sent by webhooks" },
     { name: "OWNER", displayName: "Owner", description: "Owns the server" },
-    { name: "ADMINISTRATOR", displayName: "Admin", description: "Has the administrator permission" },
-    { name: "MODERATOR_STAFF", displayName: "Staff", description: "Can manage the server, channels or roles" },
-    { name: "MODERATOR", displayName: "Mod", description: "Can manage messages or kick/ban people" },
-    { name: "VOICE_MODERATOR", displayName: "VC Mod", description: "Can manage voice chats" },
-    { name: "CHAT_MODERATOR", displayName: "Chat Mod", description: "Can timeout people" },
+    { name: "ADMINISTRATOR", displayName: "Admin", description: "Has the administrator permission", permissions: ["ADMINISTRATOR"] },
+    { name: "MODERATOR_STAFF", displayName: "Staff", description: "Can manage the server, channels or roles", permissions: ["MANAGE_GUILD", "MANAGE_CHANNELS", "MANAGE_ROLES"] },
+    { name: "MODERATOR", displayName: "Mod", description: "Can manage messages or kick/ban people", permissions: ["MANAGE_MESSAGES", "KICK_MEMBERS", "BAN_MEMBERS"] },
+    { name: "VOICE_MODERATOR", displayName: "VC Mod", description: "Can manage voice chats", permissions: ["MOVE_MEMBERS", "MUTE_MEMBERS", "DEAFEN_MEMBERS"] },
+    { name: "CHAT_MODERATOR", displayName: "Chat Mod", description: "Can timeout people", permissions: ["MODERATE_MEMBERS"] },
 ] as const;
 
 type TagName = typeof TAG_DEFS[number]["name"];
@@ -23,10 +23,8 @@ interface TagConfig {
 
 type TagConfigMap = Record<TagName, TagConfig>;
 
-const TAG_CONFIG_KEY = "MoreUserTags_tagSettings";
-
 function getTagConfigs(): TagConfigMap {
-    const saved = Storage.get<Partial<Record<TagName, Partial<TagConfig>>>>(TAG_CONFIG_KEY, {}) ?? {};
+    const saved: Partial<Record<TagName, Partial<TagConfig>>> = settings.store.tagSettings ?? {};
     const out = {} as TagConfigMap;
     for (const def of TAG_DEFS) {
         const cur = saved[def.name];
@@ -42,7 +40,33 @@ function getTagConfigs(): TagConfigMap {
 function updateTagConfig(name: TagName, patch: Partial<TagConfig>): void {
     const current = getTagConfigs();
     current[name] = { ...current[name], ...patch };
-    Storage.set(TAG_CONFIG_KEY, current as unknown as Equicord.Json);
+    settings.store.tagSettings = current as any;
+}
+
+function getTag(user: any, channel: any, isChat: boolean, message?: any): string | null {
+    if (!user?.id) return null;
+    if (isChat && user.id === "1") return null;
+    if (user.bot && settings.store.dontShowForBots) return null;
+    if (!channel) return null;
+
+    const configs = getTagConfigs();
+    const ownerId = GuildStore.getGuild(channel.guild_id ?? "")?.owner_id;
+    const perms = PermissionStore.computePermissions(channel, user.id) ?? 0n;
+
+    for (const tag of TAG_DEFS) {
+        if (isChat ? !configs[tag.name].showInChat : !configs[tag.name].showInNotChat) continue;
+        if (tag.name !== "OWNER" && ownerId === user.id && (isChat ? !configs.OWNER.showInChat : !configs.OWNER.showInNotChat)) continue;
+
+        const matches = "permissions" in tag
+            ? tag.permissions.some(perm => (perms & PermissionsBits[perm]) !== 0n)
+            : tag.name === "OWNER"
+                ? ownerId === user.id
+                : !!message?.webhook_id && user.bot && user.discriminator === "0000"
+                    && !(message.type === 0 && message.message_reference && !settings.store.showWebhookTagFully);
+        if (matches) return configs[tag.name].text || tag.displayName;
+    }
+
+    return null;
 }
 
 const settings = definePluginSettings({
@@ -71,6 +95,7 @@ const settings = definePluginSettings({
     tagSettings: {
         type: OptionType.COMPONENT,
         description: "Configure tag labels and visibility",
+        default: {} as Partial<Record<TagName, Partial<TagConfig>>>,
         render(): Equicord.UiNode {
             const configs = getTagConfigs();
             return {
@@ -134,4 +159,16 @@ definePlugin({
     tags: ["Appearance", "Chat"],
     authors: [Devs.Cyn, Devs.TheSun, Devs.RyanCaoDev, Devs.LordElias, Devs.AutumnVN, EquicordDevs.Hen, EquicordDevs.meowabyte],
     settings,
+    renderNicknameIcon({ userId }) {
+        const text = getTag(UserStore.getUser(userId), ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? ""), false);
+        return text && { type: "badge", text, color: "#ffffff", bg: "#5865f2" };
+    },
+    renderMessageDecoration({ message, channel }) {
+        const text = getTag(message.author, channel, true, message);
+        return text && { type: "badge", text, color: "#ffffff", bg: "#5865f2" };
+    },
+    renderMemberListDecorator({ user }) {
+        const text = getTag(user, ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? ""), false);
+        return text ? { text, color: "#ffffff", background: "#5865f2" } : null;
+    },
 });

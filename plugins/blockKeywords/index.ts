@@ -76,9 +76,7 @@ function compilePatterns(): void {
                     ? new RegExp(pattern, flags)
                     : new RegExp(`\\b${escapeRegex(pattern)}\\b`, flags),
             );
-        } catch {
-            // Invalid regexes are surfaced in Regex Helper.
-        }
+        } catch { }
     }
     blockedKeywords = compiled;
 }
@@ -179,18 +177,7 @@ function handleMessageEvent(data: Record<string, any>) {
     if (blockedKeywords.length === 0) return;
     const myId = selfId ?? UserStore.getCurrentUser()?.id ?? null;
     if (myId && data.author?.id === myId) return;
-    if (!containsBlockedKeywords(data)) return;
-
-    if (settings.store.ignoreBlockedMessages) {
-        return false;
-    }
-
-    return {
-        ...data,
-        content: "*[Blocked message — matched BlockKeywords]*",
-        embeds: [],
-        attachments: [],
-    };
+    if (containsBlockedKeywords(data)) return false;
 }
 
 definePlugin({

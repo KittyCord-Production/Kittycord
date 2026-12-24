@@ -1,5 +1,5 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, registerCommand, sendBotMessage } from "@api/Commands";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
@@ -134,6 +134,7 @@ function removeTag(name: string): boolean {
 function openCreateTagModal(initialValue: Tag = { name: "", message: "" }): void {
     let name = initialValue.name;
     let message = initialValue.message.replaceAll("\\n", "\n");
+    let guideOpen = false;
     const isEdit = Boolean(initialValue.name);
 
     const normalizedName = () => name.trim().toLowerCase().replace(/^\/+/, "");
@@ -163,7 +164,7 @@ function openCreateTagModal(initialValue: Tag = { name: "", message: "" }): void
             { type: "heading", title: "Name" },
             { type: "input", id: "cc-name", value: name, placeholder: "greet", action: "name" },
             { type: "heading", title: "Response" },
-            { type: "input", id: "cc-msg", value: message, placeholder: EXAMPLE_RESPONSE, action: "message" },
+            { type: "input", id: "cc-msg", value: message, placeholder: EXAMPLE_RESPONSE, multiline: true, action: "message" },
         );
         if (detectedArguments.length > 0) {
             children.push({ type: "heading", title: "Detected Arguments" });
@@ -171,6 +172,35 @@ function openCreateTagModal(initialValue: Tag = { name: "", message: "" }): void
                 children.push({ type: "text", text: `${arg.name}${arg.defaultValue ? ` (default: ${arg.defaultValue})` : ""}` });
             }
         }
+        const guide: Equicord.UiNode[] = [
+            { type: "text", text: "Your response can include variables wrapped in double curly braces which will become command arguments, for example:" },
+            { type: "code", text: "Hello {{user}}" },
+            { type: "text", text: "You can specify arguments with default values by using an equals sign, for example:" },
+            { type: "code", text: "Hello {{user = pal}}" },
+            { type: "text", text: "Example Command response:", weight: 600 },
+            { type: "code", text: EXAMPLE_RESPONSE },
+            { type: "text", text: "Example usage:", weight: 600 },
+            { type: "code", text: "/greet user:@Clyde" },
+            { type: "text", text: "Example output:", weight: 600 },
+            { type: "code", text: "Hello @Clyde! I am feeling great." },
+        ];
+        children.push({
+            type: "card",
+            gap: 12,
+            children: [
+                {
+                    type: "row",
+                    action: "guide",
+                    radius: 4,
+                    children: [
+                        { type: "icon", icon: "icons/CircleInformation.svg", size: 16, color: "muted" },
+                        { type: "text", text: "View Arguments guide", flexGrow: 1 },
+                        { type: "icon", icon: guideOpen ? "icons/ChevronSmallDown.svg" : "icons/ChevronSmallRight.svg", size: 16, color: "muted" },
+                    ],
+                },
+                ...(guideOpen ? guide : []),
+            ],
+        });
         return { type: "stack", gap: 12, children };
     };
 
@@ -190,6 +220,7 @@ function openCreateTagModal(initialValue: Tag = { name: "", message: "" }): void
                 modal.close();
                 return;
             }
+            if (action === "guide") guideOpen = !guideOpen;
             if (action === "name") name = value ?? "";
             if (action === "message") message = value ?? "";
             modal.update({ body: buildBody(), footer: buildFooter() });
@@ -404,6 +435,7 @@ const settings = definePluginSettings({
     },
 });
 
+migratePluginSettings("CustomCommands", "MessageTags");
 definePlugin({
     name: "CustomCommands",
     description: "Allows you to create custom slash commands / tags",

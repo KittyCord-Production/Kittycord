@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { updateMessage } from "@api/MessageUpdater";
 import { RestAPI } from "@api/RestAPI";
 import { MessageStore } from "@api/Stores";
@@ -6,7 +6,6 @@ import { EquicordDevs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
-const cleanups: (() => void)[] = [];
 let running = false;
 
 const YOUTUBE_RE = /(https?:\/\/)?(?:m\.|www\.)?(youtu\.be|youtube\.com)\/(embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/)?((\w|-){11})(?:\S+)?/;
@@ -118,31 +117,32 @@ async function loadMessage(channelId: string, messageId: string): Promise<Record
     return Array.isArray(body) ? body.find(message => message.id === messageId) : undefined;
 }
 
-async function updateEmbeds(channelId: string, messageId: string, mode: "show" | "remove", selectedUrl?: string): Promise<string> {
+async function updateEmbeds(channelId: string, messageId: string, mode: "show" | "remove", url: string) {
     const message = await loadMessage(channelId, messageId);
-    if (!message) return "Could not load that message.";
+    if (!message) return;
     const embeds: Record<string, any>[] = Array.isArray(message.embeds) ? message.embeds : [];
     const existingUrls = getExistingEmbedUrls(message);
-    const links = getMessageLinks(message);
-    const url = selectedUrl ? normalizeUrl(selectedUrl) : links.find(link => existingUrls.has(link) === (mode === "remove"));
-    if (!url) return mode === "show" ? "No link without a preview was found." : "No removable link preview was found.";
 
     if (mode === "remove") {
-        if (!isUrlInMessage(message, url) || !existingUrls.has(url)) return "No removable link preview was found.";
-        return updateMessage(channelId, messageId, {
+        if (!isUrlInMessage(message, url) || !existingUrls.has(url)) return;
+        updateMessage(channelId, messageId, {
             embeds: embeds.filter(embed => normalizeUrl(embed?.url ?? "") !== url),
-        }) ? "Removed the local embed." : "The message is unavailable in the local cache.";
+        });
+        return;
     }
 
-    if (existingUrls.has(url)) return "Embed is already shown.";
+    if (existingUrls.has(url)) return;
 
     const { body } = await RestAPI.post<{ embeds?: Record<string, any>[]; }>({
         url: "/unfurler/embed-urls",
         body: { urls: [url] },
     });
-    if (!running) return "Plugin stopped.";
+    if (!running) return;
     const added = body?.embeds?.filter(embed => !existingUrls.has(normalizeUrl(embed?.url ?? ""))) ?? [];
-    if (!added.length) return "No embeds found";
+    if (!added.length) {
+        showToast?.("No embeds found", "critical");
+        return;
+    }
 
     const latest = MessageStore.getMessage(channelId, messageId);
     const currentEmbeds: Record<string, any>[] = Array.isArray(latest?.embeds) ? latest.embeds : embeds;
@@ -155,24 +155,41 @@ async function updateEmbeds(channelId: string, messageId: string, mode: "show" |
     const patch: Record<string, any> = { embeds: nextEmbeds };
     if ((currentFlags & 4) !== 0) patch.flags = currentFlags & ~4;
 
-    return updateMessage(channelId, messageId, patch)
-        ? "Added the local embed."
-        : "The message is unavailable in the local cache.";
+    updateMessage(channelId, messageId, patch);
 }
 
-function onEmbedAction(mode: "show" | "remove") {
-    return async (event: Equicord.UiClickEvent) => {
-        if (!event.channelId || !event.messageId) {
-            showToast?.("Select a message first.", "warning");
-            return;
-        }
-        try {
-            showToast?.(await updateEmbeds(event.channelId, event.messageId, mode, event.value));
-        } catch {
-            showToast?.("Failed to get embed", "danger");
-        }
+function onEmbedAction(mode: "show" | "remove", url: string) {
+    return (event: Equicord.UiClickEvent) => {
+        if (!event.channelId || !event.messageId) return;
+        updateEmbeds(event.channelId, event.messageId, mode, url)
+            .catch(() => showToast?.("Failed to get embed", "critical"));
     };
 }
+
+const addShowEmbedButton: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, navId }) => {
+    const message = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+    if (!message) return;
+    const existingUrls = getExistingEmbedUrls(message);
+    const attachment = attachmentId && message.attachments?.find((item: any) => item.id === attachmentId);
+    if (!attachment && (attachmentId || navId === "attachment-link-context")) return;
+    const links = attachment ? [normalizeUrl(attachment.url)] : getMessageLinks(message);
+    const show = links.find(link => link && !existingUrls.has(link));
+    const remove = links.find(link => existingUrls.has(link) && isUrlInMessage(message, link));
+    const group = findGroupChildrenByChildId("copy-native-link", children) ?? children;
+    if (show) {
+        group.splice(0, 0, {
+            id: "vc-sme-show",
+            label: "Show Embed",
+            onClick: onEmbedAction("show", show),
+        });
+    } else if (remove) {
+        group.splice(0, 0, {
+            id: "vc-sme-remove",
+            label: "Remove Embed",
+            onClick: onEmbedAction("remove", remove),
+        });
+    }
+};
 
 definePlugin({
     name: "ShowMessageEmbeds",
@@ -180,28 +197,16 @@ definePlugin({
     tags: ["Appearance", "Chat"],
     authors: [EquicordDevs.Suffocate],
 
+    contextMenus: {
+        "message": addShowEmbedButton,
+        "attachment-link-context": addShowEmbedButton,
+    },
+
     start() {
         running = true;
-        for (const nav of ["message", "attachment-link-context"]) {
-            cleanups.push(
-                addContextMenuItem(nav, {
-                    icon: "icons/Eye.svg",
-                    id: "vc-sme-show",
-                    label: "Show Embed",
-                    onClick: onEmbedAction("show"),
-                }),
-                addContextMenuItem(nav, {
-                    icon: "icons/EyeSlash.svg",
-                    id: "vc-sme-remove",
-                    label: "Remove Embed",
-                    onClick: onEmbedAction("remove"),
-                }),
-            );
-        }
     },
 
     stop() {
         running = false;
-        while (cleanups.length) cleanups.pop()?.();
     },
 });

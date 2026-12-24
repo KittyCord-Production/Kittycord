@@ -88,8 +88,14 @@ fn byte_flag(ins: &Instruction, operation: Mnemonic, value: u8) -> Option<usize>
 
 fn locate_control(image: &Image, code: &[Instruction]) -> Option<(MouseControl, Register)> {
     let (first, last) = (code.first()?, code.last()?);
+    let mut app_loads = BTreeSet::new();
     let mut app_stores = BTreeSet::new();
     flow::walk::<()>(image, first.ip() as usize, last.next_ip() as usize, |insn, state| {
+        if let Op::Load { mem, size: 8, .. } = insn.op
+            && state.load(mem, 0, 8) == Value::Argument(2)
+        {
+            app_loads.insert(insn.at as u64);
+        }
         if let Op::Store {
             mem: Mem { base: Some(base), .. },
             size: 1,
@@ -108,11 +114,16 @@ fn locate_control(image: &Image, code: &[Instruction]) -> Option<(MouseControl, 
         let prevent = byte_flag(&pair[1], Mnemonic::Mov, 0)?;
         let app = pair[0].memory_base();
         let window = pair[1].memory_base();
-        if app == window || !app_stores.contains(&pair[0].ip()) {
+        let reload = code[..i]
+            .iter()
+            .rev()
+            .find(|ins| ins.mnemonic() != Mnemonic::Lea || ins.op0_register() == app);
+        let restored = reload.is_some_and(|ins| ins.op0_register() == app && app_loads.contains(&ins.ip()));
+        if app == window || !(app_stores.contains(&pair[0].ip()) || restored) {
             return None;
         }
-        let mut matches = code[i + 2..].windows(4).filter_map(|call| {
-            let [win, event, context, invoke] = call else {
+        let mut matches = code[i + 2..].windows(5).filter_map(|call| {
+            let [win, event, context, next, after] = call else {
                 return None;
             };
             if win.mnemonic() != Mnemonic::Mov
@@ -126,6 +137,14 @@ fn locate_control(image: &Image, code: &[Instruction]) -> Option<(MouseControl, 
             {
                 return None;
             }
+            let invoke = if next.mnemonic() == Mnemonic::Mov
+                && next.op0_register().full_register() == app
+                && next.op1_register().is_gpr()
+            {
+                after
+            } else {
+                next
+            };
             let entry = target(invoke)?;
             let mouse = body(image, entry)?;
             let context = mouse
@@ -217,4 +236,20 @@ fn modifiers_offset(case: &[Instruction]) -> Option<usize> {
             && first.op0_register() == first_store.op1_register())
         .then_some(source)
     })
+}
+
+#[test]
+fn locates_the_mouse_button_fields() {
+    use crate::utils::pins::{Address, Offset, Pins};
+    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+        return;
+    };
+    let layout = locate(&image).expect("layout");
+    let mut pins = Pins::open(&image, "surface.mouse");
+    pins.pin("dispatch", Address(layout.control.entry - image.base));
+    pins.pin("prevent_default_offset", Offset(layout.control.prevent));
+    pins.pin("propagate_offset", Offset(layout.control.propagate));
+    pins.pin("down_button_offset", Offset(layout.down_button));
+    pins.pin("move_button_offset", Offset(layout.move_button));
+    pins.pin("window_position_offset", layout.window_position.map(Offset));
 }

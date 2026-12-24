@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,8 +9,14 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::json;
 
 use crate::api::SharedString;
+use crate::components::artwork;
 use crate::components::gpui::{self, Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_SM};
-use crate::plugin_api::badges::{self, ProfileBadge, Source};
+use crate::components::settings::tabs::{
+    equicord,
+    plugins::{plugin_cards_column, plugin_cards_grid},
+};
+use crate::plugin_api::badges::{self, ProfileBadge, Source, directory, full_profile};
+use crate::plugin_api::notifications::card;
 use crate::plugins::{self, natives};
 use crate::utils::flow::{self, Value};
 use crate::utils::image::{Callees, Image, Slots};
@@ -21,6 +28,7 @@ const ITEMS_ARGUMENTS: usize = 6;
 const ITEM_SIZE: usize = 0x140;
 const TOOLTIP_IMAGE: usize = 0x08;
 const TOOLTIP_TITLE: usize = 0x48;
+const TOOLTIP_HEADER: usize = 0x60;
 const TOOLTIP_INFO: usize = 0x78;
 const ITEM_NAME: usize = 0xd8;
 const ITEM_LINK: usize = 0xf0;
@@ -33,13 +41,13 @@ const NODE_CHILD: usize = 0xc0;
 const NODE_CHILDREN: usize = 0xe0;
 const IMAGE_NODE: u32 = 7;
 // In the image box, after its two reference counts.
-const IMAGE_ID: usize = 0x60;
+const IMAGE_STILL: usize = 0x60;
 const IMAGE_URL: usize = 0x78;
-const IMAGE_HAS_ID: usize = 0xa8;
-const IMAGE_ANIMATED: usize = 0xad;
+const IMAGE_SIZE_AND_RADIUS: usize = 0x98;
 const MOST_ITEMS: usize = 1024;
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 const LINK: [f32; 4] = [0.556, 0.95, 0.50, 1.0];
+const MENU_WIDTH: f32 = 220.0;
 const MENU_BACKGROUND: [f32; 4] = [0.66, 0.08, 0.07, 0.99];
 const MENU_HOVER: [f32; 4] = [0.65, 0.09, 0.22, 1.0];
 const DONOR_EMOJIS: [&str; 2] = [
@@ -47,17 +55,23 @@ const DONOR_EMOJIS: [&str; 2] = [
     "https://raw.githubusercontent.com/KittyCord-Production/Kittycord/phoenix/web/plugins/kittycord-badges/kittycord.png",
 ];
 const TRANSLATOR: &str = "Kittycord Translator";
+const EQUICORD_CARD: [f32; 4] = [0.63, 0.07, 0.14, 1.0];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 // The settings card grid virtualizes against the settings scroll past 24 rows of two.
 const CARDS_PER_GRID: usize = 48;
 const MOST_PROFILES: usize = 64;
-const MOST_SHOWN_BADGES: usize = 32;
+pub(super) const MOST_SHOWN_BADGES: usize = 32;
 
 static ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ITEMS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_ANIMATED: AtomicUsize = AtomicUsize::new(0);
 static RESERVE: AtomicUsize = AtomicUsize::new(0);
 static USER_OFFSET: AtomicUsize = AtomicUsize::new(0);
-static MENU: Mutex<Option<String>> = Mutex::new(None);
+// The badge whose menu is open, and where in the window when its row cannot draw it.
+static MENU: Mutex<Option<(String, Option<[f32; 2]>)>> = Mutex::new(None);
 static PROFILES: Mutex<Profiles> = Mutex::new(Profiles::new());
 static MODAL_USER: AtomicU64 = AtomicU64::new(0);
 
@@ -65,6 +79,7 @@ thread_local! {
     // The profile whose row is being built, taken by the items hook once our badges are in Phoenix's list.
     static PROFILE: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
     static INJECTED: Cell<bool> = const { Cell::new(false) };
+    static ROUND_IMAGES: RefCell<HashMap<[usize; 3], String>> = RefCell::new(HashMap::new());
     static HOVERED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -110,10 +125,20 @@ fn element_id(user: u64, guild: &str, index: usize) -> Option<&'static str> {
     if index >= MOST_SHOWN_BADGES {
         return None;
     }
-    let slot = PROFILES.lock().unwrap_or_else(|err| err.into_inner()).slot(user, guild);
+    let slot = profile_slot(user, guild);
     IDS.get(slot * MOST_SHOWN_BADGES + index, || {
         format!("badge\x1f{slot}\x1f{index}")
     })
+}
+
+pub(super) fn profile_slot(user: u64, guild: &str) -> usize {
+    PROFILES.lock().unwrap_or_else(|err| err.into_inner()).slot(user, guild)
+}
+
+pub(super) fn slot_arg(slot: usize, index: usize) -> Option<String> {
+    let profiles = PROFILES.lock().unwrap_or_else(|err| err.into_inner());
+    let (user, guild, _) = profiles.slots.get(slot)?;
+    Some(badge_arg(*user, guild, index))
 }
 
 fn badge_arg(user: u64, guild: &str, index: usize) -> String {
@@ -134,7 +159,7 @@ pub struct Items {
     pub image: Option<usize>,
 }
 
-fn functions_referencing(image: &Image, needle: &[u8]) -> Vec<usize> {
+pub(super) fn functions_referencing(image: &Image, needle: &[u8]) -> Vec<usize> {
     let mut found: Vec<usize> = image
         .find(needle)
         .into_iter()
@@ -205,7 +230,10 @@ pub fn locate(image: &Image) -> Result<Row, String> {
             reserve: locate_reserve(image, builder)?,
             image: {
                 let mut found = functions_referencing(image, b"\xc0\x07-badge-\xc0");
-                found.retain(|&function| crate::utils::arguments::forwards(image, function, IMAGE_ARGUMENTS).is_ok());
+                found.retain(|&function| {
+                    crate::utils::arguments::forwards(image, function, IMAGE_ARGUMENTS).is_ok()
+                        && (!image.arm64 || image_animated_flag(image, function).is_some())
+                });
                 found.first().copied().filter(|_| found.len() == 1)
             },
         }),
@@ -288,9 +316,9 @@ fn locate_reserve(image: &Image, builder: usize) -> Result<usize, String> {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_badge_row_entry",
+    ".globl {eq_badge_row_entry}",
     ".p2align 2",
-    "_eq_badge_row_entry:",
+    "{eq_badge_row_entry}:",
     "    stp x29, x30, [sp, #-96]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
@@ -307,8 +335,7 @@ core::arch::global_asm!(
     "    mov x4, x20",
     "    mov x5, x21",
     "    mov x8, x19",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
@@ -318,9 +345,9 @@ core::arch::global_asm!(
     "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #96",
     "    ret",
-    ".globl _eq_badge_items_entry",
+    ".globl {eq_badge_items_entry}",
     ".p2align 2",
-    "_eq_badge_items_entry:",
+    "{eq_badge_items_entry}:",
     "    stp x29, x30, [sp, #-80]!",
     "    mov x29, sp",
     "    stp x0, x1, [sp, #16]",
@@ -335,14 +362,15 @@ core::arch::global_asm!(
     "    ldp x4, x5, [sp, #48]",
     "    ldr x8, [sp, #64]",
     "    ldp x29, x30, [sp], #80",
-    "    adrp x16, {items_tramp}@PAGE",
-    "    ldr x16, [x16, {items_tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{items_tramp}"),
     "    br x16",
     tramp = sym ROW_TRAMP,
     pre = sym eq_badge_row_pre,
     post = sym eq_badge_row_post,
     items_pre = sym eq_badge_items_pre,
     items_tramp = sym ITEMS_TRAMP,
+    eq_badge_row_entry = sym eq_badge_row_entry,
+    eq_badge_items_entry = sym eq_badge_items_entry,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -392,7 +420,28 @@ extern "C-unwind" fn items_detour(
 
 type ImageBuilder = extern "C-unwind" fn(usize, usize, usize, *const SharedString, usize, usize, usize) -> *mut u8;
 
-// Phoenix's badge cells leave out what an image needs to play: the animated flag and an id for its frames.
+fn image_animated_flag(image: &Image, builder: usize) -> Option<usize> {
+    let constructor = *image.callees(builder, Callees::CODE_CALLS).first()?;
+    let mut id = None;
+    let mut animated = None;
+    flow::walk_with_output(image, constructor, constructor + 0x100, |insn, state| {
+        match insn.op {
+            Op::Store { src, mem, size, .. } => match (mem.accessed(), size, state.operand(src)) {
+                (0x50, 1, Value::Constant(0xff)) => id = mem.base,
+                (offset @ 0x98..=0x9a, 2, Value::Constant(0)) => animated = Some((mem.base, offset as usize + 0x11)),
+                _ => {}
+            },
+            Op::Return => {
+                return ControlFlow::Break(
+                    animated.and_then(|(base, offset)| (id.is_some() && id == base).then_some(offset)),
+                );
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })?
+}
+
 extern "C-unwind" fn image_detour(
     group: usize,
     group_len: usize,
@@ -407,9 +456,10 @@ extern "C-unwind" fn image_detour(
     // SAFETY: url is the cell's image, which the original copies into the node it builds.
     let source = unsafe { url.cast::<[usize; 3]>().read() };
     let node = original(group, group_len, index, url, disabled, tinted, tint);
+    let animated = IMAGE_ANIMATED.load(Ordering::Relaxed);
     // SAFETY: the node was just built and has one owner. Its only child is an image box when the kind matches, and
     // the box holds the URL we passed at the offset we know before we write the fields next to it. The box keeps the
-    // URL alive while the id becomes its second owner, which Phoenix drops with the box.
+    // URL alive while the still image becomes its second owner, which Phoenix drops with the box.
     unsafe {
         let child = node.add(NODE_CHILD);
         if node.add(NODE_CHILDREN).cast::<usize>().read() == 1 && child.cast::<u32>().read() == IMAGE_NODE {
@@ -417,14 +467,22 @@ extern "C-unwind" fn image_detour(
             if image as usize > 0x10000
                 && let url = image.add(IMAGE_URL).cast::<[usize; 3]>().read()
                 && (url[0] as u8, &url[1..]) == (source[0] as u8, &source[1..])
-                && image.add(IMAGE_ID).read() == 0xff
-                && image.add(IMAGE_HAS_ID).read() == 0
-                && image.add(IMAGE_ANIMATED).read() == 0
-                && let Some(id) = SharedString::second_owner(source)
+                && image.add(IMAGE_STILL).read() == 0xff
+                && image.add(animated).read() == 0
+                && let Some(still) = SharedString::second_owner(source)
             {
-                image.add(IMAGE_ID).cast::<[usize; 3]>().write(id);
-                image.add(IMAGE_HAS_ID).write(1);
-                image.add(IMAGE_ANIMATED).write(1);
+                let dimensions = image.add(IMAGE_SIZE_AND_RADIUS).cast::<[f32; 3]>();
+                if dimensions.read() == [20.0, 20.0, 0.0]
+                    && ROUND_IMAGES.with_borrow(|images| {
+                        images.get(&source).is_some_and(|url| {
+                            SharedString::bytes_at(image.add(IMAGE_URL), url.len()).ok() == Some(url.as_bytes())
+                        })
+                    })
+                {
+                    dimensions.write([18.0, 18.0, 9.0]);
+                }
+                image.add(IMAGE_STILL).cast::<[usize; 3]>().write(still);
+                image.add(animated).write(1);
             }
         }
     }
@@ -515,6 +573,44 @@ static HOVER: ItemVtable = item_vtable(item_hovered);
 // Phoenix's hover vtable with our call in it, and the call it had.
 static NATIVE_HOVER: OnceLock<(ItemVtable, Call)> = OnceLock::new();
 
+pub(super) fn tooltip_info(badge: &ProfileBadge) -> Option<String> {
+    let unlocked = badge.text("obtainedAt").and_then(|date| {
+        let mut parts = date.get(..10)?.split('-').map(str::parse::<usize>);
+        let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day))) = (parts.next(), parts.next(), parts.next()) else {
+            return None;
+        };
+        Some(format!(
+            "Unlocked on {} {day}, {year}",
+            MONTHS.get(month.checked_sub(1)?)?
+        ))
+    });
+    match (badge.text("detail"), unlocked) {
+        (Some(detail), Some(unlocked)) => Some(format!("{detail} · {unlocked}")),
+        (detail, unlocked) => unlocked.or(detail.map(str::to_owned)),
+    }
+}
+
+pub(super) fn shown_before_native<'a>(
+    mut shown: impl DoubleEndedIterator<Item = &'a ProfileBadge> + ExactSizeIterator,
+) -> usize {
+    shown
+        .rposition(|badge| badge.value["position"] != 1)
+        .map_or(0, |last| last + 1)
+}
+
+pub(super) fn remember_style(source: [usize; 3], badge: &ProfileBadge, url: &str) {
+    ROUND_IMAGES.with_borrow_mut(|images| {
+        if images.len() >= MOST_ITEMS {
+            images.clear();
+        }
+        if badge.text("style") == Some("round") && url.len() <= 4096 {
+            images.insert(source, url.to_owned());
+        } else {
+            images.remove(&source);
+        }
+    });
+}
+
 extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some((user, guild)) = PROFILE.take() else {
@@ -548,10 +644,7 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
                 }
             }
         }
-        let start = shown
-            .iter()
-            .rposition(|(_, badge, _)| badge.value["position"] != 1)
-            .map_or(0, |last| last + 1);
+        let start = shown_before_native(shown.iter().map(|&(_, badge, _)| badge));
         // SAFETY: both Vecs have room for every badge, the items are plain data that moves, and each slot is
         // filled before the lengths grow over it.
         unsafe {
@@ -587,14 +680,17 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
                     .cast::<SharedString>()
                     .write(SharedString::owned(badge.text("largeIconSrc").unwrap_or(url)));
                 item.add(0x44).write(2);
-                item.add(TOOLTIP_TITLE).cast::<SharedString>().write(name());
-                item.add(0x60).write(0xff);
-                match badge.text("infoLabel") {
-                    Some(info) => item
-                        .add(TOOLTIP_INFO)
-                        .cast::<SharedString>()
-                        .write(SharedString::owned(info)),
-                    None => item.add(TOOLTIP_INFO).write(0xff),
+                item.add(TOOLTIP_TITLE)
+                    .cast::<SharedString>()
+                    .write(SharedString::owned(
+                        badge.text("name").or(badge.text("description")).unwrap_or_default(),
+                    ));
+                let header = badge.text("infoLabel").map(str::to_owned);
+                for (field, text) in [(TOOLTIP_HEADER, header), (TOOLTIP_INFO, tooltip_info(badge))] {
+                    match text {
+                        Some(text) => item.add(field).cast::<SharedString>().write(SharedString::owned(&text)),
+                        None => item.add(field).write(0xff),
+                    }
                 }
                 item.add(0x90).cast::<SharedString>().write(name());
                 item.add(0xa8).write(0xff);
@@ -611,11 +707,9 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
                             .write([closure as usize, vtable as *const ItemVtable as usize]);
                     }
                 }
-                images
-                    .data
-                    .add(slot * IMAGE_SIZE)
-                    .cast::<SharedString>()
-                    .write(SharedString::owned(url));
+                let image = images.data.add(slot * IMAGE_SIZE);
+                image.cast::<SharedString>().write(SharedString::owned(url));
+                remember_style(image.cast::<[usize; 3]>().read(), badge, url);
             }
         }
         items.len += shown.len();
@@ -624,8 +718,7 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
     }));
 }
 
-fn profile_of(profile: *const u8) -> Option<(u64, String)> {
-    let offset = USER_OFFSET.load(Ordering::Relaxed);
+pub(super) fn profile_of(profile: *const u8, offset: usize) -> Option<(u64, String)> {
     if (profile as usize) < 0x10000 || offset == 0 || !gpui::is_ready() {
         return None;
     }
@@ -645,7 +738,10 @@ fn profile_of(profile: *const u8) -> Option<(u64, String)> {
 extern "C" fn eq_badge_row_pre(profile: *const u8) {
     let _ = catch_unwind(|| {
         INJECTED.set(false);
-        PROFILE.set(profile_of(profile).filter(|_| ITEMS_TRAMP.load(Ordering::Relaxed) != 0));
+        PROFILE.set(
+            profile_of(profile, USER_OFFSET.load(Ordering::Relaxed))
+                .filter(|_| ITEMS_TRAMP.load(Ordering::Relaxed) != 0),
+        );
     });
 }
 
@@ -656,7 +752,7 @@ extern "C" fn eq_badge_row_post(out: *mut [u64; 4], profile: *const u8, app: *mu
         if out.is_null() || app.is_null() {
             return;
         }
-        let Some((user, guild)) = profile_of(profile) else {
+        let Some((user, guild)) = profile_of(profile, USER_OFFSET.load(Ordering::Relaxed)) else {
             return;
         };
         let shown = badges::for_profile(&user.to_string(), &guild);
@@ -678,7 +774,7 @@ extern "C" fn eq_badge_row_post(out: *mut [u64; 4], profile: *const u8, app: *mu
                     }
                 });
                 let open = MENU.lock().unwrap_or_else(|err| err.into_inner()).clone();
-                match open.and_then(|arg| Some((find(&arg)?, arg))) {
+                match open.and_then(|(arg, at)| at.is_none().then_some(Some((find(&arg)?, arg)))?) {
                     Some(((owner, _, badge), arg)) if owner == user => menu(&g, row, &arg, &badge),
                     _ => row,
                 }
@@ -704,6 +800,61 @@ extern "C" fn eq_badge_row_post(out: *mut [u64; 4], profile: *const u8, app: *mu
     }));
 }
 
+pub(crate) unsafe fn append_directory(div: *mut Div, app: usize, name: &str, user: Option<u64>) {
+    if directory::installed() {
+        if name == "badge-detail-scroller"
+            && let Some(arg) = directory::selected()
+        {
+            gpui::render_with_app(app as *mut _, || {
+                let g = Gpui;
+                let Some(section) = directory_detail(&g, &arg) else {
+                    return;
+                };
+                let mut element = [0u64; 4];
+                g.into_any(section, element.as_mut_ptr().cast());
+                unsafe { div.write(g.push_any(div.read(), element)) };
+            });
+        }
+        return;
+    }
+    if name != "badge-directory-content" {
+        return;
+    }
+    gpui::render_with_app(app as *mut _, || {
+        let profile = user.filter(|&id| crate::plugin_api::extensions::is_snowflake(id));
+        let Some(user) = profile.or_else(|| crate::api::state::query("me", "", "")["id"].as_str()?.parse().ok()) else {
+            return;
+        };
+        let shown = badges::for_profile(&user.to_string(), "");
+        if shown.is_empty() {
+            return;
+        }
+        let g = Gpui;
+        let title = if profile.is_some() {
+            "Plugin badges"
+        } else {
+            "Your plugin badges"
+        };
+        let mut column = g.child(g.stack(8.0), g.text(title, 14.0, 600.0, TEXT));
+        for (index, badge) in shown.iter().enumerate() {
+            let name = badge.text("name").or(badge.text("description")).unwrap_or_default();
+            let mut label = g.child(g.stack(2.0), g.text(name, 14.0, 500.0, TEXT));
+            if let Some(detail) = badge
+                .text("detail")
+                .or(badge.text("description"))
+                .filter(|&detail| detail != name)
+            {
+                label = g.child(label, g.text(detail, 12.0, 400.0, TEXT));
+            }
+            let row = g.child(g.gap(g.flex(g.div()), 8.0), icon(&g, user, "", index, badge));
+            column = g.child(column, g.child(row, label));
+        }
+        let mut element = [0u64; 4];
+        g.into_any(column, element.as_mut_ptr().cast());
+        unsafe { div.write(g.push_any(div.read(), element)) };
+    });
+}
+
 fn icon(g: &Gpui, user: u64, guild: &str, index: usize, badge: &ProfileBadge) -> Div {
     let Some(id) = element_id(user, guild, index) else {
         return g.div();
@@ -712,9 +863,20 @@ fn icon(g: &Gpui, user: u64, guild: &str, index: usize, badge: &ProfileBadge) ->
     let round = match &badge.source {
         Source::EquicordDonor | Source::VencordDonor => true,
         Source::Contributor => badge.text("id") != Some("vencord_contributor_badge"),
-        Source::Plugin { owner, .. } => owner == "GlobalBadges",
+        Source::Plugin { .. } => badge.text("style") == Some("round"),
     };
     let image = match badge.text("iconSrc") {
+        Some(url)
+            if url
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|path| path.to_ascii_lowercase().ends_with(".gif")) =>
+        {
+            use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
+            let key = fnv1a_64(fnv1a_64(FNV1A_64_OFFSET, arg.as_bytes()), url.as_bytes());
+            let (size, radius) = if round { (18.0, 9.0) } else { (20.0, 0.0) };
+            g.animated_cover_image(url, size, radius, key)
+        }
         Some(url) if round => g.raster_image(url, 18.0, 9.0),
         Some(url) => g.raster_image(url, 20.0, 0.0),
         None => g.div(),
@@ -722,18 +884,40 @@ fn icon(g: &Gpui, user: u64, guild: &str, index: usize, badge: &ProfileBadge) ->
     let tooltip = badge.text("description").unwrap_or_default();
     let cell = g.slot_glyph_button_owned(id, &arg, tooltip, image, 22.0, 4.0, None, on_click);
     let cell = g.attach_right_click_owned(cell, &arg, on_context);
-    if MENU.lock().unwrap_or_else(|err| err.into_inner()).as_deref() != Some(arg.as_str()) {
+    let open = MENU.lock().unwrap_or_else(|err| err.into_inner());
+    if !matches!(&*open, Some((shown, None)) if *shown == arg) {
         return cell;
     }
+    drop(open);
     menu(g, cell, &arg, badge)
 }
 
 fn menu(g: &Gpui, cell: Div, arg: &str, badge: &ProfileBadge) -> Div {
+    g.deferred_overlay(cell, menu_items(g, arg, badge, 26.0, (24, 0.0)), Some(close_menu))
+}
+
+pub(crate) fn window_menu(parent: Div) -> Div {
+    let open = MENU.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    let Some((arg, Some(at))) = open else { return parent };
+    let Some((_, _, badge)) = find(&arg) else { return parent };
+    let Some([width, _]) = card::window_size() else {
+        return parent;
+    };
+    let [left, top] = at.map(|along| along / gpui::zoom());
+    let right = width - card::CAPTIONS - left - MENU_WIDTH;
+    Gpui.deferred_overlay(
+        parent,
+        menu_items(&Gpui, &arg, &badge, top, (8, right)),
+        Some(close_menu),
+    )
+}
+
+fn menu_items(g: &Gpui, arg: &str, badge: &ProfileBadge, top: f32, (side, along): (usize, f32)) -> Div {
     let mut menu = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.put(style.layout.position, 1u8);
-        style.px::<1>(style.layout.inset, 26.0);
-        style.px::<1>(style.layout.inset + 24, 0.0);
-        style.px::<1>(style.layout.size, 220.0);
+        style.px::<1>(style.layout.inset, top);
+        style.px::<1>(style.layout.inset + side, along);
+        style.px::<1>(style.layout.size, MENU_WIDTH);
         style.px::<4>(style.layout.padding, 6.0);
         style.px::<4>(style.layout.corner_radii, 8.0);
         style.background(MENU_BACKGROUND);
@@ -757,7 +941,7 @@ fn menu(g: &Gpui, cell: Div, arg: &str, badge: &ProfileBadge) -> Div {
         let item = g.child(item, g.hover_icon(icon, 16.0, TEXT, TEXT));
         menu = g.child(menu, g.child(item, g.text(label, 14.0, 500.0, TEXT)));
     }
-    g.deferred_overlay(cell, menu, Some(close_menu))
+    menu
 }
 
 fn parse_arg(arg: &str) -> Option<(u64, &str, usize)> {
@@ -806,7 +990,7 @@ fn dispatch(user: u64, guild: String, badge: &ProfileBadge, context: bool) {
     }
 }
 
-fn on_click(arg: &str) {
+pub(super) fn on_click(arg: &str) {
     let Some((user, guild, badge)) = find(arg) else {
         return;
     };
@@ -830,22 +1014,34 @@ fn on_click(arg: &str) {
 }
 
 fn on_context(arg: &str, app: *mut c_void) {
+    if opens_menu(arg, None) {
+        Gpui::notify_current_view(app);
+    }
+}
+
+pub(super) fn opens_menu(arg: &str, at: Option<[f32; 2]>) -> bool {
     let Some((user, guild, badge)) = find(arg) else {
-        return;
+        return false;
     };
     match &badge.source {
-        Source::Plugin { owner, .. } if owner != "GlobalBadges" => dispatch(user, guild, &badge, true),
-        Source::Contributor => {}
+        Source::Plugin { .. } if badge.text("contextMenu") != Some("copy") => {
+            dispatch(user, guild, &badge, true);
+            false
+        }
+        Source::Contributor => false,
         _ => {
-            *MENU.lock().unwrap_or_else(|err| err.into_inner()) = Some(arg.to_owned());
-            Gpui::notify_current_view(app);
+            *MENU.lock().unwrap_or_else(|err| err.into_inner()) = Some((arg.to_owned(), at));
+            true
         }
     }
 }
 
 fn close_menu(app: *mut c_void) {
-    if MENU.lock().unwrap_or_else(|err| err.into_inner()).take().is_some() {
-        Gpui::notify_current_view(app);
+    let closed = MENU.lock().unwrap_or_else(|err| err.into_inner()).take();
+    match closed {
+        Some((_, Some(_))) => card::redraw(),
+        Some(_) => Gpui::notify_current_view(app),
+        None => {}
     }
 }
 
@@ -933,13 +1129,83 @@ fn translator_modal(g: &Gpui, _: &str) -> Div {
     )
 }
 
-fn contributor_modal(g: &Gpui, name: &str) -> Div {
-    let user = MODAL_USER.load(Ordering::Relaxed);
+fn directory_detail(g: &Gpui, arg: &str) -> Option<Div> {
+    let (user, _, badge) = find(arg)?;
+    let own = badges::recognition::user() == Some(user);
+    match badge.source {
+        Source::Contributor => {
+            let authored = authored_plugins(user);
+            let count = authored.len();
+            let (before, after) = match (own, count) {
+                (true, 0) => (
+                    "You have not made any plugins yet. You likely",
+                    "in other ways!".to_owned(),
+                ),
+                (false, 0) => (
+                    "This person has not made any plugins. They likely",
+                    "in other ways!".to_owned(),
+                ),
+                (own, _) => (
+                    if own { "You have" } else { "This person has" },
+                    format!("to {count} {}!", if count == 1 { "plugin" } else { "plugins" }),
+                ),
+            };
+            let summary = [
+                (before, None),
+                ("contributed", Some(crate::branding::GITHUB)),
+                (after.as_str(), None),
+            ];
+            let section = g.child(g.stack(12.0), g.rich_text(&summary, 14.0, LINK, open_link));
+            Some(g.child(section, plugin_cards_column(g, &authored)))
+        }
+        Source::EquicordDonor if badge.text("description") == Some(TRANSLATOR) => {
+            let (subtitle, description) = if own {
+                (
+                    "Thank you for translating!",
+                    "Awarded for helping expand Kittycord's language support.",
+                )
+            } else {
+                (
+                    "This user is a Kittycord translator!",
+                    "Awarded to contributors who expand Kittycord's language support by translating content for the community.",
+                )
+            };
+            let card = g.recognition_card(artwork::CONTRIBUTIONS, artwork::VENCORD_EMOJI, 138.0, EQUICORD_CARD);
+            let card = g.child(card, g.card_text(subtitle, 16.0, true, false));
+            Some(g.child(card, g.card_text(description, 14.0, false, false)))
+        }
+        Source::EquicordDonor | Source::VencordDonor => {
+            let (subtitle, description) = if own {
+                ("Thank you for donating!", "Thank you for supporting Kittycord!")
+            } else {
+                (
+                    "This user is a Kittycord donor!",
+                    "This badge is a special perk for Kittycord donors.",
+                )
+            };
+            let card = g.recognition_card(artwork::CONTRIBUTIONS, artwork::VENCORD_EMOJI, 138.0, EQUICORD_CARD);
+            let card = g.child(card, g.card_text(subtitle, 16.0, true, false));
+            let card = g.child(card, g.card_text(description, 14.0, false, false));
+            let invite: fn() = equicord::invite;
+            let buttons = [("Invite\u{2002}\u{2003}", "icons/LinkExternalSmall.svg", 37.0, invite)];
+            Some(g.child(card, g.action_row(false, None, &buttons)))
+        }
+        Source::Plugin { .. } => None,
+    }
+}
+
+fn authored_plugins(user: u64) -> Vec<&'static plugins::Plugin> {
     let mut authored: Vec<_> = plugins::all()
         .into_iter()
         .filter(|plugin| !plugin.name.ends_with("API") && plugin.authors.iter().any(|author| author.id == user))
         .collect();
     authored.sort_by_key(|plugin| plugin.required);
+    authored
+}
+
+fn contributor_modal(g: &Gpui, name: &str) -> Div {
+    let user = MODAL_USER.load(Ordering::Relaxed);
+    let authored = authored_plugins(user);
     let mut header = g.style(g.flex(g.div()), |style| {
         style.put(style.layout.align_items, 4u8);
         style.px::<2>(style.layout.gap, 12.0);
@@ -967,12 +1233,9 @@ fn contributor_modal(g: &Gpui, name: &str) -> Div {
         g.child(g.stack(16.0), header),
         g.rich_text(&summary, 14.0, LINK, open_link),
     );
-    authored.chunks(CARDS_PER_GRID).fold(body, |body, plugins| {
-        g.child(
-            body,
-            crate::components::settings::tabs::plugins::plugin_cards_grid(g, plugins, 0.0),
-        )
-    })
+    authored
+        .chunks(CARDS_PER_GRID)
+        .fold(body, |body, plugins| g.child(body, plugin_cards_grid(g, plugins, 0.0)))
 }
 
 pub fn refresh() {
@@ -980,6 +1243,12 @@ pub fn refresh() {
 }
 
 pub fn install(image: &Image) -> String {
+    if let Err(err) = directory::install(image) {
+        crate::log(&format!("badges: {err}"));
+    }
+    if let Err(err) = full_profile::install(image) {
+        crate::log(&format!("badges: {err}"));
+    }
     let row = match locate(image) {
         Ok(found) => found,
         Err(err) => return format!("badges: {err}"),
@@ -998,12 +1267,15 @@ pub fn install(image: &Image) -> String {
         if let Err(err) = unsafe { crate::utils::hook::Hook::install(items.build, detour, &ITEMS_TRAMP) } {
             return format!("badges: hook at {:#x} failed: {err}", items.build - image.base);
         }
-        if let Some(target) = items.image {
+        if let Some(target) = items.image
+            && let Some(animated) = image_animated_flag(image, target)
+        {
+            IMAGE_ANIMATED.store(animated, Ordering::Relaxed);
             // SAFETY: the target takes the seven words the detour passes on and returns the node's box.
             let hook =
                 unsafe { crate::utils::hook::Hook::install(target, image_detour as *const () as usize, &IMAGE_TRAMP) };
             if let Err(err) = hook {
-                crate::log(&format!("badges: animated images unavailable: {err}"));
+                crate::log(&format!("badges: animated and styled grid images unavailable: {err}"));
             }
         }
     }
@@ -1031,7 +1303,7 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::image::testing::load;
-    use crate::utils::pins::{Address, Offset, Pins};
+    use crate::utils::pins::{Offset, Pins};
 
     const PRISM: u64 = 390_884_143_749_136_386;
     const NOBODY: u64 = 1;
@@ -1069,6 +1341,50 @@ mod tests {
             (profiles.slots[newcomer].0, profiles.slots[newcomer].1.as_str()),
             (u64::MAX, "")
         );
+    }
+
+    #[test]
+    fn an_injected_badge_tooltip_shows_its_name_label_and_unlock_date() {
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let badge = json!({
+            "id": "duck",
+            "style": "round",
+            "iconSrc": "https://test/a.png",
+            "description": "A duck",
+            "name": "Duck",
+            "infoLabel": "Kittycord",
+            "obtainedAt": "2025-12-03T10:00:00Z",
+            "rarity": 5,
+        });
+        badges::register("TooltipPlugin", &json!({ "key": 1, "badge": badge })).unwrap();
+        let mut items = vec![0u64; ITEM_SIZE / 8];
+        let mut images = [0usize; 3];
+        let mut item_list = RawVec {
+            capacity: 1,
+            data: items.as_mut_ptr().cast(),
+            len: 0,
+        };
+        let mut image_list = RawVec {
+            capacity: 1,
+            data: images.as_mut_ptr().cast(),
+            len: 0,
+        };
+        PROFILE.set(Some((PRISM, String::new())));
+        eq_badge_items_pre(&mut item_list, &mut image_list);
+        badges::clear_owner("TooltipPlugin");
+        assert_eq!(item_list.len, 1);
+        ROUND_IMAGES.with_borrow_mut(|round| {
+            assert_eq!(round.remove(&images).as_deref(), Some("https://test/a.png"));
+        });
+        // SAFETY: the item was just filled with inline text at these fields.
+        let text = |field: usize| unsafe {
+            SharedString::bytes_at(items.as_ptr().cast::<u8>().add(field), 64).map(|bytes| bytes.to_vec())
+        };
+        assert_eq!(text(TOOLTIP_TITLE), Ok(b"Duck".to_vec()));
+        assert_eq!(text(TOOLTIP_HEADER), Ok(b"Kittycord".to_vec()));
+        assert_eq!(text(TOOLTIP_INFO), Ok(b"Unlocked on Dec 3, 2025".to_vec()));
     }
 
     #[test]
@@ -1120,7 +1436,17 @@ mod tests {
             if let Some(items) = row.items {
                 pins.address("items", items.build);
                 pins.address("reserve", items.reserve);
-                pins.pin("image", items.image.map(|at| Address(at - image.base)));
+                let builder = items
+                    .image
+                    .unwrap_or_else(|| panic!("{variable}: missing badge image builder"));
+                pins.address("image", builder);
+                pins.pin(
+                    "animated_offset",
+                    Offset(
+                        image_animated_flag(&image, builder)
+                            .unwrap_or_else(|| panic!("{variable}: missing badge animation flag")),
+                    ),
+                );
                 if !image.arm64 {
                     assert_eq!(
                         crate::utils::arguments::forwards(&image, items.build, 6),

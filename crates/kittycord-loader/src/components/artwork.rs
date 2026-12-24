@@ -22,8 +22,26 @@ pub const CHEVRON_RIGHT: &str = "kittycord/settings/chevron-right.svg";
 pub const PAINTBRUSH: &str = "kittycord/settings/paintbrush.svg";
 pub const GAME_CONTROLLER: &str = "kittycord/user-area/game-controller.svg";
 pub const GAME_CONTROLLER_SLASH: &str = "kittycord/user-area/game-controller-slash.svg";
+macro_rules! platform_icon {
+    ($name:literal) => {
+        (
+            concat!("equicord/platform/", $name, ".svg"),
+            include_bytes!(concat!("../assets/platform/", $name, ".svg")),
+        )
+    };
+}
+macro_rules! song_logo {
+    ($name:literal) => {
+        (
+            concat!("equicord/songlink/", $name, ".png"),
+            include_bytes!(concat!("../assets/songlink/", $name, ".png")),
+        )
+    };
+}
+
 // Equicord SpecialCard artwork from sticker 1311070116305436712, wrapped for GPUI.
-static ASSETS: [(&str, &[u8]); 14] = [
+static ASSETS: &[(&str, &[u8])] = &[
+    ("equicord/ghost.svg", include_bytes!("../assets/ghost.svg")),
     (BANNER, include_bytes!("../assets/kittycord-banner.png")),
     (CONTRIBUTIONS, include_bytes!("../assets/contribution-pattern.svg")),
     (VENCORD_EMOJI, include_bytes!("../assets/kittycord-donor-emoji.png")),
@@ -41,6 +59,33 @@ static ASSETS: [(&str, &[u8]); 14] = [
         GAME_CONTROLLER_SLASH,
         include_bytes!("../assets/game-controller-slash.svg"),
     ),
+    platform_icon!("desktop"),
+    platform_icon!("web"),
+    platform_icon!("mobile"),
+    platform_icon!("vr"),
+    platform_icon!("suncord"),
+    platform_icon!("vencord"),
+    song_logo!("amazonMusic"),
+    song_logo!("spotify"),
+    song_logo!("itunes"),
+    song_logo!("appleMusic"),
+    song_logo!("youtube"),
+    song_logo!("youtubeMusic"),
+    song_logo!("google"),
+    song_logo!("googleMusic"),
+    song_logo!("pandora"),
+    song_logo!("deezer"),
+    song_logo!("tidal"),
+    song_logo!("amazonStore"),
+    song_logo!("soundcloud"),
+    song_logo!("napster"),
+    song_logo!("yandex"),
+    song_logo!("spinrilla"),
+    song_logo!("audius"),
+    song_logo!("audiomack"),
+    song_logo!("anghami"),
+    song_logo!("boomplay"),
+    song_logo!("bandcamp"),
 ];
 // Images fetched at run time, such as plugin author avatars.
 type RuntimeAsset = (Cow<'static, str>, Arc<[u8]>);
@@ -81,25 +126,32 @@ fn remap_color_sighted_asset(req: &[u8]) -> Option<&'static [u8]> {
 /// # Safety
 /// `sret` is writable for one `Loaded` and `allocate` is the host allocator the host frees it with.
 unsafe fn serve(req: &[u8], allocate: usize, sret: *mut Loaded) -> bool {
-    if !req.starts_with(b"equicord/") && !req.starts_with(b"kittycord/") {
-        return false;
-    }
+    let replacement = crate::api::styles::options::icon(req);
     let fetched;
-    let asset: &[u8] = match ASSETS.iter().find(|&&(name, _)| name.as_bytes() == req) {
-        Some(&(_, asset)) => asset,
-        None => {
-            let runtime = RUNTIME.read().unwrap_or_else(|err| err.into_inner());
-            let Some((_, bytes)) = runtime.iter().find(|(name, _)| name.as_bytes() == req) else {
-                return false;
-            };
-            fetched = bytes.clone();
-            &fetched
+    let asset: &[u8] = if let Some(bytes) = &replacement {
+        bytes
+    } else if !req.starts_with(b"equicord/") && !req.starts_with(b"kittycord/") {
+        return false;
+    } else {
+        match ASSETS.iter().find(|&&(name, _)| name.as_bytes() == req) {
+            Some(&(_, asset)) => asset,
+            None => {
+                let runtime = RUNTIME.read().unwrap_or_else(|err| err.into_inner());
+                let Some((_, bytes)) = runtime.iter().find(|(name, _)| name.as_bytes() == req) else {
+                    return false;
+                };
+                fetched = bytes.clone();
+                &fetched
+            }
         }
     };
     // SAFETY: the caller hands the host allocator, and the host owns and frees the returned Vec with it.
     unsafe {
         let allocate: extern "C" fn(usize, usize) -> *mut u8 = core::mem::transmute(allocate);
         let bytes = allocate(asset.len(), 1);
+        if bytes.is_null() {
+            return false;
+        }
         core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
         sret.write(Loaded {
             capacity: asset.len(),
@@ -132,10 +184,12 @@ unsafe extern "C-unwind" fn load(sret: *mut Loaded, path: *const u8, len: usize)
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_artwork_entry",
-    "_eq_artwork_entry:",
+    ".globl {eq_artwork_entry}",
+    "{eq_artwork_entry}:",
     "mov x2, x8",
-    "b _eq_artwork_load",
+    "b {eq_artwork_load}",
+    eq_artwork_entry = sym eq_artwork_entry,
+    eq_artwork_load = sym eq_artwork_load,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -181,15 +235,21 @@ unsafe extern "C-unwind" fn mana_load(sret: *mut Loaded, path: *const u8, len: u
     if let Some(remapped) = remap_color_sighted_asset(req) {
         return unsafe { original(sret, remapped.as_ptr(), remapped.len()) };
     }
+    let allocate = ALLOCATE.load(Ordering::Acquire);
+    if allocate != 0 && req.starts_with(b"mana/") && unsafe { serve(req, allocate, sret) } {
+        return sret;
+    }
     unsafe { original(sret, path, len) }
 }
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_mana_artwork_entry",
-    "_eq_mana_artwork_entry:",
+    ".globl {eq_mana_artwork_entry}",
+    "{eq_mana_artwork_entry}:",
     "mov x2, x8",
-    "b _eq_mana_artwork_load",
+    "b {eq_mana_artwork_load}",
+    eq_mana_artwork_entry = sym eq_mana_artwork_entry,
+    eq_mana_artwork_load = sym eq_mana_artwork_load,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -215,6 +275,10 @@ unsafe extern "C-unwind" fn eq_mana_artwork_load(
                 [remapped.as_ptr() as usize, remapped.len(), 0, 0, 0, 0, 0, 0],
             )
         };
+    }
+    let allocate = ALLOCATE.load(Ordering::Acquire);
+    if allocate != 0 && req.starts_with(b"mana/") && unsafe { serve(req, allocate, sret) } {
+        return crate::utils::arm64::Pair(0, 0);
     }
     // SAFETY: the hook trampoline shares the asset loader's ABI (sret in x8, path/len in x0/x1).
     unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
@@ -245,6 +309,7 @@ pub fn remove(path: &str) {
 }
 
 pub fn install(image: &Image) -> String {
+    crate::api::styles::options::reload_icons();
     let loader = match gpui::asset_loader(image) {
         Ok(loader) => loader,
         Err(err) => return format!("artwork: asset loader not hooked: {err}"),
@@ -404,7 +469,7 @@ mod tests {
             assert!(width > 0 && height > 0, "{asset} has zero size");
             decoded += 1;
         };
-        for &(name, bytes) in &ASSETS {
+        for &(name, bytes) in ASSETS {
             if name.ends_with(".png") {
                 check(name, bytes);
             } else {

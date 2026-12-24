@@ -38,6 +38,10 @@ impl Accesses {
         })
     }
 
+    pub(super) fn snapshot_size(self) -> usize {
+        self.end - self.field
+    }
+
     pub(super) fn paint(image: &Image, entry: usize, frame_step: usize) -> Option<Self> {
         let (rendered, field, end) = if image.arm64 {
             let (start, end) = image.function_bounds(entry)?;
@@ -137,14 +141,21 @@ fn x64_accesses(code: &[Instruction], window: Register, range: Register, step: u
             && ins.memory_size().size() == SLOT)
             .then_some(ins.memory_displacement64() as usize)
     };
-    let mut matches = code.windows(8).enumerate().filter_map(|(at, ops)| {
-        let [from, to, len, copy, sub, reversed, check, past_end] = ops else {
+    let mut matches = code.windows(6).enumerate().filter_map(|(at, ops)| {
+        let [len, copy, sub, reversed, check, past_end] = ops else {
             return None;
         };
         let rendered = read(len, window)?;
+        let (loads, pair) = code[..at].windows(2).enumerate().rev().take(24).find(|(_, pair)| {
+            pair[0].op0_register() == sub.op1_register()
+                && pair[1].op0_register() == copy.op1_register()
+                && pair[0].op1_kind() == OpKind::Memory
+                && pair[1].op1_kind() == OpKind::Memory
+        })?;
+        let [from, to] = pair else { return None };
         let base = from.memory_base();
         if base != range
-            && !code.get(at.checked_sub(1)?).is_some_and(|reload| {
+            && !code.get(loads.checked_sub(1)?).is_some_and(|reload| {
                 reload.mnemonic() == Mnemonic::Mov
                     && reload.op0_register() == base
                     && reload.op1_kind() == OpKind::Memory
@@ -338,17 +349,20 @@ fn arm_accesses(code: &[(usize, Ins)], window: u8, range: u8, step: usize) -> Op
             _ => None,
         })?;
         let snapshot = |register| {
-            before.iter().find_map(|&(_, op)| match op {
-                Ins::Load {
-                    rt,
-                    rn,
-                    offset,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                } if rt == register && copies.contains(&rn) => usize::try_from(offset).ok(),
-                _ => None,
-            })
+            code[at.saturating_sub(24)..at]
+                .iter()
+                .rev()
+                .find_map(|&(_, op)| match op {
+                    Ins::Load {
+                        rt,
+                        rn,
+                        offset,
+                        size: 8,
+                        mode: Addressing::Offset,
+                        simd: false,
+                    } if rt == register && copies.contains(&rn) => usize::try_from(offset).ok(),
+                    _ => None,
+                })
         };
         let spilled = before.iter().find_map(|&(_, op)| match op {
             Ins::LoadPair {
@@ -415,23 +429,41 @@ fn arm_paint_accesses(code: &[(usize, Ins)], step: usize) -> Option<(usize, usiz
         } if rn == base => Some((rt, usize::try_from(offset).ok()?)),
         _ => None,
     };
-    let mut matches = code.windows(7).enumerate().filter_map(|(at, ops)| {
-        let [(_, from), (_, to), (_, len), (_, sub), _, (_, branch), (_, pointer)] = *ops else {
+    let mut matches = code.windows(5).enumerate().filter_map(|(at, ops)| {
+        let [
+            (_, len),
+            (
+                _,
+                Ins::AddReg {
+                    rn: last,
+                    rm: first,
+                    sub: true,
+                    flags: true,
+                    ..
+                },
+            ),
+            _,
+            (_, branch),
+            (_, pointer),
+        ] = *ops
+        else {
             return None;
         };
-        let (first, begin) = read(from, range)?;
-        let (last, end) = read(to, range)?;
+        let (begin, end) = code[..at].windows(2).rev().take(24).find_map(|pair| {
+            let (start_reg, begin) = read(pair[0].1, range)?;
+            let (end_reg, end) = read(pair[1].1, range)?;
+            (start_reg == first && end_reg == last).then_some((begin, end))
+        })?;
         let (_, rendered) = read(len, window)?;
         let (_, data) = read(pointer, window)?;
         if end.checked_sub(begin)? <= begin
             || data.checked_add(SLOT)? != rendered
-            || !matches!(sub, Ins::AddReg { rn, rm, sub: true, flags: true, .. } if rn == last && rm == first)
             || !matches!(branch, Ins::BCond { cond: 8, .. })
         {
             return None;
         }
         let next = rendered.checked_add(step)?;
-        let tail = &code[at + 7..];
+        let tail = &code[at + 5..];
         if !arm_divides_by_stride(tail)
             || !tail
                 .iter()

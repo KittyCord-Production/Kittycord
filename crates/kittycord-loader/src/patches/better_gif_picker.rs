@@ -147,11 +147,13 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_gif_load_favs_entry",
+    ".globl {eq_gif_load_favs_entry}",
     ".p2align 2",
-    "_eq_gif_load_favs_entry:",
+    "{eq_gif_load_favs_entry}:",
     "    mov x4, x30",
-    "    b _eq_gif_load_favs_detour",
+    "    b {eq_gif_load_favs_detour}",
+    eq_gif_load_favs_entry = sym eq_gif_load_favs_entry,
+    eq_gif_load_favs_detour = sym eq_gif_load_favs_detour,
 );
 
 #[cfg(target_arch = "x86_64")]

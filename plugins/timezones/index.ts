@@ -1,6 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
-import { addMessageDecoration } from "@api/MessageDecorations";
 import { showNotification } from "@api/Notifications";
 import { addProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
@@ -16,7 +14,6 @@ const STORE_KEY = "timezones-local-map";
 const UPSTREAM_STORE_KEY = "kittycord-timezones";
 const DEFAULT_DB_URL = "https://timezone.creations.works";
 const OAUTH_CLIENT_ID = "1377021506810417173";
-const MAX_HEADER_DECORATIONS = 200;
 
 let localZones: Record<string, string> = {};
 let databaseZones: Record<string, { timezone?: string | null; }> = {};
@@ -25,9 +22,7 @@ let pendingDatabase: Promise<boolean> | undefined;
 let customZoneInput = "";
 let started = false;
 
-let disposeUserContext: (() => void) | null = null;
 let disposeProfileSection: (() => void) | null = null;
-const messageDecorations = new Map<string, () => void>();
 
 function getSystemTimezone(): string {
     try {
@@ -174,67 +169,6 @@ async function resetOwnTimezone(): Promise<void> {
     }
 }
 
-function removeMessageDecoration(messageId: string): void {
-    const dispose = messageDecorations.get(messageId);
-    if (dispose) {
-        messageDecorations.delete(messageId);
-        dispose();
-    }
-}
-
-function clearMessageDecorations(): void {
-    for (const dispose of messageDecorations.values()) dispose();
-    messageDecorations.clear();
-}
-
-async function decorateMessageHeader(msg: Record<string, any> | undefined): Promise<void> {
-    if (!started || !settings.store.showMessageHeaderTime) return;
-    const messageId = typeof msg?.id === "string" ? msg.id : "";
-    let targetUserId = typeof msg?.author?.id === "string" ? msg.author.id : "";
-    if (!messageId || !targetUserId) return;
-
-    const meId = UserStore.getCurrentUser()?.id;
-    const channelId = typeof msg?.channel_id === "string" ? msg.channel_id : undefined;
-    if (settings.store.recipientTimezoneInDms && meId && targetUserId === meId && channelId) {
-        const ch = ChannelStore.getChannel(channelId);
-        if (ch?.type === 1 && Array.isArray(ch.recipients) && ch.recipients.length > 0) {
-            const recip = ch.recipients[0];
-            const recipId = typeof recip === "string" ? recip : (recip?.id ? String(recip.id) : "");
-            if (recipId) targetUserId = recipId;
-        }
-    }
-
-    const zone = await resolveEffectiveZone(targetUserId);
-    if (!started || !settings.store.showMessageHeaderTime || !zone) return;
-
-    const parsedDate = typeof msg?.timestamp === "string" ? new Date(msg.timestamp) : new Date();
-    const date = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
-    const formatted = formatTimeForZone(zone, date);
-    if (!formatted) return;
-    const longDate = formatLongTimeForZone(zone, date);
-
-    removeMessageDecoration(messageId);
-    while (messageDecorations.size >= MAX_HEADER_DECORATIONS) {
-        const oldest = messageDecorations.keys().next().value;
-        if (!oldest) break;
-        removeMessageDecoration(oldest);
-    }
-
-    const dispose = addMessageDecoration(
-        `timezones-msg-${messageId}`,
-        {
-            icon: "icons/Clock.svg",
-            label: formatted,
-            tooltip: longDate ? `${longDate} (${zone})` : `${formatted} (${zone})`,
-            color: "muted",
-            messageId,
-            channelId,
-        },
-        messageId,
-    );
-    messageDecorations.set(messageId, dispose);
-}
-
 async function loadDatabaseZones(force = false): Promise<boolean> {
     const root = getDatabaseRoot();
     if (!settings.store.useDatabase) return false;
@@ -259,18 +193,22 @@ async function loadDatabaseZones(force = false): Promise<boolean> {
     return pendingDatabase;
 }
 
-async function resolveEffectiveZone(userId: string): Promise<string | null> {
+function effectiveZone(userId: string): string | null {
     const me = UserStore.getCurrentUser()?.id;
     if (userId === me && !settings.store.showOwnTimezone) return null;
     const local = localZones[userId];
     if (settings.store.useDatabase && (!local || settings.store.preferDatabaseOverLocal)) {
-        await loadDatabaseZones();
         const remote = loadedDatabase === getDatabaseRoot()
             ? databaseZones?.[userId]?.timezone
             : undefined;
         if (typeof remote === "string" && formatTimeForZone(remote)) return remote;
     }
     return local || (userId === me ? getSystemTimezone() : null);
+}
+
+async function resolveEffectiveZone(userId: string): Promise<string | null> {
+    if (settings.store.useDatabase && (!localZones[userId] || settings.store.preferDatabaseOverLocal)) await loadDatabaseZones();
+    return effectiveZone(userId);
 }
 
 function syncProfileSlot(): void {
@@ -293,7 +231,7 @@ function syncProfileSlot(): void {
             if (!zone) {
                 const sysTz = getSystemTimezone();
                 confirmAction({
-                    title: `Local Time — ${displayName}`,
+                    title: `Local Time - ${displayName}`,
                     body: `No timezone stored for ${displayName}.\nSet to ${sysTz}?`,
                     confirmText: `Set ${sysTz}`,
                     onConfirm() {
@@ -309,7 +247,7 @@ function syncProfileSlot(): void {
             const isLocal = zone === getSystemTimezone() && !settings.store.showLocalTimezone;
             const detailLine = longDate ? `\nFull date: ${longDate}${isLocal ? " (Your local timezone)" : ""}` : "";
             confirmAction({
-                title: `Local Time — ${displayName}`,
+                title: `Local Time - ${displayName}`,
                 body: `Current time: ${formatted}${detailLine}\nTimezone: ${zone}\nFormat: ${settings.store.twentyFourHourFormat ? "24-hour" : "12-hour"}`,
                 confirmText: "Copy Local Time",
                 onConfirm() {
@@ -342,9 +280,6 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show time in message headers",
         default: true,
-        onChange(enabled) {
-            if (!enabled) clearMessageDecorations();
-        },
     },
     recipientTimezoneInDms: {
         type: OptionType.BOOLEAN,
@@ -512,73 +447,11 @@ definePlugin({
             }
         }
 
-        disposeUserContext?.();
-        disposeUserContext = addContextMenuItem("user-context", {
-            icon: "icons/Clock.svg",
-            id: "set-timezone",
-            label: "Set Local Timezone",
-            requires: "user",
-            onClick(event) {
-                const userId = event.userId;
-                if (!userId) {
-                    showToast?.("Timezones: no user selected.", "warning");
-                    return;
-                }
-                const user = UserStore.getUser(userId);
-                const displayName = user?.global_name || user?.username || userId;
-                const clip = (readClipboard?.() || "").trim();
-                const clipPreview = clip && !clip.includes(" ") ? formatTimeForZone(clip) : null;
-                if (clipPreview) {
-                    confirmAction({
-                        title: `Set Timezone — ${displayName}`,
-                        body: `Assign clipboard timezone "${clip}"?\nCurrent local time: ${clipPreview}`,
-                        confirmText: `Set to ${clip}`,
-                        onConfirm() {
-                            localZones[userId] = clip;
-                            void persistLocalZones();
-                            showToast?.(`Timezones: set ${displayName} to ${clip} (${clipPreview}).`, "success");
-                        },
-                    });
-                    return;
-                }
-                const existing = localZones[userId];
-                if (existing) {
-                    const formatted = formatTimeForZone(existing) || existing;
-                    confirmAction({
-                        title: `Timezone — ${displayName}`,
-                        body: `Stored timezone: ${existing}\nLocal time: ${formatted}\n\nTip: copy an IANA timezone (e.g. America/New_York) to change it.`,
-                        confirmText: "Clear Timezone",
-                        onConfirm() {
-                            delete localZones[userId];
-                            void persistLocalZones();
-                            showToast?.(`Timezones: cleared timezone for ${displayName}.`, "info");
-                        },
-                    });
-                    return;
-                }
-                const sysTz = getSystemTimezone();
-                const sysPreview = formatTimeForZone(sysTz) || sysTz;
-                confirmAction({
-                    title: `Set Timezone — ${displayName}`,
-                    body: `No timezone saved for ${displayName}.\nSet to your system timezone (${sysTz} — ${sysPreview})?`,
-                    confirmText: `Set ${sysTz}`,
-                    onConfirm() {
-                        localZones[userId] = sysTz;
-                        void persistLocalZones();
-                        showToast?.(`Timezones: set ${displayName} to ${sysTz}.`, "success");
-                    },
-                });
-            },
-        });
-
         syncProfileSlot();
     },
 
     stop() {
         started = false;
-        clearMessageDecorations();
-        disposeUserContext?.();
-        disposeUserContext = null;
         disposeProfileSection?.();
         disposeProfileSection = null;
         databaseZones = {};
@@ -587,19 +460,75 @@ definePlugin({
         customZoneInput = "";
     },
 
-    gateway: {
-        MESSAGE_CREATE(data: Record<string, any>) {
-            if (settings.store.showMessageHeaderTime) {
-                void decorateMessageHeader(data);
-            }
-        },
-        MESSAGE_DELETE(data: { id?: string }) {
-            if (typeof data?.id === "string") removeMessageDecoration(data.id);
-        },
-        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
-            if (Array.isArray(data?.ids)) {
-                for (const id of data.ids) removeMessageDecoration(String(id));
-            }
+    renderMessageDecoration({ message, channel }) {
+        if (!started || !settings.store.showMessageHeaderTime) return null;
+        let targetUserId = typeof message.author?.id === "string" ? message.author.id : "";
+        if (!targetUserId) return null;
+        const meId = UserStore.getCurrentUser()?.id;
+        if (settings.store.recipientTimezoneInDms && meId && targetUserId === meId && channel?.type === 1 && Array.isArray(channel.recipients) && channel.recipients.length > 0) {
+            const recip = channel.recipients[0];
+            const recipId = typeof recip === "string" ? recip : (recip?.id ? String(recip.id) : "");
+            if (recipId) targetUserId = recipId;
+        }
+        const zone = effectiveZone(targetUserId);
+        const parsedDate = typeof message.timestamp === "string" ? new Date(message.timestamp) : new Date();
+        const formatted = zone && formatTimeForZone(zone, Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate);
+        return formatted ? { type: "text", text: formatted, size: 12, color: "muted" } : null;
+    },
+
+    contextMenus: {
+        "user-context"(children, { userId }) {
+            if (!userId) return;
+            children.push([{
+                id: "set-timezone",
+                label: "Set Local Timezone",
+                onClick() {
+                    const user = UserStore.getUser(userId);
+                    const displayName = user?.global_name || user?.username || userId;
+                    const clip = (readClipboard?.() || "").trim();
+                    const clipPreview = clip && !clip.includes(" ") ? formatTimeForZone(clip) : null;
+                    if (clipPreview) {
+                        confirmAction({
+                            title: `Set Timezone - ${displayName}`,
+                            body: `Assign clipboard timezone "${clip}"?\nCurrent local time: ${clipPreview}`,
+                            confirmText: `Set to ${clip}`,
+                            onConfirm() {
+                                localZones[userId] = clip;
+                                void persistLocalZones();
+                                showToast?.(`Timezones: set ${displayName} to ${clip} (${clipPreview}).`, "success");
+                            },
+                        });
+                        return;
+                    }
+                    const existing = localZones[userId];
+                    if (existing) {
+                        const formatted = formatTimeForZone(existing) || existing;
+                        confirmAction({
+                            title: `Timezone - ${displayName}`,
+                            body: `Stored timezone: ${existing}\nLocal time: ${formatted}\n\nTip: copy an IANA timezone (e.g. America/New_York) to change it.`,
+                            confirmText: "Clear Timezone",
+                            onConfirm() {
+                                delete localZones[userId];
+                                void persistLocalZones();
+                                showToast?.(`Timezones: cleared timezone for ${displayName}.`, "info");
+                            },
+                        });
+                        return;
+                    }
+                    const sysTz = getSystemTimezone();
+                    const sysPreview = formatTimeForZone(sysTz) || sysTz;
+                    confirmAction({
+                        title: `Set Timezone - ${displayName}`,
+                        body: `No timezone saved for ${displayName}.\nSet to your system timezone (${sysTz} - ${sysPreview})?`,
+                        confirmText: `Set ${sysTz}`,
+                        onConfirm() {
+                            localZones[userId] = sysTz;
+                            void persistLocalZones();
+                            showToast?.(`Timezones: set ${displayName} to ${sysTz}.`, "success");
+                        },
+                    });
+                },
+            }]);
         },
     },
 });

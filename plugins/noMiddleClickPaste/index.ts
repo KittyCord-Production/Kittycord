@@ -7,4 +7,8 @@ definePlugin({
     tags: ["Accessibility"],
     authors: [Devs.Darxoon],
     isVencord: true,
+
+    gatewayBefore: {
+        "equicord:mouseup": (e: Equicord.MouseEvent) => e.button === 1 ? false : undefined,
+    },
 });

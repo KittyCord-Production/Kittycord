@@ -1,18 +1,17 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
-import { ChannelStore, MessageStore } from "@api/Stores";
+import { ChannelStore, MessageStore, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { openExternal, showToast } from "@utils/native";
+import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
-
-const cleanups: (() => void)[] = [];
 
 function buildMessageUrl(guildId: string | null | undefined, channelId: string, messageId: string): string {
     return `https://discord.com/channels/${guildId || "@me"}/${channelId}/${messageId}`;
 }
 
 function openMessage(guildId: string | null | undefined, channelId: string, messageId: string) {
+    if (openChannel?.(channelId, guildId ?? null, messageId)) return;
     openExternal?.(buildMessageUrl(guildId, channelId, messageId).replace("https://discord.com", "discord://-"));
 }
 
@@ -31,8 +30,14 @@ async function resolveGuildId(channelId: string, hint?: string | null): Promise<
 async function jumpToFirst(event: Equicord.UiClickEvent) {
     const channelId = event.channelId;
     if (!channelId) return;
-    const guildId = await resolveGuildId(channelId, event.guildId);
-    openMessage(guildId, channelId, "0");
+    try {
+        const guildId = await resolveGuildId(channelId, event.guildId);
+        const { body } = await RestAPI.get<{ id: string; }[]>({
+            url: `/channels/${channelId}/messages`,
+            query: { after: "0", limit: 1 },
+        });
+        if (Array.isArray(body) && body[0]?.id) openMessage(guildId, channelId, body[0].id);
+    } catch { }
 }
 
 async function jumpToLast(event: Equicord.UiClickEvent) {
@@ -53,10 +58,6 @@ function channelHasRecipient(channel: Record<string, any> | undefined, userId: s
     if (Array.isArray(channel.recipient_ids) && channel.recipient_ids.includes(userId)) return true;
     if (Array.isArray(channel.recipients) && channel.recipients.some((r: any) => String(r?.id) === userId)) return true;
     return false;
-}
-
-function inDm({ userId, channelId, guildId }: Equicord.ContextMenuContext) {
-    return userId && channelId && !guildId ? {} : null;
 }
 
 function jumpToDm(event: Equicord.UiClickEvent, jump: (context: Equicord.UiClickEvent) => unknown) {
@@ -89,28 +90,46 @@ async function jumpToMessageAuthor(event: Equicord.UiClickEvent, first: boolean)
     }
 }
 
+const ChannelMenuPatch: NavContextMenuPatchCallback = (children, context) => {
+    if (!context.channelId) return;
+    const channel = ChannelStore.getChannel(context.channelId);
+    const selectedId = SelectedChannelStore.getChannelId();
+    const selected = selectedId ? ChannelStore.getChannel(selectedId) : undefined;
+    const forumChild = (channel?.type === 15 || channel?.type === 16) && [10, 11, 12].includes(selected?.type) && selected?.parent_id === context.channelId;
+    const target = forumChild ? { ...context, channelId: String(selectedId) } : context;
+    children.push([
+        { id: "vc-jump-to-first", label: "Jump To First Message", onClick: event => jumpToFirst({ ...event, ...target }) },
+        { id: "vc-jump-to-last", label: "Jump To Last Message", onClick: event => jumpToLast({ ...event, ...target }) },
+    ]);
+};
+
+const UserMenuPatch: NavContextMenuPatchCallback = (children, { userId, channelId, guildId }) => {
+    if (!userId || !channelId || guildId) return;
+    children.push([
+        { id: "vc-jump-to-first", label: "Jump To First Message", onClick: event => jumpToDm(event, jumpToFirst) },
+        { id: "vc-jump-to-last", label: "Jump To Last Message", onClick: event => jumpToDm(event, jumpToLast) },
+    ]);
+};
+
+const MessageMenuPatch: NavContextMenuPatchCallback = (children, { messageId, guildId }) => {
+    if (!messageId || !guildId) return;
+    children.push([
+        { id: "vc-jump-to-first-user", label: "Jump To First Message", onClick: event => jumpToMessageAuthor(event, true) },
+        { id: "vc-jump-to-last-user", label: "Jump To Last Message", onClick: event => jumpToMessageAuthor(event, false) },
+    ]);
+};
+
 definePlugin({
     name: "JumpTo",
     description: "Adds context menu options to jump to the start or bottom of a channel/DM.",
     tags: ["Chat", "Utility"],
     authors: [Devs.Samwich, Devs.thororen],
 
-    start() {
-        for (const navId of ["channel-context", "gdm-context", "thread-context"]) {
-            cleanups.push(
-                addContextMenuItem(navId, { id: "vc-jump-to-first", label: "Jump To First Message", onClick: jumpToFirst }),
-                addContextMenuItem(navId, { id: "vc-jump-to-last", label: "Jump To Last Message", onClick: jumpToLast }),
-            );
-        }
-        cleanups.push(
-            addContextMenuItem("user-context", { id: "vc-jump-to-first", label: "Jump To First Message", render: inDm, onClick: event => jumpToDm(event, jumpToFirst) }),
-            addContextMenuItem("user-context", { id: "vc-jump-to-last", label: "Jump To Last Message", render: inDm, onClick: event => jumpToDm(event, jumpToLast) }),
-            addContextMenuItem("message", { id: "vc-jump-to-first-user", label: "Jump To First Message", requires: "guild", onClick: event => jumpToMessageAuthor(event, true) }),
-            addContextMenuItem("message", { id: "vc-jump-to-last-user", label: "Jump To Last Message", requires: "guild", onClick: event => jumpToMessageAuthor(event, false) }),
-        );
-    },
-
-    stop() {
-        while (cleanups.length) cleanups.pop()?.();
+    contextMenus: {
+        "channel-context": ChannelMenuPatch,
+        "gdm-context": ChannelMenuPatch,
+        "thread-context": ChannelMenuPatch,
+        "user-context": UserMenuPatch,
+        "message": MessageMenuPatch,
     },
 });

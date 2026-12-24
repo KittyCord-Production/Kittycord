@@ -1,7 +1,6 @@
 import { RestAPI } from "@api/RestAPI";
 import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const MAX_HISTORY = 50;
@@ -117,16 +116,11 @@ definePlugin({
         }
 
         const list = getOrderedChannelMessageIds(channelId);
-        if (list.length < count) {
-            showToast?.("BetterPlusReacts: not enough cached messages in this channel.", "warning");
-            return { cancel: true };
-        }
+        if (list.length < count) return { cancel: true };
         const targetId = list[list.length - count];
         void RestAPI.put({
             url: `/channels/${channelId}/messages/${targetId}/reactions/${encodedEmoji}/@me`,
-        }).catch(err => {
-            showToast?.(`BetterPlusReacts: failed to add reaction (${err?.status ?? "error"}).`, "warning");
-        });
+        }).catch(() => { });
         return { cancel: true };
     },
 });

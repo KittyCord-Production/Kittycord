@@ -18,7 +18,16 @@ function metadata(dir: string, code: string): Equicord.Manifest {
     const stub = new Proxy({
         OptionType: { STRING: "string", NUMBER: "number", BIGINT: "bigint", BOOLEAN: "boolean", SELECT: "select", SLIDER: "slider", CUSTOM: "custom", COMPONENT: "component" },
         definePlugin: (plugin: Equicord.Manifest) => found = plugin,
-        definePluginSettings: (def: object) => ({ def, store: {} }),
+        definePluginSettings: (def: object) => {
+            const settings: any = {
+                def,
+                store: {},
+                plain: {},
+                pluginName: "",
+                withPrivateSettings: () => settings,
+            };
+            return settings;
+        },
     }, { get: (target, key) => key in target ? target[key as keyof typeof target] : deep });
     runInNewContext(code, {
         equicord: stub, console: stub.log, setTimeout: noop, setInterval: noop, clearTimeout: noop, clearInterval: noop, fetch: noop,

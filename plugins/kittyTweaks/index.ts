@@ -1,6 +1,5 @@
-import { listCommands, sendBotMessage } from "@api/Commands";
-import { addContextMenuItem, updateContextMenuItem } from "@api/ContextMenu";
-import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
+import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
@@ -23,8 +22,7 @@ const STANDING_CONFIG: Record<number, StandingMeta> = {
     500: { label: "Suspended", icon: "icons/Warning.svg", color: "muted" },
 };
 
-let removeHeader: (() => void) | null = null;
-let removeAutoCorrectMenu: (() => void) | null = null;
+let standing = STANDING_CONFIG[100];
 
 function textProcessing(text: string): string {
     return text.replace(/(^|\n)(\s*)([*+-])\s+/g, "$1$2\\$3 ");
@@ -48,11 +46,7 @@ async function openAccountStanding(): Promise<void> {
         const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
         const stateCode = Number(res.body?.account_standing?.state ?? 100);
         const cfg = STANDING_CONFIG[stateCode] ?? { label: `State ${stateCode}`, icon: "icons/Warning.svg", color: "default" as const };
-        updateHeaderBarButton("equitweaks-standing", {
-            icon: cfg.icon,
-            tooltip: cfg.label,
-            color: cfg.color,
-        });
+        standing = cfg;
         const violations: any[] = Array.isArray(res.body?.classifications) ? res.body.classifications : [];
         const activeViolations = violations.filter(v => !v?.is_expired).length;
 
@@ -85,50 +79,24 @@ async function openAccountStanding(): Promise<void> {
     }
 }
 
-function syncHeaderButton(enabled: boolean): void {
-    removeHeader?.();
-    removeHeader = null;
-    if (!enabled) return;
+const addAutoCorrectMenuItem: NavContextMenuPatchCallback = children => {
+    if (!settings.store.enableAutoCorrect) return;
 
-    const initial = STANDING_CONFIG[100];
-    removeHeader = addHeaderBarButton("equitweaks-standing", {
-        icon: initial.icon,
-        label: "Account Standing",
-        tooltip: initial.label,
-        color: initial.color,
-        onClick() {
-            void openAccountStanding();
-        },
-    });
-
-    void fetchStandingMeta().then(cfg => {
-        if (!removeHeader) return;
-        updateHeaderBarButton("equitweaks-standing", {
-            icon: cfg.icon,
-            tooltip: cfg.label,
-            color: cfg.color,
-        });
-    });
-}
-
-function syncAutoCorrectMenu(enabled: boolean): void {
-    removeAutoCorrectMenu?.();
-    removeAutoCorrectMenu = null;
-    if (!enabled) return;
-
-    const labelFor = (on: boolean) => `Enable Autocorrect (${on ? "On" : "Off"})`;
-    removeAutoCorrectMenu = addContextMenuItem("textarea-context", {
-        icon: "icons/PencilSparkle.svg",
+    const row = {
         id: "vc-enable-autocorrect",
-        label: labelFor(Boolean(settings.store.autoCorrect)),
+        label: "Enable Autocorrect",
+        checked: Boolean(settings.store.autoCorrect),
         onClick() {
-            const next = !settings.store.autoCorrect;
-            settings.store.autoCorrect = next;
-            updateContextMenuItem("textarea-context", "vc-enable-autocorrect", { label: labelFor(next) });
-            showToast?.(`Autocorrect ${next ? "enabled" : "disabled"}`, "info");
+            settings.store.autoCorrect = !settings.store.autoCorrect;
         },
-    });
-}
+    };
+    const group = findGroupChildrenByChildId("spellcheck", children, true);
+    if (group) {
+        group.splice(group.findIndex(c => c?.id?.includes("spellcheck")) + 1, 0, row);
+    } else {
+        children.push([row]);
+    }
+};
 
 const settings = definePluginSettings({
     noMirroredCamera: {
@@ -165,7 +133,6 @@ const settings = definePluginSettings({
         description: "Show an account standing button in the header bar",
         restartNeeded: true,
         default: false,
-        onChange: syncHeaderButton,
     },
     restoreFileDownloadButton: {
         type: OptionType.BOOLEAN,
@@ -238,7 +205,6 @@ const settings = definePluginSettings({
         description: "Adds a chat box context menu toggle for native autocorrection and text replacements",
         restartNeeded: true,
         default: false,
-        onChange: syncAutoCorrectMenu,
     },
     autoCorrect: {
         type: OptionType.BOOLEAN,
@@ -254,17 +220,24 @@ definePlugin({
     tags: ["Appearance", "Commands", "Utility"],
     authors: [Devs.thororen, Devs.nyx, EquicordDevs.Naibuu, EquicordDevs.keircn, Devs.SerStars, EquicordDevs.mart, EquicordDevs.omaw, Devs.Samwich, Devs.AutumnVN, EquicordDevs.auggeeo, EquicordDevs.secp192k1, EquicordDevs.tie, EquicordDevs.itzmeshadow999, EquicordDevs.luqenov, EquicordDevs.lethied],
     settings,
-
-    start() {
-        syncHeaderButton(Boolean(settings.store.accountStandingButton));
-        syncAutoCorrectMenu(Boolean(settings.store.enableAutoCorrect));
+    contextMenus: {
+        "textarea-context": addAutoCorrectMenuItem,
+    },
+    headerBarButton: {
+        icon: "icons/Shield.svg",
+        render: () => settings.store.accountStandingButton ? {
+            icon: standing.icon,
+            label: "Account Standing",
+            tooltip: standing.label,
+            color: standing.color,
+            onClick() {
+                void openAccountStanding();
+            },
+        } : null,
     },
 
-    stop() {
-        removeHeader?.();
-        removeHeader = null;
-        removeAutoCorrectMenu?.();
-        removeAutoCorrectMenu = null;
+    start() {
+        if (settings.store.accountStandingButton) void fetchStandingMeta().then(cfg => standing = cfg);
     },
 
     onBeforeMessageSend(_channelId, message) {
@@ -315,14 +288,10 @@ definePlugin({
         {
             name: "refresh-commands",
             description: "Refresh Slash Commands",
-            usage: "/refresh-commands",
-            execute(ctx) {
-                if (!settings.store.refreshSlashCommands) {
-                    sendBotMessage(ctx.channelId, "Enable \"refreshSlashCommands\" in KittyTweaks settings to use /refresh-commands.");
-                    return { cancel: true };
-                }
-                sendBotMessage(ctx.channelId, `Slash Commands refreshed successfully (${listCommands().length} registered).`);
-                return { cancel: true };
+            inputType: ApplicationCommandInputType.BUILT_IN,
+            predicate: () => settings.store.refreshSlashCommands,
+            execute(_args, ctx) {
+                sendBotMessage(ctx.channel.id, { content: "Slash Commands refreshed successfully." });
             },
         },
     ],

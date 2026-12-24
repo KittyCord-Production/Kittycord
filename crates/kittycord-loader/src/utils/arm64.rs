@@ -1,3 +1,30 @@
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+macro_rules! page_access {
+    ($page:literal, $op:literal, $slot:literal, $end:literal) => {
+        concat!($page, $slot, "@PAGE\n", $op, $slot, "@PAGEOFF", $end)
+    };
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+macro_rules! page_access {
+    ($page:literal, $op:literal, $slot:literal, $end:literal) => {
+        concat!($page, $slot, "\n", $op, ":lo12:", $slot, $end)
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) use page_access;
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! load_trampoline {
+    ($slot:literal) => {
+        crate::utils::arm64::page_access!("adrp x16, ", "ldr x16, [x16, ", $slot, "]")
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) use load_trampoline;
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Addressing {
@@ -156,22 +183,18 @@ pub const NOP: u32 = 0xD503_201F;
 pub struct Pair(pub usize, pub usize);
 
 #[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _eq_call_sret",
-    "_eq_call_sret:",
-    "mov x16, x0",
-    "mov x8, x1",
-    "mov x9, x2",
-    "ldp x0, x1, [x9, #0]",
-    "ldp x2, x3, [x9, #16]",
-    "ldp x4, x5, [x9, #32]",
-    "ldp x6, x7, [x9, #48]",
-    "br x16",
-);
-
-#[cfg(target_arch = "aarch64")]
-unsafe extern "C-unwind" {
-    fn eq_call_sret(target: usize, out: *mut u8, args: *const [usize; 8]) -> Pair;
+#[unsafe(naked)]
+unsafe extern "C-unwind" fn eq_call_sret(target: usize, out: *mut u8, args: *const [usize; 8]) -> Pair {
+    core::arch::naked_asm!(
+        "mov x16, x0",
+        "mov x8, x1",
+        "mov x9, x2",
+        "ldp x0, x1, [x9, #0]",
+        "ldp x2, x3, [x9, #16]",
+        "ldp x4, x5, [x9, #32]",
+        "ldp x6, x7, [x9, #48]",
+        "br x16",
+    );
 }
 
 /// Call an AArch64 target with `x8 = out` (indirect struct return) and `x0..x7 = args`,
@@ -336,6 +359,20 @@ pub fn writes_gpr(word: u32, reg: u8) -> bool {
             (word & 31) as u8 == reg || ((word & 0x3B00_0000 == 0x0800_0000) && (((word >> 16) & 31) as u8 == reg))
         }
     }
+}
+
+pub fn veneer(first: Ins, second: Ins, third: Ins) -> Option<usize> {
+    let Ins::Adrp { rd: 16, page } = first else { return None };
+    let Ins::Add {
+        rd: 16,
+        rn: 16,
+        imm,
+        flags: false,
+    } = second
+    else {
+        return None;
+    };
+    (third == Ins::Br(16)).then(|| page.wrapping_add_signed(imm as isize))
 }
 
 fn signed(value: u32, bits: u32) -> i64 {
@@ -642,6 +679,24 @@ mod tests {
     use super::{
         Addressing, Ins, decode, encode_add_imm, encode_adrp, encode_b, encode_cmp_imm, writes_gpr, writes_sp,
     };
+
+    #[test]
+    fn windows_veneer_branches_through_the_address_in_x16() {
+        let page = Ins::Adrp { rd: 16, page: 0x1000 };
+        let add = Ins::Add {
+            rd: 16,
+            rn: 16,
+            imm: 0x798,
+            flags: false,
+        };
+        assert_eq!(super::veneer(page, add, Ins::Br(16)), Some(0x1798));
+        assert_eq!(super::veneer(page, add, Ins::Br(17)), None);
+        assert_eq!(super::veneer(page, add, Ins::Blr(16)), None);
+        assert_eq!(
+            super::veneer(Ins::Adrp { rd: 17, page: 0x1000 }, add, Ins::Br(16)),
+            None
+        );
+    }
 
     #[test]
     fn decodes_operands() {

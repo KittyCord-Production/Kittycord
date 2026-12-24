@@ -3,7 +3,6 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PermissionStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const MESSAGE_LINK_RE = /(?<!<)https?:\/\/(?:\w+\.)?discord(?:app)?\.com\/channels\/(\d{17,20}|@me)\/(\d{17,20})\/(\d{17,20})/g;
@@ -199,6 +198,7 @@ const settings = definePluginSettings({
         description: "Guild/channel/user IDs to blacklist or whitelist (separate with comma)",
         type: OptionType.STRING,
         default: "",
+        multiline: true,
     },
     clearMessageCache: {
         type: OptionType.COMPONENT,
@@ -221,7 +221,6 @@ const settings = definePluginSettings({
         onAction: action => {
             if (action === "clear") {
                 messageCache.clear();
-                showToast?.("Cleared linked message cache.", "success");
             }
         },
     },
@@ -263,55 +262,52 @@ definePlugin({
         },
     },
 
+    renderMessageAccessory({ message: msg }) {
+        if (typeof msg.content !== "string" || !msg.content.includes("/channels/") || !msg.author) return null;
+
+        const seen = new Set<string>();
+        let count = 0;
+        const embeds: any[] = Array.isArray(msg.embeds) ? [...msg.embeds] : [];
+        const linkingAuthorId = typeof msg.author?.id === "string" ? msg.author.id : undefined;
+
+        MESSAGE_LINK_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = MESSAGE_LINK_RE.exec(msg.content)) !== null) {
+            const [linkUrl, guildId, channelId, messageId] = m;
+            if (seen.has(messageId) || count >= MAX_EMBEDS_PER_MESSAGE) continue;
+            seen.add(messageId);
+            count++;
+
+            const linkedCh = ChannelStore.getChannel(channelId);
+            if (!linkedCh || (linkedCh.type !== 1 && linkedCh.type !== 3 && !PermissionStore.can(PermissionsBits.VIEW_CHANNEL, linkedCh))) continue;
+            const resolvedGuildId = linkedCh?.guild_id ?? guildId;
+            if (!isAllowed(resolvedGuildId, channelId, linkingAuthorId)) continue;
+
+            const cacheKey = `${channelId}:${messageId}`;
+            let cached = messageCache.get(cacheKey);
+            if (!cached) {
+                const fromStore = MessageStore.getMessage(channelId, messageId);
+                if (fromStore) {
+                    cached = toCachedMessage(fromStore, resolvedGuildId, channelId);
+                    storeCachedMessage(cached);
+                } else {
+                    prefetchLinkedMessage(resolvedGuildId, channelId, messageId, linkUrl, msg.channel_id, msg.id);
+                    continue;
+                }
+            }
+
+            if (!embeds.some(e => e?.url === linkUrl)) embeds.push(buildEmbed(cached, linkUrl));
+        }
+
+        if (embeds.length !== (msg.embeds?.length ?? 0)) updateMessage(msg.channel_id, msg.id, { embeds });
+        return null;
+    },
+
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
             if (typeof msg?.channel_id === "string" && typeof msg?.id === "string" && msg?.author) {
                 storeCachedMessage(toCachedMessage(msg, typeof msg.guild_id === "string" ? msg.guild_id : "@me", msg.channel_id));
             }
-
-            if (typeof msg?.content !== "string" || !msg.content.includes("/channels/")) return;
-
-            const seen = new Set<string>();
-            let count = 0;
-            let changed = false;
-            const linkingAuthorId = typeof msg.author?.id === "string" ? msg.author.id : undefined;
-
-            MESSAGE_LINK_RE.lastIndex = 0;
-            let m: RegExpExecArray | null;
-            while ((m = MESSAGE_LINK_RE.exec(msg.content)) !== null) {
-                const [linkUrl, guildId, channelId, messageId] = m;
-                if (seen.has(messageId) || count >= MAX_EMBEDS_PER_MESSAGE) continue;
-                seen.add(messageId);
-                count++;
-
-                const linkedCh = ChannelStore.getChannel(channelId);
-                if (!linkedCh || (linkedCh.type !== 1 && linkedCh.type !== 3 && !PermissionStore.can(PermissionsBits.VIEW_CHANNEL, linkedCh))) continue;
-                const resolvedGuildId = linkedCh?.guild_id ?? guildId;
-                if (!isAllowed(resolvedGuildId, channelId, linkingAuthorId)) continue;
-
-                const cacheKey = `${channelId}:${messageId}`;
-                let cached = messageCache.get(cacheKey);
-                if (!cached) {
-                    const fromStore = MessageStore.getMessage(channelId, messageId);
-                    if (fromStore) {
-                        cached = toCachedMessage(fromStore, resolvedGuildId, channelId);
-                        storeCachedMessage(cached);
-                    } else {
-                        if (typeof msg.channel_id === "string" && typeof msg.id === "string") {
-                            prefetchLinkedMessage(resolvedGuildId, channelId, messageId, linkUrl, msg.channel_id, msg.id);
-                        }
-                        continue;
-                    }
-                }
-
-                if (!Array.isArray(msg.embeds)) msg.embeds = [];
-                if (!msg.embeds.some((e: any) => e?.url === linkUrl)) {
-                    msg.embeds.push(buildEmbed(cached, linkUrl));
-                    changed = true;
-                }
-            }
-
-            if (changed) return msg;
         },
     },
 });

@@ -1,4 +1,5 @@
 import { Devs } from "@utils/constants";
+import { setRelativeTimeFloor } from "@utils/native";
 import definePlugin from "@utils/types";
 
 definePlugin({
@@ -7,4 +8,12 @@ definePlugin({
     tags: ["Appearance", "Utility"],
     authors: [Devs.Lexi],
     isVencord: true,
+
+    start() {
+        setRelativeTimeFloor?.(true);
+    },
+
+    stop() {
+        setRelativeTimeFloor?.(false);
+    },
 });

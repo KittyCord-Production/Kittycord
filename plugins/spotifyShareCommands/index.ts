@@ -92,7 +92,8 @@ definePlugin({
 
     gateway: {
         READY(data: { user?: { id?: string }; sessions?: { activities?: unknown }[] }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+            selfId = data.user?.id ?? null;
+            currentTrack = null;
             if (Array.isArray(data?.sessions)) {
                 for (const s of data.sessions) {
                     const found = extractSpotify(s?.activities);

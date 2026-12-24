@@ -39,9 +39,21 @@ pub(super) unsafe fn with_id<R>(id: *const u8, image: Option<&Image>, read: impl
             _ => return read("", None),
         };
         let name = read_shared_text(&*id.add(at).cast::<[u8; 24]>(), 96, image)
+            .map(|id| match id {
+                "{}-{}" => "mana-node",
+                // Member rows with a plate wrap the name and tag in two extra containers.
+                id if id.starts_with("mh.")
+                    && id.contains(".kmember-list-rows.")
+                    && let Some((_, member)) = id.rsplit_once(".kmb-")
+                    && matches!(member.split_once('.'), Some((_, "1.0.1" | "2.0.0.0.1"))) =>
+                {
+                    "member-tag"
+                }
+                _ => id,
+            })
             .filter(|id| {
                 id.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'{' | b'}' | b'.' | b':'))
             })
             .unwrap_or_default();
         // Tooltip keys are allocated in display order and can be recycled.

@@ -1,14 +1,12 @@
-import { sendGatewayPayload } from "@api/Gateway";
 import { addHeaderBarButton, openHeaderBarButtonMenu, updateHeaderBarButton } from "@api/HeaderBar";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
-import * as Storage from "@api/Storage";
-import { PresenceStore } from "@api/Stores";
 import { addUserAreaButton, openUserAreaButtonMenu, updateUserAreaButton } from "@api/UserArea";
+import { getUserSettingLazy, onUserSettingsChange } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
-const STORAGE_KEY = "showCurrentGame";
+const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 const BUTTON_ID = "game-activity-toggle";
 
 const settings = definePluginSettings({
@@ -32,25 +30,9 @@ const settings = definePluginSettings({
 
 let started = false;
 let removeSlot: (() => void) | undefined;
-let showGameActivity = true;
-let lastPresence: Record<string, any> | undefined;
-let injectedPresence: string | undefined;
+let removeSettingsListener: (() => void) | undefined;
 let spotifyAccounts: Connection[] = [];
 const spotifyOverrides = new Map<string, boolean>();
-
-function filterGames(activities: any[]) {
-    return showGameActivity ? activities : activities.filter(activity => activity?.type !== 0);
-}
-
-function applyPresence() {
-    const cached = PresenceStore.getStatus();
-    const presence = lastPresence ?? { status: cached?.status || "online", since: null, activities: cached?.activities ?? [], afk: false };
-    const data = { ...presence, activities: filterGames(presence.activities) };
-    injectedPresence = JSON.stringify(data);
-    try {
-        sendGatewayPayload(3, data);
-    } catch {}
-}
 
 function currentSlot() {
     return settings.store.location === "TOOLBOX"
@@ -59,6 +41,7 @@ function currentSlot() {
 }
 
 function buttonState() {
+    const showGameActivity = ShowCurrentGame.getSetting() !== false;
     return {
         icon: settings.store.oldIcon
             ? "icons/Joystick.svg"
@@ -104,21 +87,15 @@ async function openSpotifyMenu(): Promise<void> {
     if (started && removeSlot && spotifyAccounts.length) currentSlot().openMenu(BUTTON_ID, spotifyMenu);
 }
 
-function setGameActivity(enabled: boolean) {
-    if (showGameActivity === enabled) return;
-    showGameActivity = enabled;
-    Storage.set(STORAGE_KEY, enabled);
-    applyPresence();
-    refreshButton();
-}
-
 function registerButton() {
     removeSlot?.();
     removeSlot = undefined;
     if (!started) return;
     removeSlot = currentSlot().add(BUTTON_ID, {
         ...buttonState(),
-        onClick: () => setGameActivity(!showGameActivity),
+        onClick: () => {
+            void ShowCurrentGame.updateSetting(old => old === false);
+        },
         onContextMenu: () => {
             void openSpotifyMenu();
         },
@@ -143,35 +120,18 @@ definePlugin({
 
     start() {
         started = true;
-        showGameActivity = Storage.get<boolean>(STORAGE_KEY, true);
         registerButton();
+        removeSettingsListener = onUserSettingsChange(refreshButton);
         void loadSpotifyAccounts();
-        if (!showGameActivity) applyPresence();
     },
 
     stop() {
         started = false;
         removeSlot?.();
         removeSlot = undefined;
-        if (!showGameActivity) {
-            showGameActivity = true;
-            applyPresence();
-        }
-        lastPresence = undefined;
-        injectedPresence = undefined;
+        removeSettingsListener?.();
+        removeSettingsListener = undefined;
         spotifyAccounts = [];
         spotifyOverrides.clear();
-    },
-
-    gatewaySendBefore: {
-        PRESENCE_UPDATE(data: Record<string, any>) {
-            if (!Array.isArray(data?.activities)) return;
-            if (JSON.stringify(data) === injectedPresence) {
-                injectedPresence = undefined;
-            } else {
-                lastPresence = data;
-            }
-            if (!showGameActivity) return { ...data, activities: filterGames(data.activities) };
-        },
     },
 });

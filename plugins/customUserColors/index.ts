@@ -1,70 +1,44 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, UserStore } from "@api/Stores";
-import { readClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
-import { showToast } from "@utils/native";
+import { openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
 
 const DATASTORE_KEY = "kittycord-customcolors";
-const LEGACY_STORE_KEY = "CustomUserColors_colors";
 
 let colors: Record<string, string> = {};
 let active = false;
-const cleanups: (() => void)[] = [];
 
-function normalizeHex(raw: string): string | null {
-    const cleaned = raw.trim().replace(/^#/, "").toLowerCase();
-    if (/^[0-9a-f]{6}$/.test(cleaned)) return cleaned;
-    if (/^[0-9a-f]{3}$/.test(cleaned)) {
-        return cleaned.split("").map(c => c + c).join("");
-    }
-    return null;
-}
-
-function getCustomColorString(id: string | undefined, withHash = true): string | undefined {
-    if (!id) return undefined;
-    const raw = colors[id];
-    if (!raw) return undefined;
-    const hex = normalizeHex(raw);
-    if (!hex) return undefined;
-    return withHash ? `#${hex}` : hex;
-}
-
-function persistColors(): void {
-    void DataStore.set(DATASTORE_KEY, colors);
-}
-
-const DEFAULT_PICKER_HEX = "05afff";
-
-function editColor(id: string, name: string): void {
-    const current = getCustomColorString(id, true);
-    const raw = (readClipboard?.() ?? "").trim();
-    const hex = normalizeHex(raw);
-    if (!hex && !current) {
-        confirmAction({
-            title: `Custom Color — ${name}`,
-            body: `No #RRGGBB hex color found in clipboard.\nApply default color #${DEFAULT_PICKER_HEX}, or copy a #RRGGBB color first and click Set Color again.`,
-            confirmText: `Save #${DEFAULT_PICKER_HEX}`,
-            onConfirm() {
-                colors[id] = DEFAULT_PICKER_HEX;
-                persistColors();
-                showToast?.(`Set custom color for ${name} to #${DEFAULT_PICKER_HEX}`);
-            },
-        });
-        return;
-    }
-    confirmAction({
-        title: `Custom Color — ${name}`,
-        body: hex ? `Set the color to #${hex}?` : `Clear the current color (${current})?`,
-        confirmText: hex ? "Save" : "Delete Entry",
-        onConfirm() {
-            if (hex) colors[id] = hex;
-            else delete colors[id];
-            persistColors();
-            showToast?.(hex ? `Set custom color for ${name} to #${hex}` : `Cleared custom color for ${name}`);
+function openSetColorModal(id: string): void {
+    let color = colors[id] && /^[0-9a-f]{6}$/i.test(colors[id]) ? colors[id] : "05afff";
+    const render = (): Equicord.UiNode => ({
+        type: "stack",
+        gap: 8,
+        children: [
+            { type: "heading", title: "Pick a Color" },
+            { type: "color", id: "cuc-color", value: `#${color}`, action: "set-color" },
+        ],
+    });
+    const modal = openModal({
+        title: "Custom Color",
+        size: "sm",
+        body: render(),
+        footer: [
+            { label: "Save", variant: "primary", action: "save" },
+            { label: "Delete Entry", variant: "critical-primary", action: "delete" },
+        ],
+        onAction(action, value) {
+            if (action === "set-color" && typeof value === "string") {
+                const hex = value.trim().replace(/^#/, "").toLowerCase();
+                if (/^[0-9a-f]{6}$/.test(hex)) color = hex;
+                modal.update({ body: render() });
+                return;
+            }
+            if (action === "save") colors[id] = color;
+            else if (action === "delete") delete colors[id];
+            else return;
+            void DataStore.set(DATASTORE_KEY, colors);
+            modal.close();
         },
     });
 }
@@ -87,71 +61,25 @@ definePlugin({
     description: "Lets you add a custom color to any user, anywhere! Highly recommend to use with typingTweaks and roleColorEverywhere",
     tags: ["Appearance", "Customisation", "Chat"],
     authors: [EquicordDevs.mochienya],
+    contextMenus: {
+        "user-context": (children, { userId }) => {
+            if (!userId) return;
+            children.push([{ id: "set-color", label: "Set Color", onClick: () => openSetColorModal(userId) }]);
+        },
+        "gdm-context": (children, { channelId }) => {
+            if (!channelId) return;
+            children.push([{ id: "set-color", label: "Set Color", onClick: () => openSetColorModal(channelId) }]);
+        },
+    },
     settings,
 
     async start() {
         active = true;
         const saved = await DataStore.get<Record<string, string>>(DATASTORE_KEY);
-        if (!active) return;
-
-        if (saved && typeof saved === "object" && Object.keys(saved).length > 0) {
-            colors = {};
-            for (const [k, v] of Object.entries(saved)) {
-                if (typeof v === "string") {
-                    const hex = normalizeHex(v);
-                    if (hex) colors[k] = hex;
-                }
-            }
-        } else {
-            const legacy = await DataStore.get<Record<string, string>>(LEGACY_STORE_KEY);
-            if (!active) return;
-            colors = {};
-            if (legacy && typeof legacy === "object") {
-                for (const [k, v] of Object.entries(legacy)) {
-                    if (typeof v === "string") {
-                        const hex = normalizeHex(v);
-                        if (hex) colors[k] = hex;
-                    }
-                }
-                if (Object.keys(colors).length > 0) persistColors();
-            }
-        }
-
-        while (cleanups.length) cleanups.pop()?.();
-        cleanups.push(
-            addContextMenuItem("user-context", {
-                icon: "icons/EyeDropper.svg",
-                id: "set-color",
-                label: "Set Color",
-                requires: "user",
-                onClick(event) {
-                    const id = event.userId;
-                    if (!id) return;
-                    const user = UserStore.getUser(id);
-                    editColor(id, user?.global_name || user?.username || id);
-                },
-            }),
-            addContextMenuItem("channel-context", {
-                icon: "icons/EyeDropper.svg",
-                id: "vc-custom-group-dm-color",
-                label: "Set Group DM Color",
-                render: ({ channelId }) => channelId && Number(ChannelStore.getChannel(channelId)?.type) === 3 ? {} : null,
-                onClick(event) {
-                    const id = event.channelId;
-                    if (!id) return;
-                    const channel = ChannelStore.getChannel(id);
-                    if (Number(channel?.type) === 3) {
-                        editColor(id, channel?.name || "Group DM");
-                    } else {
-                        showToast?.("CustomUserColors: right-click a Group DM or user to set a custom color.", "info");
-                    }
-                },
-            }),
-        );
+        if (active) colors = saved || {};
     },
 
     stop() {
         active = false;
-        while (cleanups.length) cleanups.pop()?.();
     },
 });

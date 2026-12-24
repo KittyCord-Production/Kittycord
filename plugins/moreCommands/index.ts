@@ -1,8 +1,7 @@
-import { sendBotMessage } from "@api/Commands";
+import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, OptionalMessageOption, RequiredMessageOption, sendBotMessage } from "@api/Commands";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
-import { ChannelStore, UserStore } from "@api/Stores";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
+import { DraftType, UploadAttachmentStore, UploadManager, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { getDebugInfo } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -62,7 +61,7 @@ const uwuReplacements: [string, string][] = [
 
 const kaomoji: Record<string, string> = {
     lenny: "( ͡° ͜ʖ ͡°)",
-    dissatisfaction: "＞﹏＜",
+    dissatisfaction: " ＞﹏＜",
     smug: "ಠ_ಠ",
     happy: "ヽ(´▽`)/",
     crying: "ಥ_ಥ",
@@ -75,7 +74,7 @@ const kaomoji: Record<string, string> = {
     laughing: "o(≧▽≦)o",
     giving: "(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧",
     peace: "✌(◕‿-)✌",
-    ending1: "Ꮺ ָ࣪ ۰ ͙⊹",
+    ending1: "Ꮺ ָ࣪ ۰ ͙⊹",
     uwu: "(>⩊<)",
     comfy: "(─‿‿─)♡",
     lovehappy: "(*≧ω≦*)",
@@ -85,30 +84,12 @@ const kaomoji: Record<string, string> = {
     music: "(￣▽￣)/♫•¨•.¸¸♪",
     stars: ".𖥔 ݁ ˖๋ ࣭ ⭑",
     lovegiving: "⸜(｡˃ ᵕ ˂ )⸝♡",
-    shrug: "¯\\_(ツ)_/¯",
 };
 
 const RESTRICTED_GUILD_IDS = new Set(["1173279886065029291", "1015060230222131221"]);
-const FAVORITE_GIFS_KEY = "MoreCommands_seenGifs";
-const GIF_URL_RE = /https?:\/\/[^\s<>"]+(?:\.gif(?:\?[^\s<>"]*)?|tenor\.com\/view\/[^\s<>"]+|giphy\.com\/gifs\/[^\s<>"]+|media\.tenor\.com\/[^\s<>"]+)/gi;
+const PRIVACY_SETTINGS_HINT = "Check your [privacy settings](<https://support.discord.com/hc/en-us/articles/21864805694999-Data-Used-to-Improve-Discord>).";
 
-let selfId: string | null = null;
 let startedAt = Date.now();
-let running = false;
-const activeTimers = new Set<number>();
-
-function schedule(fn: () => void, ms: number): void {
-    const id = setTimeout(() => {
-        activeTimers.delete(id);
-        fn();
-    }, ms);
-    activeTimers.add(id);
-}
-
-function clearTimers(): void {
-    for (const id of activeTimers) clearTimeout(id);
-    activeTimers.clear();
-}
 
 function mock(input: string): string {
     let out = "";
@@ -191,43 +172,25 @@ function extractUrlsFromProto(base64: string): string[] {
     }
 }
 
-function recordSeenGifs(text: string): void {
-    const found = text.match(GIF_URL_RE);
-    if (!found?.length) return;
-    const saved = Storage.get<string[]>(FAVORITE_GIFS_KEY, []);
-    const merged = [...new Set([...found, ...(Array.isArray(saved) ? saved : [])])].slice(0, 100);
-    Storage.set(FAVORITE_GIFS_KEY, merged);
-}
-
-async function sendChannelText(channelId: string, content: string): Promise<void> {
-    if (!running) return;
-    await RestAPI.post({
-        url: `/channels/${channelId}/messages`,
-        body: { content },
-    });
-}
-
-const kaomojiCommands: Equicord.SlashCommand[] = Object.entries(kaomoji)
-    .filter(([name]) => name !== "shrug")
-    .map(([name, face]) => ({
+const kaomojiCommands: Equicord.SlashCommand[] = Object.entries(kaomoji).map(([name, face]) => ({
     name,
     description: name === "lenny" ? "Sends a lenny face" : face,
-    usage: `/${name} [message]`,
-    execute(ctx) {
-        const arg = ctx.rawArgs.trim();
-        return { content: arg ? `${arg} ${face}` : face };
-    },
+    options: [OptionalMessageOption],
+    execute: opts => ({
+        content: findOption(opts, "message", "") + " " + face,
+    }),
 }));
 
 const coreCommands: Equicord.SlashCommand[] = [
     {
         name: "systeminfo",
         description: "Shows system information",
-        usage: "/systeminfo",
-        execute() {
+        options: [],
+        execute: (opts, ctx) => {
             const dbg = getDebugInfo?.();
             if (!dbg) {
-                return { reply: "Failed to fetch system information" };
+                sendBotMessage(ctx.channel.id, { content: "Failed to fetch system information" });
+                return;
             }
             const info = [
                 `> **Platform**: ${dbg.os} (${dbg.arch})`,
@@ -241,426 +204,444 @@ const coreCommands: Equicord.SlashCommand[] = [
     {
         name: "getuptime",
         description: "Returns the system uptime",
-        usage: "/getuptime",
-        execute() {
-            const mins = Math.floor((Date.now() - startedAt) / 60000);
-            return { content: `> **System Uptime**: ${mins} minutes` };
+        execute: () => {
+            const uptime = (Date.now() - startedAt) / 1000;
+            return { content: `> **System Uptime**: ${Math.floor(uptime / 60)} minutes` };
         },
     },
     {
         name: "gettime",
         description: "Returns the current server time",
-        usage: "/gettime",
-        execute() {
-            return { content: `> **Current Time**: ${new Date().toLocaleString()}` };
+        execute: () => {
+            const currentTime = new Date().toLocaleString();
+            return { content: `> **Current Time**: ${currentTime}` };
         },
     },
     {
         name: "choose",
         description: "Randomly chooses from provided options",
-        usage: "/choose <option1, option2, ...>",
-        execute(ctx) {
-            const choices = ctx.rawArgs.split(",").map(c => c.trim()).filter(Boolean);
-            if (!choices.length) return { reply: "Usage: /choose <option1, option2, ...>" };
-            return { content: `I choose: ${choices[Math.floor(Math.random() * choices.length)]}` };
+        options: [
+            {
+                name: "choices",
+                description: "Comma-separated list of choices",
+                type: ApplicationCommandOptionType.STRING,
+                required: true,
+            },
+        ],
+        execute: opts => {
+            const choices = findOption(opts, "choices", "").split(",").map(c => c.trim());
+            const choice = choices[Math.floor(Math.random() * choices.length)];
+            return { content: `I choose: ${choice}` };
         },
     },
     {
         name: "rolldice",
         description: "Roll a die with the specified number of sides",
-        usage: "/rolldice [sides]",
-        execute(ctx) {
-            const sides = Math.max(2, parseInt(ctx.rawArgs.trim() || "6", 10) || 6);
-            return { content: `You rolled a ${Math.floor(Math.random() * sides) + 1}!` };
+        options: [RequiredMessageOption],
+        execute: opts => {
+            const sides = parseInt(findOption(opts, "message", "6"));
+            const roll = Math.floor(Math.random() * sides) + 1;
+            return { content: `You rolled a ${roll}!` };
         },
     },
     {
         name: "flipcoin",
         description: "Flips a coin and returns heads or tails",
-        usage: "/flipcoin",
-        execute() {
-            return { content: `The coin landed on: ${Math.random() < 0.5 ? "Heads" : "Tails"}` };
+        options: [],
+        execute: () => {
+            const flip = Math.random() < 0.5 ? "Heads" : "Tails";
+            return { content: `The coin landed on: ${flip}` };
         },
     },
     {
         name: "ask",
         description: "Ask a yes/no question and get an answer",
-        usage: "/ask <question>",
-        execute(ctx) {
-            const question = ctx.rawArgs.trim();
-            if (!question) return { reply: "Usage: /ask <question>" };
+        options: [RequiredMessageOption],
+        execute: opts => {
+            const question = findOption(opts, "message", "");
             const responses = ["Yes", "No", "Maybe", "Ask again later", "Definitely not", "It is certain"];
-            return { content: `${question} - ${responses[Math.floor(Math.random() * responses.length)]}` };
+            const response = responses[Math.floor(Math.random() * responses.length)];
+            return { content: `${question} - ${response}` };
         },
     },
     {
         name: "randomanimal",
-        description: "Get a random cat or dog picture",
-        usage: "/randomanimal <cat|dog>",
-        execute(ctx) {
-            const animal = (ctx.args[0] || "cat").toLowerCase();
-            const url = animal === "dog"
-                ? "https://api.thedogapi.com/v1/images/search"
-                : animal === "cat"
-                    ? "https://api.thecatapi.com/v1/images/search"
-                    : "";
-            if (!url) return { reply: "Usage: /randomanimal <cat|dog>" };
-            void fetch(url)
-                .then(async res => {
-                    if (!running) return;
-                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                    const data = await res.json<Array<{ url?: string }>>();
-                    const img = data?.[0]?.url;
-                    if (!img) throw new Error("Empty result");
-                    await sendChannelText(ctx.channelId, img);
-                })
-                .catch(() => {
-                    if (running) sendBotMessage(ctx.channelId, `Sorry, couldn't fetch a ${animal} picture right now 😿`);
-                });
-            return { cancel: true };
+        description: "Get a random cat picture",
+        options: [
+            {
+                name: "animal",
+                description: "pick your animal",
+                type: ApplicationCommandOptionType.STRING,
+                required: true,
+                choices: [
+                    { name: "cat", value: "cat", label: "cat" },
+                    { name: "dog", value: "dog", label: "dog" },
+                ],
+            },
+        ],
+        execute: async (opts, ctx) => {
+            const animal = findOption<string>(opts, "animal");
+            const url = animal === "dog" ? "https://api.thedogapi.com/v1/images/search" : "https://api.thecatapi.com/v1/images/search";
+            try {
+                const response = await fetch(url);
+                if (!response.ok) throw new Error(`Failed to fetch ${animal} image`);
+                const data = await response.json<Array<{ url: string; }>>();
+                return { content: data[0].url };
+            } catch {
+                sendBotMessage(ctx.channel.id, { content: "Sorry, couldn't fetch a cat picture right now 😿" });
+            }
         },
     },
     {
         name: "randomnumber",
         description: "Generates a random number between two values",
-        usage: "/randomnumber <min> <max>",
-        execute(ctx) {
-            const a = parseInt(ctx.args[0] ?? "", 10);
-            const b = parseInt(ctx.args[1] ?? "", 10);
-            const min = Number.isFinite(a) ? a : 0;
-            const max = Number.isFinite(b) ? b : 100;
-            const lo = Math.min(min, max);
-            const hi = Math.max(min, max);
-            return {
-                content: `Random number between ${lo} and ${hi}: ${Math.floor(Math.random() * (hi - lo + 1)) + lo}`,
-            };
+        options: [
+            {
+                name: "min",
+                description: "Minimum value",
+                type: ApplicationCommandOptionType.INTEGER,
+                required: true,
+            },
+            {
+                name: "max",
+                description: "Maximum value",
+                type: ApplicationCommandOptionType.INTEGER,
+                required: true,
+            },
+        ],
+        execute: opts => {
+            const min = parseInt(findOption(opts, "min", "0"));
+            const max = parseInt(findOption(opts, "max", "100"));
+            const number = Math.floor(Math.random() * (max - min + 1)) + min;
+            return { content: `Random number between ${min} and ${max}: ${number}` };
         },
     },
     {
         name: "transform",
         description: "Transform your text with the specified option",
-        usage: "/transform <toLowerCase|toUpperCase|toLocaleLowerCase|toLocaleUpperCase|same> [--repeat=N] [--reverse] [--normalize=NFC|NFD|NFKC|NFKD] <text>",
-        execute(ctx) {
-            const mode = ctx.args[0] ?? "";
-            const valid = ["toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "same"];
-            if (!valid.includes(mode)) {
-                return { reply: "Usage: /transform <toLowerCase|toUpperCase|toLocaleLowerCase|toLocaleUpperCase|same> [--repeat=N] [--reverse] [--normalize=NFC|NFD|NFKC|NFKD] <text>" };
+        options: [
+            {
+                name: "text",
+                description: "TEXT TO UPPERCASE",
+                type: ApplicationCommandOptionType.STRING,
+                required: true,
+            },
+            {
+                name: "transformation",
+                description: "transformation to apply to your text",
+                type: ApplicationCommandOptionType.STRING,
+                required: true,
+                choices: [
+                    { name: "toLowerCase", value: "toLowerCase", label: "toLowerCase" },
+                    { name: "toUpperCase", value: "toUpperCase", label: "toUpperCase" },
+                    { name: "toLocaleLowerCase", value: "toLocaleLowerCase", label: "toLocaleLowerCase" },
+                    { name: "toLocaleUpperCase", value: "toLocaleUpperCase", label: "toLocaleUpperCase" },
+                    { name: "stay the same", value: "same", label: "stay the same" },
+                ],
+            },
+            {
+                name: "repeat",
+                description: "how many times to repeat",
+                type: ApplicationCommandOptionType.INTEGER,
+                required: false,
+            },
+            {
+                name: "reverse",
+                description: "reverse your text",
+                type: ApplicationCommandOptionType.BOOLEAN,
+                required: false,
+            },
+            {
+                name: "normalize",
+                description: "which normailze option to use",
+                type: ApplicationCommandOptionType.STRING,
+                required: false,
+                choices: [
+                    { name: "NFC", value: "NFC", label: "NFC" },
+                    { name: "NFD", value: "NFD", label: "NFD" },
+                    { name: "NFKC", value: "NFKC", label: "NFKC" },
+                    { name: "NFKD", value: "NFKD", label: "NFKD" },
+                ],
+            },
+        ],
+        execute: opts => {
+            let text = findOption<string>(opts, "text", "");
+            const transform = findOption<string>(opts, "transformation");
+            const repeat = findOption<number>(opts, "repeat") ?? 1;
+            const normalize = findOption<string>(opts, "normalize");
+            const reverse = findOption<boolean>(opts, "reverse");
+
+            if (transform !== "same") {
+                text = (text as any)[transform!]?.call(text) ?? text;
             }
-            let repeat = 1;
-            let reverse = false;
-            let normalize: "NFC" | "NFD" | "NFKC" | "NFKD" | undefined;
-            const textParts: string[] = [];
-            for (const token of ctx.args.slice(1)) {
-                if (token.startsWith("--repeat=")) {
-                    const n = parseInt(token.slice(9), 10);
-                    if (Number.isFinite(n) && n >= 1) repeat = Math.min(n, 50);
-                } else if (token === "--reverse") {
-                    reverse = true;
-                } else if (token.startsWith("--normalize=")) {
-                    const form = token.slice(12).toUpperCase();
-                    if (form === "NFC" || form === "NFD" || form === "NFKC" || form === "NFKD") normalize = form;
-                } else {
-                    textParts.push(token);
-                }
-            }
-            let text = textParts.join(" ");
-            if (!text) return { reply: "Provide text to transform." };
-            if (mode !== "same") {
-                text = (text as any)[mode]?.call(text) ?? text;
-            }
+
             if (normalize) text = text.normalize(normalize);
             if (reverse) text = text.split("").reverse().join("");
+
             return { content: text.repeat(repeat) };
         },
     },
     {
         name: "wordcount",
         description: "Counts the number of words in a message",
-        usage: "/wordcount <message>",
-        execute(ctx) {
-            const trimmed = ctx.rawArgs.trim();
-            if (!trimmed) return { reply: "Usage: /wordcount <message>" };
-            const count = trimmed.split(/\s+/).filter(Boolean).length;
-            return { reply: `The message contains ${count} words.` };
+        options: [RequiredMessageOption],
+        inputType: ApplicationCommandInputType.BOT,
+        execute: (opts, ctx) => {
+            const message = findOption(opts, "message", "");
+            const wordCount = message.trim().split(/\s+/).length;
+            sendBotMessage(ctx.channel.id, { content: `The message contains ${wordCount} words.` });
         },
     },
     {
         name: "countdown",
         description: "Starts a countdown from a specified number",
-        usage: "/countdown <1-10>",
-        execute(ctx) {
-            const parsed = parseInt(ctx.args[0] || "5", 10);
-            const start = Math.min(parsed, 10);
-            if (!Number.isFinite(start) || start < 1) {
-                return { reply: "Please provide a valid number between 1 and 10!" };
+        options: [
+            {
+                name: "number",
+                description: "Number to countdown from (max 10)",
+                type: ApplicationCommandOptionType.INTEGER,
+                required: true,
+            },
+        ],
+        inputType: ApplicationCommandInputType.BOT,
+        execute: async (opts, ctx) => {
+            const number = Math.min(parseInt(findOption(opts, "number", "5")), 10);
+            if (isNaN(number) || number < 1) {
+                sendBotMessage(ctx.channel.id, { content: "Please provide a valid number between 1 and 10!" });
+                return;
             }
-            sendBotMessage(ctx.channelId, `Starting countdown from ${start}...`);
-            for (let i = start; i >= 0; i--) {
-                const step = start - i + 1;
-                const value = i;
-                schedule(() => {
-                    sendBotMessage(ctx.channelId, value === 0 ? "🎉 Go! 🎉" : `${value}...`);
-                }, step * 1000);
+            sendBotMessage(ctx.channel.id, { content: `Starting countdown from ${number}...` });
+            for (let i = number; i >= 0; i--) {
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                sendBotMessage(ctx.channel.id, { content: i === 0 ? "🎉 Go! 🎉" : `${i}...` });
             }
-            return { cancel: true };
         },
     },
     {
         name: "nekos",
         description: "Send Neko",
-        usage: "/nekos",
-        execute(ctx) {
-            void fetch("https://nekos.best/api/v2/neko")
-                .then(async res => {
-                    if (!running) return;
-                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                    const data = await res.json<{ results?: Array<{ url?: string }> }>();
-                    const url = data?.results?.[0]?.url;
-                    if (!url) throw new Error("Empty result");
-                    await sendChannelText(ctx.channelId, url);
-                })
-                .catch(() => {
-                    if (running) sendBotMessage(ctx.channelId, "Failed to fetch a neko image.");
-                });
-            return { cancel: true };
+        execute: async () => {
+            const res = await fetch("https://nekos.best/api/v2/neko");
+            const data = await res.json<{ results: Array<{ url?: string | null; }>; }>();
+            return { content: data.results[0].url ?? "" };
         },
     },
     {
         name: "anime-boys",
         description: "Send cute anime boys",
-        usage: "/anime-boys [cat]",
-        execute(ctx) {
-            const cat = ctx.args[0]?.toLowerCase() === "cat" || ctx.args[0]?.toLowerCase() === "true";
-            const sub = cat ? "animecatboys" : "cuteanimeboys";
-            void fetch(`https://www.reddit.com/r/${sub}/top.json?limit=100&t=all`)
-                .then(async res => {
-                    if (!running) return;
-                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                    const data = await res.json<{ data?: { children?: Array<{ data?: { url?: string } }> } }>();
-                    const children = data?.data?.children ?? [];
-                    if (!children.length) throw new Error("Empty result");
-                    const chosen = children[Math.floor(Math.random() * children.length)]?.data?.url;
-                    if (!chosen) throw new Error("No URL");
-                    await sendChannelText(ctx.channelId, chosen);
-                })
-                .catch(() => {
-                    if (running) sendBotMessage(ctx.channelId, "Failed to fetch image from Reddit.");
-                });
-            return { cancel: true };
+        options: [
+            {
+                name: "cat",
+                description: "If set, this will send exclusively cute anime cat boys",
+                type: ApplicationCommandOptionType.BOOLEAN,
+                required: false,
+            },
+        ],
+        execute: async opts => {
+            const sub = findOption<boolean>(opts, "cat") ? "animecatboys" : "cuteanimeboys";
+            const res = await fetch(`https://www.reddit.com/r/${sub}/top.json?limit=100&t=all`);
+            const { children } = (await res.json<{ data: { children: Array<{ data: { url?: string; }; }>; }; }>()).data;
+            return { content: children[Math.floor(Math.random() * children.length)].data.url ?? "" };
         },
     },
     {
         name: "ping",
         description: "Pings the bot to check if it's responding",
-        usage: "/ping",
-        execute() {
-            return { reply: "Pong!" };
+        options: [],
+        inputType: ApplicationCommandInputType.BOT,
+        execute: (opts, ctx) => {
+            sendBotMessage(ctx.channel.id, { content: "Pong!" });
         },
     },
     {
         name: "echo",
         description: "Sends a message as Clyde (locally)",
-        usage: "/echo [message]",
-        execute(ctx) {
-            return { reply: ctx.rawArgs.trim() || "(empty)" };
+        options: [OptionalMessageOption],
+        inputType: ApplicationCommandInputType.BOT,
+        execute: (opts, ctx) => {
+            sendBotMessage(ctx.channel.id, { content: findOption(opts, "message", "") });
         },
     },
     {
         name: "mock",
         description: "mOcK PeOpLe",
-        usage: "/mock <message>",
-        execute(ctx) {
-            const arg = ctx.rawArgs.trim();
-            if (!arg) return { reply: "Usage: /mock <message>" };
-            return { content: mock(arg) };
-        },
+        options: [RequiredMessageOption],
+        execute: opts => ({
+            content: mock(findOption(opts, "message", "")),
+        }),
     },
     {
+        inputType: ApplicationCommandInputType.BUILT_IN_TEXT,
         name: "slap",
         description: "Slap someone/something.",
-        usage: "/slap <victim>",
-        execute(ctx) {
-            const victim = ctx.rawArgs.trim();
-            if (!victim) return { reply: "Usage: /slap <victim>" };
-            const uid = selfId || (UserStore.getCurrentUser()?.id ? String(UserStore.getCurrentUser()!.id) : null);
-            const actor = uid ? `<@${uid}>` : "Someone";
-            return { content: `${actor} slaps ${victim} around a bit with a large trout` };
+        options: [{
+            name: "victim",
+            description: "Thing to slap",
+            required: true,
+            type: ApplicationCommandOptionType.STRING,
+        }],
+        execute: opts => {
+            const victim = findOption<string>(opts, "victim");
+            return { content: `<@${UserStore.getCurrentUser()?.id}> slaps ${victim} around a bit with a large trout` };
         },
     },
     {
         name: "freaky",
         description: "it's freaky.",
-        usage: "/freaky <message>",
-        execute(ctx) {
-            return { content: makeFreaky(ctx.rawArgs) };
+        inputType: ApplicationCommandInputType.BUILT_IN,
+        options: [{
+            name: "message",
+            description: "yoooo freaky",
+            type: ApplicationCommandOptionType.STRING,
+            required: true,
+        }],
+        execute: (opts, ctx) => {
+            void RestAPI.post({
+                url: `/channels/${ctx.channel.id}/messages`,
+                body: { content: makeFreaky(findOption(opts, "message", "")) },
+            });
         },
     },
     {
+        inputType: ApplicationCommandInputType.BUILT_IN_TEXT,
         name: "morse",
         description: "Translate to or from Morse code",
-        usage: "/morse <text>",
-        execute(ctx) {
-            const arg = ctx.rawArgs.trim();
-            if (!arg) return { reply: "Usage: /morse <text>" };
-            return { content: isMorse(arg) ? fromMorse(arg) : toMorse(arg) };
+        options: [
+            {
+                name: "text",
+                description: "Text to convert",
+                type: ApplicationCommandOptionType.STRING,
+                required: true,
+            },
+        ],
+        execute: opts => {
+            const input = findOption<string>(opts, "text", "");
+            return { content: isMorse(input) ? fromMorse(input) : toMorse(input) };
         },
     },
     {
         name: "uwuify",
         description: "uwuifies your messages",
-        usage: "/uwuify <message>",
-        execute(ctx) {
-            const arg = ctx.rawArgs.trim();
-            if (!arg) return { reply: "Usage: /uwuify <message>" };
-            return { content: uwuify(arg) };
-        },
+        options: [RequiredMessageOption],
+        execute: opts => ({
+            content: uwuify(findOption(opts, "message", "")),
+        }),
     },
     {
         name: "gifroulette",
         description: "Tempt fate and send a gif",
-        usage: "/gifroulette",
-        execute(ctx) {
-            const guildId = String(ChannelStore.getChannel(ctx.channelId)?.guild_id ?? "");
-            if (RESTRICTED_GUILD_IDS.has(guildId)) {
-                return { reply: "This command is restricted in this server." };
+        execute: async (opts, ctx) => {
+            if (RESTRICTED_GUILD_IDS.has(ctx.guild?.id ?? "")) {
+                sendBotMessage(ctx.channel.id, { content: "This command is restricted in this server." });
+                return;
             }
-            void RestAPI.get<{ settings?: string }>("/users/@me/settings-proto/2")
-                .then(async res => {
-                    if (!running) return;
-                    let gifs = typeof res?.body?.settings === "string" ? extractUrlsFromProto(res.body.settings) : [];
-                    if (!gifs.length) {
-                        const saved = Storage.get<string[]>(FAVORITE_GIFS_KEY, []);
-                        if (Array.isArray(saved)) gifs = saved;
-                    }
-                    if (!gifs.length) {
-                        sendBotMessage(ctx.channelId, "No favorite GIFs found.");
-                        return;
-                    }
-                    const chosen = gifs[Math.floor(Math.random() * gifs.length)];
-                    await sendChannelText(ctx.channelId, chosen);
-                })
-                .catch(() => {
-                    if (!running) return;
-                    const saved = Storage.get<string[]>(FAVORITE_GIFS_KEY, []);
-                    if (Array.isArray(saved) && saved.length) {
-                        const chosen = saved[Math.floor(Math.random() * saved.length)];
-                        void sendChannelText(ctx.channelId, chosen).catch(() => {});
-                    } else {
-                        sendBotMessage(ctx.channelId, "No favorite GIFs found.");
-                    }
-                });
-            return { cancel: true };
+            const res = await RestAPI.get<{ settings?: string; }>({ url: "/users/@me/settings-proto/2" });
+            const gifs = typeof res.body?.settings === "string" ? extractUrlsFromProto(res.body.settings) : [];
+            if (!gifs.length) return;
+            return { content: gifs[Math.floor(Math.random() * gifs.length)] };
         },
     },
     {
+        inputType: ApplicationCommandInputType.BUILT_IN,
         name: "friendcloud",
         description: "Display user you most interact with in a cloud",
-        usage: "/friendcloud [count]",
-        execute(ctx) {
-            const count = ctx.args[0] !== undefined ? parseInt(ctx.args[0], 10) : 25;
-            if (!Number.isFinite(count) || count < 1) {
-                return { reply: "The count must be 1 or higher!" };
+        options: [
+            {
+                name: "count",
+                description: "Number of users to display",
+                type: ApplicationCommandOptionType.NUMBER,
+                required: false,
+            },
+        ],
+        execute: async (opts, ctx) => {
+            const count = findOption(opts, "count", 25);
+            if (!count) {
+                sendBotMessage(ctx.channel.id, { content: "The count must be 1 or higher!" });
+                return;
             }
-            void RestAPI.get<{ user_affinities?: any[]; affinities?: any[] }>("/users/@me/affinities/users")
-                .then(res => {
-                    if (!running) return;
-                    const affinities = Array.isArray(res?.body?.user_affinities)
-                        ? res.body.user_affinities
-                        : Array.isArray(res?.body?.affinities)
-                            ? res.body.affinities
-                            : Array.isArray(res?.body)
-                                ? res.body
-                                : [];
-                    if (!affinities.length) {
-                        sendBotMessage(
-                            ctx.channelId,
-                            "No affinities found. Check your privacy settings (https://support.discord.com/hc/en-us/articles/21864805694999-Data-Used-to-Improve-Discord).",
-                        );
-                        return;
-                    }
-                    const ranked = affinities
-                        .map((e: any) => {
-                            const uid = String(e.user_id ?? e.otherUserId ?? "");
-                            const u = uid ? UserStore.getUser(uid) : undefined;
-                            const label = u?.global_name || u?.globalName || u?.username || (uid ? `<@${uid}>` : "");
-                            return {
-                                uid,
-                                label,
-                                affinity: typeof e.affinity === "number" ? Math.round(e.affinity * 100) / 100 : calculateAffinityScore(e),
-                            };
-                        })
-                        .filter(x => x.uid)
-                        .sort((a, b) => b.affinity - a.affinity)
-                        .slice(0, count);
-                    if (!ranked.length) {
-                        sendBotMessage(
-                            ctx.channelId,
-                            "No valid users found in affinities. Check your privacy settings.",
-                        );
-                        return;
-                    }
-                    const lines = ranked.map((u, idx) => `${idx + 1}. ${u.label} (${u.affinity})`);
-                    sendBotMessage(ctx.channelId, `Top ${ranked.length} interacted users:\n${lines.join("\n")}`);
-                })
-                .catch(() => {
-                    if (running) sendBotMessage(ctx.channelId, "Failed to fetch user affinities.");
-                });
-            return { cancel: true };
+            try {
+                const res = await RestAPI.get<{ user_affinities?: any[]; }>({ url: "/users/@me/affinities/users" });
+                const affinities = res.body?.user_affinities ?? [];
+                if (!affinities.length) {
+                    sendBotMessage(ctx.channel.id, { content: `No affinities found. ${PRIVACY_SETTINGS_HINT}` });
+                    return;
+                }
+                const users = affinities
+                    .map((e: any) => ({ member: UserStore.getUser(String(e.user_id ?? e.otherUserId)), affinity: calculateAffinityScore(e) }))
+                    .filter(x => x.member?.id)
+                    .sort((a, b) => b.affinity - a.affinity)
+                    .slice(0, count);
+                if (!users.length) {
+                    sendBotMessage(ctx.channel.id, { content: `No valid users found in affinities. ${PRIVACY_SETTINGS_HINT}` });
+                    return;
+                }
+                const lines = users.map((u, idx) => `${idx + 1}. ${u.member!.global_name || u.member!.username} (${u.affinity})`);
+                sendBotMessage(ctx.channel.id, { content: `Top ${users.length} interacted users:\n${lines.join("\n")}` });
+            } catch (e: unknown) {
+                if (e instanceof Error) sendBotMessage(ctx.channel.id, { content: e.message });
+            }
         },
     },
     {
+        inputType: ApplicationCommandInputType.BUILT_IN,
         name: "imgtogif",
         description: "Allows you to turn an image to a gif",
-        usage: "/imgtogif <image_url> [width] [height]",
-        execute(ctx) {
-            const url = ctx.args[0]?.trim();
-            if (!url) return { reply: "No Image specified! Usage: /imgtogif <image_url> [width] [height]" };
-            return { reply: "Image-to-GIF canvas encoding is not available in Phoenix native runtime." };
+        options: [
+            {
+                name: "image",
+                description: "Image attachment to use",
+                type: ApplicationCommandOptionType.ATTACHMENT,
+            },
+            {
+                name: "width",
+                description: "Width of the gif",
+                type: ApplicationCommandOptionType.INTEGER,
+            },
+            {
+                name: "height",
+                description: "Height of the gif",
+                type: ApplicationCommandOptionType.INTEGER,
+            },
+        ],
+        execute: (opts, ctx) => {
+            const image = UploadAttachmentStore.getUpload(ctx.channel.id, "image", DraftType.SlashCommand);
+            UploadManager.clearAll(ctx.channel.id, DraftType.SlashCommand);
+            if (!image) {
+                sendBotMessage(ctx.channel.id, { content: "No Image specified!" });
+                return;
+            }
+            if (!image.isImage) {
+                sendBotMessage(ctx.channel.id, { content: "Upload is not an image" });
+                return;
+            }
+            sendBotMessage(ctx.channel.id, { content: "Image-to-GIF canvas encoding is not available in Phoenix native runtime." });
         },
     },
 ];
 
+migratePluginSettings("MoreCommands", "FriendCloud", "GifRoulette", "ImgToGif", "MoreKaomoji");
+
 definePlugin({
     name: "MoreCommands",
     description: "Adds various fun and useful commands",
-    authors: [Devs.Arjix, Devs.amy, Devs.Samu, EquicordDevs.zyqunix, EquicordDevs.ShadyGoat, Devs.thororen, Devs.Korbo, Devs.nyx, Devs.Samwich, EquicordDevs.Fafa, Devs.JacobTm, EquicordDevs.voidbbg],
     tags: ["Commands", "Fun", "Shortcuts"],
+    authors: [Devs.Arjix, Devs.amy, Devs.Samu, EquicordDevs.zyqunix, EquicordDevs.ShadyGoat, Devs.thororen, Devs.Korbo, Devs.nyx, Devs.Samwich, EquicordDevs.Fafa, Devs.JacobTm, EquicordDevs.voidbbg],
     settings,
     commands: [...coreCommands, ...kaomojiCommands],
 
     start() {
-        running = true;
         startedAt = Date.now();
-        const me = UserStore.getCurrentUser();
-        selfId = typeof me?.id === "string" ? me.id : null;
-    },
-
-    stop() {
-        running = false;
-        clearTimers();
-        selfId = null;
-    },
-
-    gateway: {
-        READY(data: { user?: { id?: string } }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
-        },
-        MESSAGE_CREATE(data: { author?: { id?: string }; content?: string }) {
-            if (typeof data?.content === "string" && selfId && data.author?.id === selfId) {
-                recordSeenGifs(data.content);
-            }
-        },
     },
 
     onBeforeMessageSend(_channelId, message) {
         if (message.content.trim().startsWith("/")) return;
-        if (settings.store.uwuEveryMessage && message.content?.trim()) {
+        if (settings.store.uwuEveryMessage) {
             message.content = uwuify(message.content);
         }
     },
 
     onBeforeMessageEdit(_channelId, _messageId, message) {
-        if (settings.store.uwuEveryMessage && message.content) {
+        if (settings.store.uwuEveryMessage) {
             message.content = uwuify(message.content);
         }
     },

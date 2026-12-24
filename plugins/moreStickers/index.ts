@@ -1,61 +1,58 @@
-import { pickJson, saveJson } from "@api/Files";
+import * as DataStore from "@api/DataStore";
+import { pickFiles, saveJson } from "@api/Files";
 import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
+import { openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
-type PackKind = "sticker" | "emoji";
-
-type Pack = {
+type Sticker = {
     id: string;
-    kind?: PackKind;
-    name: string;
-    author?: string;
-    stickers: string[];
+    image: string;
+    title: string;
+    stickerPackId: string;
+    filename?: string;
+    isAnimated?: boolean;
 };
 
-type RecentSticker = {
-    packId: string;
-    packName: string;
-    index: number;
-    url: string;
+type StickerPackMeta = {
+    id: string;
+    title: string;
+    author?: { name: string; url?: string; };
+    logo: Sticker;
+    dynamic?: { version?: string; refreshUrl: string; authHeaders?: Record<string, string>; };
 };
 
-const packsKey = "lineStickerPacks";
-const recentKey = "MoreStickers:RecentStickers";
-let packInput = "";
-let htmlInput = "";
-let selectedPack = "";
-let busy = false;
-let running = false;
+type StickerPack = StickerPackMeta & { stickers: Sticker[]; };
 
-function packs(): Pack[] {
-    const raw = Storage.get<Pack[]>(packsKey, []);
-    return Array.isArray(raw) ? raw : [];
-}
+type LineSticker = {
+    id: string;
+    animationUrl?: string;
+    staticUrl: string;
+    stickerPackId: string;
+};
 
-function recentStickers(): RecentSticker[] {
-    const raw = Storage.get<RecentSticker[]>(recentKey, []);
-    return Array.isArray(raw) ? raw : [];
-}
+type LineStickerPack = {
+    title: string;
+    author: { name: string; url: string; };
+    id: string;
+    mainImage: LineSticker;
+    stickers: LineSticker[];
+};
 
-function removeRecentByPack(packId: string): void {
-    Storage.set(recentKey, recentStickers().filter(r => r.packId !== packId));
-}
+type LineKind = "sticker" | "emoji";
 
-function parsePackSource(value: string): { id: string; kind: PackKind } | null {
-    const trimmed = value.trim();
-    const stickerUrl = /^https:\/\/store\.line\.me\/stickershop\/product\/([a-z0-9]+)(?:\/[^?#]*)?(?:[?#].*)?$/i.exec(trimmed);
-    if (stickerUrl) return { id: stickerUrl[1], kind: "sticker" };
+const PACKS_KEY = "MoreStickers:Packs";
+const PACKS_KEY_OLD = "Vencord-MoreStickers-Packs";
+const RECENT_STICKERS_KEY = "MoreStickers:RecentStickers";
+const RECENT_STICKERS_KEY_OLD = "Vencord-MoreStickers-RecentStickers";
+const lineUrlRe = /^https:\/\/store\.line\.me\/(sticker|emoji)shop\/product\/([a-z0-9]+)\/.*$/;
+const tabs = ["Add from URL", "Add from HTML", "Add from File", "Misc"];
 
-    const emojiUrl = /^https:\/\/store\.line\.me\/emojishop\/product\/([a-z0-9]+)(?:\/[^?#]*)?(?:[?#].*)?$/i.exec(trimmed);
-    if (emojiUrl) return { id: emojiUrl[1], kind: "emoji" };
-
-    if (/^\d{1,18}$/.test(trimmed)) return { id: trimmed, kind: "sticker" };
-    if (/^[a-f0-9]{16,32}$/i.test(trimmed)) return { id: trimmed, kind: "emoji" };
-    return null;
-}
+let tab = tabs[0];
+let addStickerUrl = "";
+let addStickerHtml = "";
+let stickerPackMetas: StickerPackMeta[] = [];
+let isV1 = false;
 
 function decodeHtml(text: string): string {
     return text.replace(/&(?:quot|amp|lt|gt|apos|#39|#34);/g, token => ({
@@ -69,178 +66,85 @@ function decodeHtml(text: string): string {
     })[token] ?? token);
 }
 
-function extractLineAssets(html: string, kind: PackKind): { name: string; author?: string; stickers: string[] } {
-    const titleRe = kind === "emoji"
-        ? /data-test=["']emoji-name-title["'][^>]*>([^<]+)/
-        : /data-test=["']sticker-name-title["'][^>]*>([^<]+)/;
-    const authorRe = kind === "emoji"
-        ? /data-test=["']emoji-author["'][^>]*>([^<]+)/
-        : /data-test=["']sticker-author["'][^>]*>([^<]+)/;
-
-    const name = decodeHtml(titleRe.exec(html)?.[1]?.trim() || "");
-    const author = decodeHtml(authorRe.exec(html)?.[1]?.trim() || "") || undefined;
-    const assets = new Set<string>();
-
-    for (const tag of html.matchAll(/<li\b[^>]+>/g)) {
-        const raw = tag[0];
-        const isItem = kind === "emoji"
-            ? raw.includes("FnStickerPreviewItem") || /data-test=["']emoji-item["']/.test(raw)
-            : /data-test=["']sticker-item["']/.test(raw) || raw.includes("FnStickerPreviewItem");
-        if (!isItem) continue;
-        const data = /\bdata-preview=(["'])(.*?)\1/.exec(raw)?.[2];
-        if (!data) continue;
-        try {
-            const item = JSON.parse(decodeHtml(data));
-            for (const candidate of [item.animationUrl, item.staticUrl, item.fallbackStaticUrl]) {
-                if (typeof candidate === "string" && /^https:\/\/stickershop\.line-scdn\.net\//.test(candidate)) {
-                    assets.add(candidate);
-                    break;
-                }
-            }
-        } catch {
-            // Skip malformed preview entries without failing the entire pack.
-        }
-    }
-
-    return { name, author, stickers: [...assets] };
+function preview(tag: string | undefined): any {
+    return JSON.parse(decodeHtml(/\bdata-preview=(["'])(.*?)\1/.exec(tag ?? "")?.[2] ?? "null"));
 }
 
-async function install(value: string): Promise<void> {
-    if (busy) return;
-    const parsed = parsePackSource(value);
-    if (!parsed) {
-        showToast?.("Enter a LINE sticker/emoji pack ID or store.line.me URL.", "warning");
-        return;
-    }
-    busy = true;
-    try {
-        const shop = parsed.kind === "emoji" ? "emojishop" : "stickershop";
-        const reply = await fetch(`https://store.line.me/${shop}/product/${parsed.id}/en`);
-        if (!running) return;
-        if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
-        const html = await reply.text();
-        if (!running) return;
-        const extracted = extractLineAssets(html, parsed.kind);
-        if (!extracted.stickers.length) throw new Error("No eligible stickers found");
+function parseHtml(html: string, kind: LineKind): LineStickerPack {
+    const tags = [...html.matchAll(/<[a-z][^>]*>/gi)].map(m => m[0]);
+    const mainImage = preview(tags.find(t => /\bref=["']?mainImage\b/.test(t))) as LineSticker;
+    const { id } = mainImage;
 
-        const packName = extracted.name || `LINE ${parsed.kind} pack ${parsed.id}`;
-        const nextPack: Pack = {
-            id: parsed.id,
-            kind: parsed.kind,
-            name: packName,
-            author: extracted.author,
-            stickers: extracted.stickers,
-        };
-        Storage.set(packsKey, [...packs().filter(p => p.id !== parsed.id), nextPack]);
-        selectedPack = parsed.id;
-        packInput = "";
-        showToast?.(`Installed ${packName} (${extracted.stickers.length} stickers).`, "success");
-    } catch {
-        if (running) showToast?.("Could not load this LINE sticker pack.", "warning");
-    } finally {
-        busy = false;
-    }
-}
+    const itemRe = kind === "emoji" ? /\bclass=["'][^"']*\bFnStickerPreviewItem\b/ : /\bdata-test=["']sticker-item["']/;
+    const stickers = tags
+        .filter(t => itemRe.test(t))
+        .map(preview)
+        .filter(x => x !== null)
+        .map(x => ({ ...x, stickerPackId: id })) as LineSticker[];
 
-function installFromHtml(rawHtml: string): void {
-    const trimmed = rawHtml.trim();
-    if (!trimmed) {
-        showToast?.("Paste LINE sticker/emoji page HTML first.", "warning");
-        return;
-    }
-    const kind: PackKind = trimmed.includes('data-test="emoji-name-title"') || trimmed.includes("data-test='emoji-name-title'")
-        ? "emoji"
-        : "sticker";
-    const extracted = extractLineAssets(trimmed, kind);
-    if (!extracted.stickers.length) {
-        showToast?.("No LINE stickers found in pasted HTML.", "warning");
-        return;
-    }
-    const idMatch = /\/product\/([a-z0-9]+)/i.exec(trimmed);
-    const id = idMatch?.[1] || `html-${Date.now()}`;
-    const packName = extracted.name || `LINE ${kind} pack ${id}`;
-    const nextPack: Pack = {
+    const title = new RegExp(`data-test=["']?${kind}-name-title["']?[^>]*>([^<]*)`).exec(html);
+    const author = new RegExp(`<[^>]*data-test=["']?${kind}-author["']?[^>]*>([^<]*)`).exec(html);
+    return {
+        title: title ? decodeHtml(title[1]) : "null",
+        author: {
+            name: author ? decodeHtml(author[1]) : "null",
+            url: "https://store.line.me/" + (author ? decodeHtml(/\bhref=(["'])(.*?)\1/.exec(author[0])?.[2] ?? "null") : "null"),
+        },
         id,
-        kind,
-        name: packName,
-        author: extracted.author,
-        stickers: extracted.stickers,
+        mainImage,
+        stickers,
     };
-    Storage.set(packsKey, [...packs().filter(p => p.id !== id), nextPack]);
-    selectedPack = id;
-    htmlInput = "";
-    showToast?.(`Installed ${packName} (${extracted.stickers.length} stickers) from HTML.`, "success");
 }
 
-function normalizeImportedPack(raw: any): Pack | null {
-    if (!raw || typeof raw !== "object") return null;
-    const rawId = String(raw.id ?? "").replace(/^MoreStickers:Line:(?:Emoji-)?Pack:/i, "").trim();
-    const name = String(raw.name ?? raw.title ?? rawId).trim();
-    const author = typeof raw.author === "string"
-        ? raw.author
-        : typeof raw.author?.name === "string"
-            ? raw.author.name
-            : undefined;
-    const list: string[] = [];
-    if (Array.isArray(raw.stickers)) {
-        for (const item of raw.stickers) {
-            if (typeof item === "string" && item.startsWith("https://")) {
-                list.push(item);
-            } else if (item && typeof item.image === "string" && item.image.startsWith("https://")) {
-                list.push(item.image);
-            }
-        }
-    }
-    if (!rawId || !list.length) return null;
-    const kind: PackKind = raw.kind === "emoji" || String(raw.id ?? "").includes("Emoji-Pack") ? "emoji" : "sticker";
-    return { id: rawId, kind, name: name || rawId, author, stickers: [...new Set(list)] };
+function convert(sp: LineStickerPack, kind: LineKind): StickerPack {
+    const packId = (id: string) => (kind === "emoji" ? "MoreStickers:Line:Emoji-Pack:" : "MoreStickers:Line:Pack:") + id;
+    const convertSticker = (s: LineSticker): Sticker => ({
+        id: (kind === "emoji" ? "MoreStickers:Line-Emoji:" : "MoreStickers:Line:Sticker:") + s.stickerPackId + ":" + s.id,
+        image: s.animationUrl || s.staticUrl,
+        title: s.id,
+        stickerPackId: packId(s.stickerPackId),
+        isAnimated: !!s.animationUrl,
+    });
+    return {
+        id: packId(sp.id),
+        title: sp.title,
+        author: sp.author,
+        logo: convertSticker(sp.mainImage),
+        stickers: sp.stickers.map(convertSticker),
+    };
 }
 
-async function importPacksFromFile(): Promise<void> {
-    try {
-        const text = await pickJson();
-        if (!text || !running) return;
-        const parsed = JSON.parse(text);
-        const list = Array.isArray(parsed) ? parsed : [parsed];
-        const imported = list.map(normalizeImportedPack).filter((p): p is Pack => p !== null);
-        if (!imported.length) {
-            showToast?.("No valid sticker packs found in JSON file.", "warning");
-            return;
-        }
-        const byId = new Map(packs().map(p => [p.id, p]));
-        for (const p of imported) byId.set(p.id, p);
-        Storage.set(packsKey, [...byId.values()]);
-        selectedPack = imported[imported.length - 1].id;
-        showToast?.(`Imported ${imported.length} sticker pack(s).`, "success");
-    } catch {
-        showToast?.("Failed to import sticker pack file.", "danger");
-    }
+async function saveStickerPack(sp: StickerPack, packsKey = PACKS_KEY): Promise<void> {
+    sp.title = sp.title === "null" ? sp.id.match(/\d+/)?.[0] ?? sp.id : sp.title;
+    const meta: StickerPackMeta = { id: sp.id, title: sp.title, author: sp.author, logo: sp.logo, dynamic: sp.dynamic };
+    await Promise.all([
+        DataStore.set(sp.id, sp),
+        DataStore.update<StickerPackMeta[]>(packsKey, packs => packs?.some(p => p.id === sp.id)
+            ? packs.map(p => p.id === sp.id ? meta : p)
+            : [...packs ?? [], meta]),
+    ]);
 }
 
-async function exportPacksToFile(): Promise<void> {
-    const installed = packs();
-    if (!installed.length) {
-        showToast?.("No sticker packs to export.", "warning");
-        return;
+async function deleteStickerPack(id: string, packsKey = PACKS_KEY): Promise<void> {
+    await Promise.all([
+        DataStore.del(id),
+        DataStore.update<Sticker[]>(RECENT_STICKERS_KEY, stickers => (stickers ?? []).filter(s => s.stickerPackId !== id)),
+        DataStore.update<StickerPackMeta[]>(packsKey, packs => (packs ?? []).filter(p => p.id !== id)),
+    ]);
+}
+
+async function refreshStickerPackMetas(): Promise<void> {
+    stickerPackMetas = await DataStore.get<StickerPackMeta[]>(PACKS_KEY) ?? [];
+    isV1 = stickerPackMetas.length === 0 && (await DataStore.get<StickerPackMeta[]>(PACKS_KEY_OLD) ?? []).length > 0;
+}
+
+function migrateSticker(oldSticker: Sticker): Sticker {
+    for (const [oldPrefix, newPrefix] of [["Vencord-MoreStickers-Line-Sticker", "MoreStickers:Line:Sticker:"], ["Vencord-MoreStickers-Line-Emoji", "MoreStickers:Line:Emoji:"]]) {
+        if (!oldSticker.id.startsWith(oldPrefix)) continue;
+        const [stickerPackId, stickerId] = oldSticker.id.replace(oldPrefix, "").split("-", 2);
+        return { ...oldSticker, id: newPrefix + stickerPackId + ":" + stickerId };
     }
-    const payload = installed.map(pack => ({
-        id: `MoreStickers:Line:${pack.kind === "emoji" ? "Emoji-Pack" : "Pack"}:${pack.id}`,
-        title: pack.name,
-        author: pack.author ? { name: pack.author } : undefined,
-        logo: { id: `${pack.id}:logo`, image: pack.stickers[0], title: pack.name, stickerPackId: pack.id },
-        stickers: pack.stickers.map((url, idx) => ({
-            id: `MoreStickers:Line:Sticker:${pack.id}:${idx + 1}`,
-            image: url,
-            title: String(idx + 1),
-            stickerPackId: pack.id,
-        })),
-    }));
-    try {
-        const saved = await saveJson("MoreStickers.stickerpacks.json", JSON.stringify(payload, null, 2));
-        if (saved) showToast?.(`Exported ${installed.length} sticker pack(s).`, "success");
-    } catch {
-        showToast?.("Failed to export sticker packs.", "danger");
-    }
+    return { ...oldSticker };
 }
 
 const settings = definePluginSettings({
@@ -253,118 +157,207 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Packs",
         render(): Equicord.UiNode {
-            const installed = packs();
-            const selected = installed.find(pack => pack.id === selectedPack) ?? installed[0];
+            const sections: Record<string, Equicord.UiNode[]> = {
+                "Add from URL": [
+                    { type: "heading", title: "Add Sticker Pack from URL" },
+                    { type: "text", text: "Currently LINE stickers/emojis supported only." },
+                    {
+                        type: "row",
+                        children: [
+                            { type: "text", text: "Get Telegram stickers with " },
+                            { type: "row", action: "open-converter", children: [{ type: "text", text: "MoreStickersConverter", color: "link" }] },
+                            { type: "text", text: "." },
+                        ],
+                    },
+                    { type: "input", id: "more-stickers-url", value: addStickerUrl, placeholder: "Sticker Pack URL", action: "url" },
+                    ...(addStickerUrl && !lineUrlRe.test(addStickerUrl) ? [{ type: "text", text: "Invalid URL", color: "danger" } as Equicord.UiNode] : []),
+                    { type: "button", id: "more-stickers-insert", label: "Insert", size: "small", action: "insert-url" },
+                ],
+                "Add from HTML": [
+                    { type: "heading", title: "Add Sticker Pack from HTML" },
+                    { type: "text", text: "When encountering errors while adding a sticker pack, you can try to add it using the HTML source code of the sticker pack page." },
+                    { type: "text", text: "This applies to stickers which are region locked / OS locked / etc." },
+                    { type: "text", text: "The region LINE recognized may vary from the region you are in due to the CORS proxy we're using." },
+                    { type: "input", id: "more-stickers-html", value: addStickerHtml, multiline: true, placeholder: "Paste HTML here", action: "html" },
+                    { type: "button", id: "more-stickers-insert-html", label: "Insert from HTML", size: "small", action: "insert-html" },
+                ],
+                "Add from File": [
+                    { type: "heading", title: "Add Sticker Pack from File" },
+                    { type: "button", id: "more-stickers-open-file", label: "Open Sticker Pack File", size: "small", action: "open-file" },
+                ],
+                "Misc": [
+                    { type: "heading", title: "Misc tools" },
+                    {
+                        type: "row",
+                        gap: 8,
+                        align: "center",
+                        children: [
+                            { type: "button", id: "more-stickers-export", label: "Export Sticker Packs", size: "small", action: "export" },
+                            ...(isV1 ? [{ type: "button", id: "more-stickers-migrate", label: "Migrate from v1", size: "small", action: "migrate" } as Equicord.UiNode] : []),
+                        ],
+                    },
+                ],
+            };
             return {
                 type: "stack",
                 gap: 8,
                 children: [
-                    {
-                        type: "input",
-                        id: "line-pack-input",
-                        value: packInput,
-                        placeholder: "LINE sticker/emoji store URL or pack ID",
-                        action: "input",
-                    },
+                    { type: "tabs", items: tabs.map(k => ({ id: k, label: k })), active: tab, action: "tab" },
+                    ...sections[tab],
+                    { type: "divider" },
+                    { type: "heading", title: "Stickers Management" },
                     {
                         type: "row",
                         gap: 8,
                         wrap: true,
-                        children: [
-                            {
-                                type: "button",
-                                id: "line-pack-install",
-                                label: busy ? "Importing..." : "Import from URL/ID",
-                                icon: "icons/Download.svg",
-                                variant: "primary",
-                                action: "install",
-                                disabled: busy,
-                            },
-                            {
-                                type: "button",
-                                id: "line-pack-import-file",
-                                label: "Import JSON File",
-                                icon: "icons/Upload.svg",
-                                variant: "secondary",
-                                action: "import-file",
-                            },
-                            {
-                                type: "button",
-                                id: "line-pack-export-file",
-                                label: "Export Packs",
-                                icon: "icons/File.svg",
-                                variant: "secondary",
-                                action: "export-file",
-                                disabled: installed.length === 0,
-                            },
-                        ],
+                        children: stickerPackMetas.map(meta => ({
+                            type: "stack",
+                            gap: 4,
+                            width: 96,
+                            children: [
+                                ...(meta.logo?.image ? [{ type: "image", src: meta.logo.image, width: 96, height: 96 } as Equicord.UiNode] : []),
+                                {
+                                    type: "row",
+                                    gap: 4,
+                                    align: "center",
+                                    children: [
+                                        { type: "text", text: meta.title, flexGrow: 1 },
+                                        { type: "button", id: `more-stickers-delete-${meta.id}`, label: "", tooltip: "Delete", icon: "icons/Trash.svg", color: "danger", size: "small", action: `delete:${meta.id}` },
+                                    ],
+                                },
+                            ],
+                        })),
                     },
-                    {
-                        type: "input",
-                        id: "line-pack-html",
-                        value: htmlInput,
-                        placeholder: "Or paste LINE store HTML (for region-locked packs)",
-                        action: "html-input",
-                    },
-                    {
-                        type: "button",
-                        id: "line-pack-install-html",
-                        label: "Import from HTML",
-                        icon: "icons/Download.svg",
-                        variant: "secondary",
-                        action: "install-html",
-                    },
-                    ...(selected
-                        ? [
-                            {
-                                type: "select",
-                                id: "line-pack-list",
-                                value: selected.id,
-                                action: "select",
-                                options: installed.map(pack => ({
-                                    label: `${pack.name} (${pack.stickers.length})`,
-                                    value: pack.id,
-                                })),
-                            },
-                            {
-                                type: "text",
-                                text: `${selected.stickers.length} stickers${selected.author ? ` by ${selected.author}` : ""}.`,
-                                color: "muted",
-                            },
-                            {
-                                type: "button",
-                                id: "line-pack-remove",
-                                label: "Remove selected pack",
-                                icon: "icons/Trash.svg",
-                                variant: "danger",
-                                action: `remove:${selected.id}`,
-                            },
-                        ] as Equicord.UiNode[]
-                        : [{
-                            type: "text",
-                            text: "No LINE sticker or emoji packs installed yet.",
-                            color: "muted",
-                        }] as Equicord.UiNode[]),
                 ],
             };
         },
-        onAction(action: string, value?: string) {
-            if (action === "input") packInput = value ?? "";
-            if (action === "html-input") htmlInput = value ?? "";
-            if (action === "install") void install(packInput);
-            if (action === "install-html") installFromHtml(htmlInput);
-            if (action === "import-file") void importPacksFromFile();
-            if (action === "export-file") void exportPacksToFile();
-            if (action === "select" && value) selectedPack = value;
-            if (action.startsWith("remove:")) {
-                const removeId = action.slice(7);
-                const remaining = packs().filter(pack => pack.id !== removeId);
-                Storage.set(packsKey, remaining);
-                removeRecentByPack(removeId);
-                if (selectedPack === removeId) {
-                    selectedPack = remaining[0]?.id ?? "";
+        async onAction(action: string, value?: string) {
+            if (action.startsWith("tab:")) tab = action.slice(4);
+            if (action === "url") addStickerUrl = value ?? "";
+            if (action === "html") addStickerHtml = value ?? "";
+            if (action === "open-converter") openExternal?.("https://github.com/lekoOwO/MoreStickersConverter");
+
+            if (action === "insert-url") {
+                const match = lineUrlRe.exec(addStickerUrl);
+                let errorMessage = "";
+                if (match) {
+                    try {
+                        const kind = match[1] as LineKind;
+                        const res = await fetch(`https://store.line.me/${kind}shop/product/${match[2]}/en`);
+                        await saveStickerPack(convert(parseHtml(await res.text(), kind), kind));
+                    } catch (e: any) {
+                        errorMessage = e.message;
+                    }
                 }
-                showToast?.("Removed LINE sticker pack.", "info");
+                addStickerUrl = "";
+                await refreshStickerPackMetas();
+                showToast?.(errorMessage || "Sticker Pack added", errorMessage ? "critical" : "success");
+            }
+
+            if (action === "insert-html") {
+                const kind: LineKind | null = addStickerHtml.includes('data-test="emoji-name-title"')
+                    ? "emoji"
+                    : addStickerHtml.includes('data-test="sticker-name-title"') ? "sticker" : null;
+                let errorMessage = "";
+                if (kind) {
+                    try {
+                        await saveStickerPack(convert(parseHtml(addStickerHtml, kind), kind));
+                    } catch (e: any) {
+                        errorMessage = e.message;
+                    }
+                }
+                addStickerHtml = "";
+                await refreshStickerPackMetas();
+                showToast?.(errorMessage || "Sticker Pack added", errorMessage ? "critical" : "success");
+            }
+
+            if (action === "open-file") {
+                try {
+                    const file = (await pickFiles({ accept: ".stickerpack,.stickerpacks,.json" }))?.[0];
+                    if (!file) return;
+                    const fileJson = JSON.parse(new TextDecoder().decode(file.bytes));
+                    for (const stickerPack of Array.isArray(fileJson) ? fileJson : [fileJson]) {
+                        await saveStickerPack(stickerPack);
+                    }
+                    showToast?.("Sticker Packs added", "success");
+                } catch (e: any) {
+                    showToast?.(e.message, "critical");
+                }
+                await refreshStickerPackMetas();
+            }
+
+            if (action === "export") {
+                const result: StickerPack[] = [];
+                for (const meta of await DataStore.get<StickerPackMeta[]>(PACKS_KEY) ?? []) {
+                    const sp = await DataStore.get<StickerPack>(meta.id);
+                    if (sp) result.push(sp);
+                }
+                if (await saveJson("MoreStickers.stickerpacks", JSON.stringify(result))) {
+                    showToast?.("Sticker Packs exported", "success");
+                }
+            }
+
+            if (action === "migrate") {
+                if ((await DataStore.get<StickerPackMeta[]>(PACKS_KEY) ?? []).length > 0) {
+                    showToast?.("New sticker packs already exist, migration not needed", "critical");
+                    return;
+                }
+
+                const oldPackMetas = await DataStore.get<StickerPackMeta[]>(PACKS_KEY_OLD) ?? [];
+                if (oldPackMetas.length === 0) {
+                    showToast?.("Old sticker packs not found, nothing to migrate", "critical");
+                    return;
+                }
+
+                for (const oldStickerPackMeta of oldPackMetas) {
+                    try {
+                        const oldStickerPack = await DataStore.get<StickerPack>(oldStickerPackMeta.id);
+                        if (!oldStickerPack) continue;
+                        const oldId = oldStickerPack.id;
+                        const newStickerPack: StickerPack = {
+                            ...oldStickerPack,
+                            id: oldId.startsWith("Vencord-MoreStickers-Line-Pack")
+                                ? "MoreStickers:Line:Pack:" + oldId.replace("Vencord-MoreStickers-Line-Pack-", "")
+                                : oldId.startsWith("Vencord-MoreStickers-Line-Emoji-Pack")
+                                    ? "MoreStickers:Line:Emoji:Pack:" + oldId.replace("Vencord-MoreStickers-Line-Emoji-Pack-", "")
+                                    : oldId,
+                            logo: migrateSticker(oldStickerPack.logo),
+                            stickers: oldStickerPack.stickers.map(migrateSticker),
+                        };
+
+                        try {
+                            await saveStickerPack(newStickerPack, PACKS_KEY);
+                            await deleteStickerPack(oldStickerPackMeta.id, PACKS_KEY_OLD);
+                        } catch {
+                            await deleteStickerPack(newStickerPack.id, PACKS_KEY);
+                        }
+                    } catch {
+                        showToast?.(`Migration failed: ${oldStickerPackMeta.title} (${oldStickerPackMeta.id})`, "critical");
+                    }
+                }
+
+                if ((await DataStore.get<StickerPackMeta[]>(PACKS_KEY_OLD) ?? []).length === 0) {
+                    await DataStore.del(PACKS_KEY_OLD);
+                }
+
+                const oldRecentStickers = await DataStore.get<Sticker[]>(RECENT_STICKERS_KEY_OLD) ?? [];
+                if (oldRecentStickers.length > 0) {
+                    await DataStore.set(RECENT_STICKERS_KEY, oldRecentStickers.map(migrateSticker));
+                    await DataStore.del(RECENT_STICKERS_KEY_OLD);
+                }
+
+                showToast?.("Sticker Pack Migration Complete", "success");
+                await refreshStickerPackMetas();
+            }
+
+            if (action.startsWith("delete:")) {
+                try {
+                    await deleteStickerPack(action.slice(7));
+                    showToast?.("Sticker Pack deleted", "success");
+                    await refreshStickerPackMetas();
+                } catch (e: any) {
+                    showToast?.(e.message, "critical");
+                }
             }
         },
     },
@@ -377,11 +370,7 @@ definePlugin({
     authors: [EquicordDevs.Leko, Devs.Arjix],
     settings,
 
-    start() {
-        running = true;
-    },
-
-    stop() {
-        running = false;
+    async start() {
+        await refreshStickerPackMetas();
     },
 });

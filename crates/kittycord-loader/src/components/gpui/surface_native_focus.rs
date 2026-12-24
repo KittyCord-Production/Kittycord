@@ -8,6 +8,7 @@ use crate::utils::image::Image;
 
 pub(super) struct Sites {
     pub(super) registration: usize,
+    pub(super) tree_offset: Option<usize>,
     pub(super) draw: usize,
     focus: usize,
     active: usize,
@@ -45,19 +46,19 @@ impl Sites {
 }
 
 pub(super) fn resolve(image: &Image, draw_roots: usize) -> Result<Sites, String> {
-    let mut registrations = BTreeMap::<usize, usize>::new();
+    let mut registrations = BTreeMap::<_, usize>::new();
     for owner in owners(image, "it has no element id") {
         let entry = if image.arm64 {
             arm_registration(image, owner)
         } else {
-            x64_registration(image, owner)
+            x64_registration(image, owner).map(|entry| (entry, None))
         };
         if let Some(entry) = entry {
             *registrations.entry(entry).or_default() += 1;
         }
     }
     let mut registrations = registrations.into_iter().filter(|&(_, hits)| hits >= 3);
-    let (registration, _) = registrations
+    let ((registration, tree_offset), _) = registrations
         .next()
         .filter(|_| registrations.next().is_none())
         .ok_or("GPUI focus registration is unavailable or ambiguous")?;
@@ -71,7 +72,7 @@ pub(super) fn resolve(image: &Image, draw_roots: usize) -> Result<Sites, String>
         let (focus, active) = if image.arm64 {
             let code = arm_function(image, draw)?;
             code.iter().any(|&(_, ins)| ins == Ins::Bl(draw_roots)).then_some(())?;
-            arm_focus_fields(&code)?
+            arm_focus_fields(code)?
         } else {
             let code = x64_function(image, draw)?;
             code.iter()
@@ -81,6 +82,7 @@ pub(super) fn resolve(image: &Image, draw_roots: usize) -> Result<Sites, String>
         };
         Some(Sites {
             registration,
+            tree_offset,
             draw,
             focus,
             active,
@@ -143,9 +145,48 @@ fn arm_function(image: &Image, entry: usize) -> Option<Vec<(usize, Ins)>> {
     locate::decode_arm64(image, start, end.checked_sub(start)?).ok()
 }
 
-fn arm_registration(image: &Image, owner: usize) -> Option<usize> {
-    let code = arm_function(image, owner)?;
-    code.get(..55.min(code.len()))?.windows(4).find_map(|ops| {
+fn arm_registration(image: &Image, owner: usize) -> Option<(usize, Option<usize>)> {
+    let body = arm_function(image, owner)?;
+    let code = body.get(..55.min(body.len()))?;
+    if let Some(split) = code.windows(5).find_map(|ops| {
+        let [
+            (_, Ins::Mov { rd: page, imm }),
+            (
+                _,
+                Ins::AddReg {
+                    rd: 0,
+                    rn: 19..=28,
+                    rm,
+                    sub: false,
+                    flags: false,
+                    extended: false,
+                },
+            ),
+            (_, Ins::MovReg { rd: 1, rm: first }),
+            (_, Ins::MovReg { rd: 2, rm: second }),
+            (_, Ins::Bl(entry)),
+        ] = *ops
+        else {
+            return None;
+        };
+        if page != rm || first == second || imm == 0 {
+            return None;
+        }
+        let native = arm_function(image, entry)?;
+        let key = native.iter().take(12).find_map(|&(_, op)| match op {
+            Ins::MovReg {
+                rd: key @ 19..=28,
+                rm: 1,
+            } => Some(key),
+            _ => None,
+        })?;
+        native.iter().take(24).any(|&(_, ins)| {
+            matches!(ins, Ins::StorePair { rt, rt2: 2, size: 4, mode: Addressing::Offset, simd: false, .. } if rt == key)
+        }).then_some((entry, Some(usize::try_from(imm).ok()?)))
+    }) {
+        return Some(split);
+    }
+    code.windows(4).find_map(|ops| {
         let [
             (
                 _,
@@ -157,10 +198,13 @@ fn arm_registration(image: &Image, owner: usize) -> Option<usize> {
                 },
             ),
             (_, Ins::MovReg { rd: 0, rm: 19..=28 }),
-            (_, Ins::MovReg { rd: 2, .. }),
-            (_, Ins::Bl(entry)),
+            ref call @ ..,
         ] = *ops
         else {
+            return None;
+        };
+        // Newer builds leave out the app argument, which the registration never reads.
+        let ([(_, Ins::MovReg { rd: 2, .. }), (_, Ins::Bl(entry))] | [(_, Ins::Bl(entry)), _]) = *call else {
             return None;
         };
         let native = arm_function(image, entry)?;
@@ -180,7 +224,7 @@ fn arm_registration(image: &Image, owner: usize) -> Option<usize> {
                     }
                 )
             })
-            .then_some(entry)
+            .then_some((entry, None))
     })
 }
 
@@ -231,7 +275,33 @@ fn x64_focus_fields(image: &Image, code: &[Instruction]) -> Option<(usize, usize
     shared_fields(&reads)
 }
 
-fn arm_focus_fields(code: &[(usize, Ins)]) -> Option<(usize, usize)> {
+fn arm_focus_fields(mut code: Vec<(usize, Ins)>) -> Option<(usize, usize)> {
+    for at in 0..code.len() {
+        if let Ins::LoadIndexed {
+            rt,
+            rn,
+            rm,
+            size,
+            simd: false,
+        } = code[at].1
+            && let Some(offset) = code[at.saturating_sub(2)..at]
+                .iter()
+                .rev()
+                .find_map(|&(_, ins)| match ins {
+                    Ins::Mov { rd, imm } if rd == rm => i64::try_from(imm).ok(),
+                    _ => None,
+                })
+        {
+            code[at].1 = Ins::Load {
+                rt,
+                rn,
+                offset,
+                size,
+                mode: Addressing::Offset,
+                simd: false,
+            };
+        }
+    }
     let reads: Vec<_> = code
         .windows(3)
         .enumerate()

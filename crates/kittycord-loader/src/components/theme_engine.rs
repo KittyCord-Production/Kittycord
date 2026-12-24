@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::api::{settings_model, styles};
@@ -105,6 +105,19 @@ static WRAPPER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SCOPES: AtomicUsize = AtomicUsize::new(0);
 static TOKEN_NAMES: OnceLock<Vec<String>> = OnceLock::new();
 static ROOT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static OVERLAY_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static OVERLAY_THEMED: AtomicBool = AtomicBool::new(false);
+// The roots of the windows that drew the overlay. An EntityId is never handed out twice.
+static OVERLAY_ROOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+const INDEPENDENT_ROOT: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(any(windows, target_os = "linux"), target_arch = "aarch64")
+));
+// The component moved from gpui_base to mana_root in 2.0.101605.
+const ROOT_NAMES: [&[u8]; 2] = [b"gpui_base::root::Root", b"mana_root::root::Root"];
+const OVERLAY_NAMES: [&[u8]; 1] = [b"discord_desktop_overlay::overlay::OverlayView"];
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+static CURSOR: OnceLock<usize> = OnceLock::new();
 static WINDOW_SIZE: AtomicUsize = AtomicUsize::new(0);
 type Backdrop = Option<(String, [f32; 4])>;
 static BACKDROP: Mutex<(u64, Backdrop)> = Mutex::new((0, None));
@@ -162,6 +175,35 @@ static LEAKED_PALETTES: Leaked = Mutex::new(None);
 
 thread_local! {
     static DELETED_TEXT_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+    static DRAWN_ROOT: Cell<u64> = const { Cell::new(0) };
+    static IN_OVERLAY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn stock_overlay() -> bool {
+    IN_OVERLAY.with(Cell::get) && !OVERLAY_THEMED.load(Ordering::Relaxed)
+}
+
+pub fn window_drawn() {
+    DRAWN_ROOT.set(0);
+    IN_OVERLAY.set(false);
+}
+
+extern "C" fn root_begin(view: *const u64) {
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: a view render gets its AnyView, which starts with the view's EntityId.
+    let root = unsafe { view.read() };
+    DRAWN_ROOT.set(root);
+    IN_OVERLAY.set(OVERLAY_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&root));
+}
+
+extern "C" fn overlay_begin() {
+    let root = DRAWN_ROOT.get();
+    if root != 0 {
+        OVERLAY_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
+    }
+    IN_OVERLAY.set(true);
 }
 
 /// Temporarily redirects `ManaTheme::current` and `MessageRowTheme::with_flags` on the calling
@@ -384,7 +426,7 @@ fn extract_static_theme_size(image: &Image, (bs, be): (usize, usize)) -> Option<
             let Op::Multiply { src, by, .. } = insn.op else {
                 return ControlFlow::Continue(());
             };
-            [state.value(src), state.operand(by)]
+            [state.operand(src), state.operand(by)]
                 .into_iter()
                 .find_map(|value| match value {
                     Value::Constant(size) if (0x800..=0x2000).contains(&size) && size.is_multiple_of(8) => {
@@ -1101,6 +1143,14 @@ extern "C-unwind" fn mana_theme_wrapper_detour(app: *const c_void) -> *const Man
     themed(theme)
 }
 
+pub(super) fn light_theme(app: *const c_void) -> bool {
+    if app.is_null() || WRAPPER_TRAMP.load(Ordering::Acquire) == 0 {
+        return crate::api::styles::host_light_mode();
+    }
+    // SAFETY: the checked wrapper returns the live theme for the app of the current native render.
+    unsafe { mana_theme_wrapper_detour(app).as_ref() }.is_some_and(|theme| theme.base_theme == 1)
+}
+
 /// # Safety
 /// The app must be borrowed from the current native render callback.
 pub(super) unsafe fn active_token(app: *const c_void, token: &str) -> Option<[f32; 4]> {
@@ -1135,6 +1185,9 @@ pub(super) unsafe fn active_token(app: *const c_void, token: &str) -> Option<[f3
 }
 
 fn themed(orig: *const ManaTheme) -> *const ManaTheme {
+    if stock_overlay() {
+        return orig;
+    }
     // SAFETY: `orig` is null or the live `&ManaTheme` Phoenix returned.
     let (base, saturation, flags) = unsafe { orig.as_ref() }.map_or((0, 1.0f32.to_bits(), [0; 12]), |o| {
         (o.base_theme, o.saturation.to_bits(), o.flags)
@@ -1184,6 +1237,9 @@ fn themed(orig: *const ManaTheme) -> *const ManaTheme {
 }
 
 fn on_setting_change(key: &str) {
+    if key == styles::OVERLAY_KEY {
+        OVERLAY_THEMED.store(settings_model::get(key), Ordering::Relaxed);
+    }
     if key == styles::ENABLED_THEMES_KEY || key == styles::ENABLED_THEME_LINKS_KEY || key == styles::THEME_LINKS_KEY {
         styles::sync_online_themes_async();
     }
@@ -1191,7 +1247,29 @@ fn on_setting_change(key: &str) {
 
 fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
     let at = WINDOW_SIZE.load(Ordering::Relaxed);
-    if !gpui::is_ready() || window.is_null() || at == 0 {
+    if !gpui::is_ready() || window.is_null() || at == 0 || stock_overlay() {
+        return;
+    }
+    let full = [(u64::from(1.0f32.to_bits()) << 32) | 2; 2];
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    if let Some(&cursor) = CURSOR.get()
+        // SAFETY: the root render owns this window until the hook returns.
+        && let Some(metrics) = (unsafe { gpui::overlay_metrics(window, at, cursor) })
+    {
+        gpui::render_with_app(app, || {
+            let Some(layer) = crate::plugin_api::overlay::render(window as usize, DRAWN_ROOT.get(), metrics) else {
+                return;
+            };
+            let g = Gpui;
+            let root = g.style(g.stack(0.0), |style| {
+                style.put(style.layout.size, full);
+            });
+            // SAFETY: the returned AnyElement moves into the new root before replacing the return slot.
+            let root = g.push_any(root, unsafe { element.read() });
+            g.into_any(g.push_any(root, layer), element.cast());
+        });
+    }
+    if INDEPENDENT_ROOT && CURRENT_TRAMP.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut cached = BACKDROP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1219,8 +1297,6 @@ fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
     let [width, height] = unsafe { window.add(at).cast::<[f32; 2]>().read_unaligned() };
     gpui::render_with_app(app, || {
         let g = Gpui;
-        // A full length in both directions.
-        let full = [(u64::from(1.0f32.to_bits()) << 32) | 2; 2];
         let picture = g.style(
             g.cover_image(url, width / gpui::zoom(), height / gpui::zoom()),
             |style| {
@@ -1254,42 +1330,82 @@ extern "C-unwind" fn root_detour(out: *mut [u64; 4], view: usize, window: *const
     // SAFETY: the trampoline takes the same return slot, view, window and app.
     let original: extern "C-unwind" fn(*mut [u64; 4], usize, *const u8, *mut c_void) -> usize =
         unsafe { core::mem::transmute(ROOT_TRAMP.load(Ordering::Acquire)) };
+    root_begin(view as *const u64);
     let result = original(out, view, window, app);
     add_backdrop(out, window, app);
     result
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C-unwind" fn overlay_detour(out: *mut [u64; 4], view: usize, window: *const u8, app: *mut c_void) -> usize {
+    // SAFETY: the trampoline takes the same return slot, view, window and app.
+    let original: extern "C-unwind" fn(*mut [u64; 4], usize, *const u8, *mut c_void) -> usize =
+        unsafe { core::mem::transmute(OVERLAY_TRAMP.load(Ordering::Acquire)) };
+    overlay_begin();
+    original(out, view, window, app)
 }
 
 // The return slot is in x8, which a Rust detour would lose.
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn eq_theme_root_entry();
+    fn eq_theme_overlay_entry();
 }
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_theme_root_entry",
+    ".globl {entry}",
     ".p2align 2",
-    "_eq_theme_root_entry:",
+    "{entry}:",
     "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
-    "    str x21, [sp, #32]",
+    "    stp x21, x22, [sp, #32]",
     "    mov x19, x8",
     "    mov x20, x1",
     "    mov x21, x2",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    "    mov x22, x0",
+    "    bl {begin}",
+    "    mov x0, x22",
+    "    mov x1, x20",
+    "    mov x2, x21",
+    "    mov x8, x19",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
     "    mov x2, x21",
     "    bl {backdrop}",
-    "    ldr x21, [sp, #32]",
+    "    ldp x21, x22, [sp, #32]",
     "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #48",
     "    ret",
+    ".globl {overlay_entry}",
+    ".p2align 2",
+    "{overlay_entry}:",
+    "    stp x29, x30, [sp, #-96]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    bl {overlay}",
+    "    ldr x8, [sp, #80]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #96",
+    crate::utils::arm64::load_trampoline!("{overlay_tramp}"),
+    "    br x16",
+    entry = sym eq_theme_root_entry,
     tramp = sym ROOT_TRAMP,
+    begin = sym root_begin,
     backdrop = sym root_rendered,
+    overlay = sym overlay_begin,
+    overlay_entry = sym eq_theme_overlay_entry,
+    overlay_tramp = sym OVERLAY_TRAMP,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -1299,10 +1415,10 @@ extern "C" fn root_rendered(element: *mut [u64; 4], window: *const u8, app: *mut
 
 // A view keeps its render function next to its type name, so the pointer stored beside
 // the root's name is the one that draws each window.
-pub fn locate_root_render(image: &Image) -> Result<usize, String> {
-    // The component moved from gpui_base to mana_root in 2.0.101605.
-    let names: Vec<usize> = [&b"gpui_base::root::Root"[..], b"mana_root::root::Root"]
-        .into_iter()
+pub fn locate_view_render(image: &Image, names: &[&[u8]]) -> Result<usize, String> {
+    let view = String::from_utf8_lossy(names[names.len() - 1]).into_owned();
+    let names: Vec<usize> = names
+        .iter()
         .flat_map(|name| image.find(name))
         .flat_map(|at| image.lea_refs(at))
         .collect();
@@ -1338,13 +1454,21 @@ pub fn locate_root_render(image: &Image) -> Result<usize, String> {
     }
     match found.into_iter().collect::<Vec<_>>()[..] {
         [render] => Ok(render),
-        ref many => Err(format!("root view render not unique ({} matches)", many.len())),
+        ref many => Err(format!("{view} render not unique ({} matches)", many.len())),
     }
 }
 
 fn hook_backdrop(image: &Image) -> Result<(), String> {
-    let target = locate_root_render(image)?;
-    WINDOW_SIZE.store(card::locate_viewport(image)?, Ordering::Relaxed);
+    let target = locate_view_render(image, &ROOT_NAMES)?;
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "aarch64"))]
+    crate::utils::arguments::forwards(image, target, 3).map_err(|refusal| refusal.describe("the root view render"))?;
+    let viewport = card::locate_viewport(image)?;
+    WINDOW_SIZE.store(viewport, Ordering::Relaxed);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    match crate::plugin_api::overlay::locate_cursor(image, viewport) {
+        Ok(offset) => _ = CURSOR.set(offset),
+        Err(err) => crate::log(&format!("overlay: {err}")),
+    }
     #[cfg(target_arch = "aarch64")]
     let detour = eq_theme_root_entry as *const () as usize;
     #[cfg(target_arch = "x86_64")]
@@ -1360,6 +1484,9 @@ fn hook_backdrop(image: &Image) -> Result<(), String> {
 }
 
 pub fn install(image: &Image) -> String {
+    if INDEPENDENT_ROOT && let Err(err) = hook_backdrop(image) {
+        crate::log(&format!("background images and overlays off: {err}"));
+    }
     let targets = match locate_theme_engine(image) {
         Ok(t) => t,
         Err(err) => return format!("theme_engine: {err}"),
@@ -1396,8 +1523,25 @@ pub fn install(image: &Image) -> String {
                 Ok(names) => _ = TOKEN_NAMES.set(names),
                 Err(err) => msg.push_str(&format!(" - tokens off: {err}")),
             }
-            if let Err(err) = hook_backdrop(image) {
+            if !INDEPENDENT_ROOT && let Err(err) = hook_backdrop(image) {
                 msg.push_str(&format!(" - background images off: {err}"));
+            }
+            OVERLAY_THEMED.store(settings_model::get(styles::OVERLAY_KEY), Ordering::Relaxed);
+            let overlay = locate_view_render(image, &OVERLAY_NAMES).and_then(|target| {
+                #[cfg(target_arch = "aarch64")]
+                let detour = eq_theme_overlay_entry as *const () as usize;
+                #[cfg(target_arch = "x86_64")]
+                let detour = {
+                    crate::utils::arguments::forwards(image, target, 4)
+                        .map_err(|refusal| refusal.describe("the overlay view render"))?;
+                    overlay_detour as *const () as usize
+                };
+                // SAFETY: a view render takes the return slot, the view, the window and the app, all forwarded.
+                std::mem::forget(unsafe { Hook::install(target, detour, &OVERLAY_TRAMP) }?);
+                Ok(())
+            });
+            if let Err(err) = overlay {
+                msg.push_str(&format!(" - game overlay left themed: {err}"));
             }
             msg.push_str(
                 &match locate_wrapper(image, targets.mana_theme_current).and_then(|found| {
@@ -1603,6 +1747,32 @@ mod tests {
     }
 
     #[test]
+    fn locates_overlay_root_arm64() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            if !image.arm64 {
+                continue;
+            }
+            let root = locate_view_render(&image, &ROOT_NAMES).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            crate::utils::arguments::forwards(&image, root, 3).unwrap();
+            Pins::open(&image, "theme_engine").address("root_render", root);
+        }
+    }
+
+    #[test]
+    fn locates_overlay_root_macho() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let root = locate_view_render(&image, &ROOT_NAMES).expect("root view render");
+        if !image.arm64 {
+            crate::utils::arguments::forwards(&image, root, 4).unwrap();
+        }
+    }
+
+    #[test]
     fn locates_theme_engine_hooks_macho() {
         let Some((_mem, image)) = crate::utils::image::testing::load("KITTYCORD_TEST_MACHO") else {
             return;
@@ -1610,7 +1780,7 @@ mod tests {
         let targets = locate_theme_engine(&image).expect("theme engine targets");
         let names = locate_token_names(&image, targets.layout.color_count()).expect("design token names");
         assert!(names.is_sorted() && names.iter().any(|name| name == "white"));
-        locate_root_render(&image).expect("root view render");
+        locate_view_render(&image, &ROOT_NAMES).expect("root view render");
         assert!(targets.mana_theme_current > image.base);
         assert!(targets.base_palette_for_theme > image.base);
         assert!(targets.palette_mix > image.base);
@@ -1625,6 +1795,10 @@ mod tests {
         pins.pin("static_theme_size", Size(targets.layout.static_theme_size));
         pins.pin("palette_offset", Offset(targets.layout.palette_offset));
         pins.pin("palette_size", Size(targets.layout.palette_size));
+        pins.address(
+            "overlay_render",
+            locate_view_render(&image, &OVERLAY_NAMES).expect("overlay view render"),
+        );
         let (ms, me) = image.function_bounds(targets.palette_mix).expect("palette_mix bounds");
         assert!(me - ms >= 0x2000, "unexpected palette_mix size {:#x}", me - ms);
     }
@@ -1652,11 +1826,14 @@ mod tests {
             let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
+            if image.arm64 {
+                continue;
+            }
             let targets = locate_theme_engine(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
             let names = locate_token_names(&image, targets.layout.color_count())
                 .unwrap_or_else(|err| panic!("{variable}: {err}"));
             assert!(names.is_sorted() && names.iter().any(|name| name == "white"));
-            locate_root_render(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            locate_view_render(&image, &ROOT_NAMES).unwrap_or_else(|err| panic!("{variable}: {err}"));
             let mut pins = Pins::open(&image, "theme_engine");
             pins.address("mana_theme_current", targets.mana_theme_current);
             pins.address("base_palette_for_theme", targets.base_palette_for_theme);
@@ -1674,6 +1851,10 @@ mod tests {
             pins.pin("palette_offset", Offset(targets.layout.palette_offset));
             pins.pin("palette_size", Size(targets.layout.palette_size));
             crate::utils::arguments::forwards(&image, wrapper, 1)
+                .unwrap_or_else(|refusal| panic!("{}", refusal.describe(variable)));
+            let overlay = locate_view_render(&image, &OVERLAY_NAMES).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            pins.address("overlay_render", overlay);
+            crate::utils::arguments::forwards(&image, overlay, 4)
                 .unwrap_or_else(|refusal| panic!("{}", refusal.describe(variable)));
         }
     }

@@ -1,34 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
-import { registerStyle, unregisterStyle } from "@api/Styles";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
-
-const STYLE_ID = "channel-badges";
-const CHANNEL_BADGES_CSS = `
-.channel-badge {
-    margin-left: 0.2rem;
-    padding: 2px 8px;
-    border-radius: 20px;
-    font-size: 12px;
-    font-weight: bold;
-    display: inline-block;
-    color: var(--white);
-    order: 2;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    text-align: center;
-}
-.badge-container { display: flex; gap: 0.1rem; align-items: center; margin-left: 0.2rem; order: 2; }
-.channel-badge-text, .channel-badge-rules, .channel-badge-stage, .channel-badge-media, .channel-badge-forum { background-color: #5865f2; }
-.channel-badge-voice { background-color: #3ba55d; }
-.channel-badge-category { background-color: #4f545c; }
-.channel-badge-directory, .channel-badge-announcement, .channel-badge-announcement-channel { background-color: #faa61a; }
-.channel-badge-thread, .channel-badge-public-thread, .channel-badge-announcement-thread, .channel-badge-private-thread { background-color: #7289da; }
-.channel-badge-nsfw { background-color: #e91e63; }
-.channel-badge-locked { background-color: #b9bbbe; }
-.channel-badge-unknown { background-color: #747f8d; }
-`.trim();
 
 const settings = definePluginSettings({
     oneBadgePerChannel: { type: OptionType.BOOLEAN, default: false, description: "Show only one badge per channel", restartNeeded: true },
@@ -81,21 +53,10 @@ const settings = definePluginSettings({
     unknownBadgeColor: { type: OptionType.STRING, default: "", description: "Unknown badge color", restartNeeded: true },
 });
 
-const cleanups: (() => void)[] = [];
-
 definePlugin({
     name: "ChannelBadges",
     description: "Adds badges to channels based on their type",
     tags: ["Appearance", "Customisation", "Servers"],
     authors: [Devs.creations, Devs.thororen],
     settings,
-
-    start() {
-        registerStyle(STYLE_ID, CHANNEL_BADGES_CSS);
-    },
-
-    stop() {
-        while (cleanups.length) cleanups.pop()?.();
-        unregisterStyle(STYLE_ID);
-    },
 });

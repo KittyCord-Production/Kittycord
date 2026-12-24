@@ -96,6 +96,12 @@ const settings = definePluginSettings({
         default: true,
         restartNeeded: true,
     },
+    enableClipsBypass: {
+        description: "Allow using Clips without Nitro",
+        type: OptionType.BOOLEAN,
+        default: true,
+        restartNeeded: true,
+    },
     useStickerHyperLinks: {
         description: "Whether to use hyperlinks when sending fake stickers",
         type: OptionType.BOOLEAN,

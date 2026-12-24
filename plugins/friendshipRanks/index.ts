@@ -139,6 +139,7 @@ definePlugin({
         id: `friendship_ranks_badge_${index}`,
         description: rank.title,
         iconSrc: rank.iconSrc,
+        style: "round" as const,
         position: BadgePosition.END,
         onClick: () => openRankModal(rank),
         shouldShow: ({ userId }) => shouldShowBadge(userId, rank.requirement, index),

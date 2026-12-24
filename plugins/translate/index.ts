@@ -1,11 +1,11 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addMessageAccessoryButton } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { confirmAction, openModal } from "@utils/modal";
+import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { DeeplLanguages, deeplLanguageToGoogleLanguage, GoogleLanguages, KagiLanguages } from "./languages";
@@ -99,10 +99,6 @@ async function translateTextWithMeta(text: string, from: string, to: string): Pr
     }
 
     return googleTranslateWithMeta(text, from, to);
-}
-
-async function translateText(text: string, from: string, to: string): Promise<string> {
-    return (await translateTextWithMeta(text, from, to)).text;
 }
 
 async function googleTranslateWithMeta(text: string, from: string, to: string): Promise<TranslationResult> {
@@ -274,12 +270,31 @@ function setAutoTranslate(active: boolean) {
     settings.store.autoTranslate = active;
     refreshButton();
     if (active && !settings.store.dismissedAutoTranslateAlert) {
-        settings.store.dismissedAutoTranslateAlert = true;
-        confirmAction({
-            title: "Auto-Translate Enabled",
-            body: "You just enabled Auto Translate! Any message will automatically be translated before being sent.",
-            confirmText: "Disable Auto-Translate",
-            onConfirm: () => setAutoTranslate(false),
+        const body = (): Equicord.UiNode => ({
+            type: "stack",
+            gap: 16,
+            children: [
+                { type: "text", text: "You just enabled Auto Translate! Any message will automatically be translated before being sent." },
+                { type: "checkbox", label: "Don't show this again", value: settings.store.dismissedAutoTranslateAlert === true, action: "hide" },
+            ],
+        });
+        const modal = openModal({
+            title: "Kittycord Auto-Translate Enabled",
+            size: "md",
+            body: body(),
+            footer: [
+                { label: "Got it", variant: "secondary", action: "dismiss" },
+                { label: "Disable Auto-Translate", variant: "primary", action: "disable" },
+            ],
+            onAction(action) {
+                if (action === "hide") {
+                    settings.store.dismissedAutoTranslateAlert = !settings.store.dismissedAutoTranslateAlert;
+                    modal.update({ body: body() });
+                    return;
+                }
+                if (action === "disable") setAutoTranslate(false);
+                modal.close();
+            },
         });
     }
 }
@@ -288,14 +303,31 @@ function showTranslationError(error: unknown) {
     showToast?.(`Translate failed: ${error instanceof Error ? error.message : String(error)}`, "danger");
 }
 
+function getMessageContent(message: Record<string, any>): string | undefined {
+    return message.content || message.message_snapshots?.[0]?.message?.content
+        || message.embeds?.find((embed: { type: string }) => embed.type === "auto_moderation_message")?.description;
+}
+
+const messageCtxPatch: NavContextMenuPatchCallback = (children, { channelId, messageId }) => {
+    const message = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+    if (message && !getMessageContent(message)) return;
+    const group = findGroupChildrenByChildId("copy-text", children);
+    if (!group) return;
+    group.splice(group.findIndex(row => row.id === "copy-text") + 1, 0, {
+        id: "vc-trans",
+        label: "Translate",
+        icon: ICON,
+        onClick: translateMessage,
+    } as Equicord.ContextMenuRow);
+};
+
 async function translateMessage(event: Equicord.UiClickEvent) {
     const { channelId, messageId } = event;
     if (!channelId || !messageId) return;
     try {
         const message = await getContextMessage(event);
         if (!message) return;
-        const text = message.content || message.message_snapshots?.[0]?.message?.content
-            || message.embeds?.find((embed: { type: string }) => embed.type === "auto_moderation_message")?.description;
+        const text = getMessageContent(message);
         if (!text?.trim()) return;
         const result = await translateTextWithMeta(text, settings.store.receivedInput, settings.store.receivedOutput);
         if (!running) return;
@@ -331,21 +363,6 @@ async function translateMessage(event: Equicord.UiClickEvent) {
     }
 }
 
-async function translateAndSend(channelId: string, text: string, message: Equicord.OutgoingMessage, target: string, fallback: boolean) {
-    let content: string;
-    try {
-        content = await translateText(text, settings.store.sentInput, target);
-    } catch (error) {
-        showTranslationError(error);
-        if (!fallback) return;
-        content = text;
-    }
-    await RestAPI.post({
-        url: `/channels/${channelId}/messages`,
-        body: { content, flags: message.flags ?? 0, ...(message.nonce ? { nonce: message.nonce } : {}) },
-    });
-}
-
 definePlugin({
     name: "Translate",
     description: "Translate messages with Google Translate, DeepL or Kagi.",
@@ -353,6 +370,22 @@ definePlugin({
     isVencord: true,
     tags: ["Chat", "Utility"],
     settings,
+
+    contextMenus: {
+        "message": messageCtxPatch,
+    },
+
+    messagePopoverButton: {
+        icon: ICON,
+        render(message) {
+            if (message.author && !getMessageContent(message)) return null;
+            return {
+                label: "Translate",
+                icon: ICON,
+                onClick: translateMessage,
+            };
+        },
+    },
 
     start() {
         running = true;
@@ -363,20 +396,6 @@ definePlugin({
                 ...buttonState(),
                 onClick: event => event.shiftKey ? setAutoTranslate(!settings.store.autoTranslate) : openTranslateModal(),
                 onContextMenu: () => setAutoTranslate(!settings.store.autoTranslate),
-            }),
-            addContextMenuItem("message", {
-                id: BUTTON_ID,
-                icon: ICON,
-                label: "Translate",
-                after: "Copy Text",
-                requires: "message",
-                render({ channelId, messageId }) {
-                    const message = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
-                    if (!message) return {};
-                    return message.content || message.message_snapshots?.[0]?.message?.content
-                        || message.embeds?.find((embed: { type: string }) => embed.type === "auto_moderation_message")?.description ? {} : null;
-                },
-                onClick: translateMessage,
             }),
         );
     },
@@ -416,14 +435,26 @@ definePlugin({
         },
     },
 
-    onBeforeMessageSend(channelId, message) {
+    onBeforeMessageSend(channelId, message, options) {
         if (!settings.store.autoTranslate || !message.content.trim() || message.content.startsWith("/")) return;
         if (settings.store.showAutoTranslateTooltip) {
             updateChatBarButton(BUTTON_ID, { tooltip: "Auto Translate Enabled" });
             clearTimeout(tooltipTimer);
             tooltipTimer = setTimeout(refreshButton, 2000);
         }
-        void translateAndSend(channelId, message.content, message, settings.store.sentOutput, true).catch(showTranslationError);
+        const translated = translateTextWithMeta(message.content, settings.store.sentInput, settings.store.sentOutput);
+        if (options.uploads.length || options.messageReference || options.stickerIds.length || message.tts) {
+            return translated.then(result => {
+                message.content = result.text;
+            }).catch(showTranslationError);
+        }
+        void translated.catch(error => {
+            showTranslationError(error);
+            return { text: message.content };
+        }).then(({ text }) => RestAPI.post({
+            url: `/channels/${channelId}/messages`,
+            body: { content: text, flags: message.flags ?? 0, ...(message.nonce ? { nonce: message.nonce } : {}) },
+        })).catch(showTranslationError);
         return { cancel: true };
     },
 });

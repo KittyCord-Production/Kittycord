@@ -1,11 +1,14 @@
 pub mod datastore;
+pub(crate) mod fetch;
 pub mod gateway;
 pub mod local_net;
+mod read_states;
 pub mod rest;
 pub mod settings_model;
 pub mod sql;
 pub mod state;
 pub mod styles;
+pub(crate) mod theme_options;
 pub mod users;
 
 /// GPUI's `SharedString`. A tag below `STATIC_TAG` is the length of text stored inline, `STATIC_TAG` marks a
@@ -25,7 +28,7 @@ pub enum SharedStringRefusal {
     TooLong { len: usize },
 }
 
-const STATIC_TAG: u8 = 0x18;
+pub(crate) const STATIC_TAG: u8 = 0x18;
 pub const ARC_TAG: u8 = 0x19;
 const INLINE_TEXT: usize = 1;
 const TEXT_PTR: usize = core::mem::offset_of!(SharedString, ptr);
@@ -90,6 +93,18 @@ impl SharedString {
                 Some(words)
             }
             _ => None,
+        }
+    }
+
+    /// Gives up the owner whose words are `words` after Phoenix cloned it. With no other owner the text leaks.
+    ///
+    /// # Safety
+    /// `words` are the words of a live `SharedString` that nothing drops later.
+    pub unsafe fn release_copy(words: [usize; 3]) {
+        if words[0] as u8 == ARC_TAG {
+            // SAFETY: a live `Arc<str>` starts with its strong count.
+            unsafe { core::sync::atomic::AtomicUsize::from_ptr(words[1] as *mut usize) }
+                .fetch_sub(1, core::sync::atomic::Ordering::Release);
         }
     }
 

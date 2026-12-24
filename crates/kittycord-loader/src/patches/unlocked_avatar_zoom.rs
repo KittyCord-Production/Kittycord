@@ -5,14 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 use iced_x86::{Decoder, DecoderOptions};
-use iced_x86::{Instruction, Mnemonic};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 
-use super::locate::{FMOV_S0_1_0, adrp_add_targets, follow_tail_branches, read_u32, x86_body};
+use super::locate::{FMOV_S0_1_0, follow_tail_branches, functions_referencing, read_u32, x86_body};
 use crate::api::settings_model;
 use crate::components::gpui;
+use crate::utils::flow;
 use crate::utils::image::{Image, Slots};
 
-// Live-patchable `fmov s1, #2.0` (`0x1e201001`) addresses for UnlockedAvatarZoom, `movss` loads of 2.0 on x86-64.
+// Live-patchable `fmov s1, #2.0` and `movk` addresses for UnlockedAvatarZoom, on x86-64 the 2.0 inside a `mov` immediate.
 static ZOOM_CLAMP_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 #[cfg(target_arch = "x86_64")]
 static ZOOM_CELL: AtomicUsize = AtomicUsize::new(0);
@@ -26,6 +27,10 @@ pub struct UnlockedAvatarZoomTargets {
 const FMOV_S1_1_0: u32 = 0x1e2e_1001;
 
 const FMOV_S1_2_0: u32 = 0x1e20_1001;
+
+const ZOOM_RANGE: u64 = 0x4000_0000_3f80_0000;
+const MOVZ_X_1_0: u32 = 0xd2a7_f000;
+const MOVK_X_HIGH_2_0: u32 = 0xf2e8_0000;
 
 // Exact ARM64 FMOV S1, #imm8 encodings for integer zoom multipliers 2..=16.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -54,6 +59,16 @@ fn encode_fmov_s1_zoom(mult: usize) -> u32 {
     0x1e20_1001u32 | (imm8 << 13)
 }
 
+// The f32 bits of 2.0..=16.0 fit in the high half, so a `movk` of the range constant can hold any of them.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn encode_zoom_max(current: u32, mult: usize) -> u32 {
+    if current & 0xffe0_0000 == MOVK_X_HIGH_2_0 & 0xffe0_0000 {
+        let high = (mult.clamp(2, 16) as f32).to_bits() >> 16;
+        return current & !(0xffff << 5) | high << 5;
+    }
+    encode_fmov_s1_zoom(mult)
+}
+
 pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTargets, String> {
     let mut crop_fns: Vec<usize> = image
         .functions_at_column(b"discord-desktop-profile/src/nav/settings/image_crop.rs", 25)
@@ -62,8 +77,13 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
         .collect();
     crop_fns.sort_unstable();
     crop_fns.dedup();
+    let mut max_depth = 6;
     if crop_fns.is_empty() {
-        return Err("ImageCrop::new not found via image_crop.rs col 25".to_owned());
+        crop_fns.extend(functions_referencing(image, b"image-crop-x-position"));
+        max_depth = 1;
+    }
+    if crop_fns.is_empty() {
+        return Err("image crop functions not found".to_owned());
     }
     if !image.arm64 {
         let loads = |ins: &Instruction, value: f32| {
@@ -97,6 +117,13 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
                     slider_sites.push(pair[1].ip() as usize);
                     roots.push(cand);
                 }
+                for ins in code
+                    .iter()
+                    .filter(|ins| ins.op1_kind() == OpKind::Immediate64 && ins.immediate64() == ZOOM_RANGE)
+                {
+                    slider_sites.push(ins.ip() as usize);
+                    roots.push(cand);
+                }
             }
         }
         slider_sites.sort_unstable();
@@ -114,7 +141,7 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
         let mut queue = VecDeque::from([(crop_new, 0usize)]);
         let mut set_zoom_sites = Vec::new();
         while let Some((func, depth)) = queue.pop_front() {
-            if depth > 6 || visited.len() > 2500 || !visited.insert(func) {
+            if depth > max_depth || visited.len() > 2500 || !visited.insert(func) {
                 continue;
             }
             let Some(((fs, fe), code)) = x86_body(image, func) else {
@@ -131,7 +158,7 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
                     );
                 }
             }
-            if depth == 6 || fe - fs > 0x2000 {
+            if depth == max_depth || fe - fs > 0x2000 {
                 continue;
             }
             let vtables = code
@@ -167,7 +194,7 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
         });
     }
 
-    // Site 1: direct callee of an image_crop.rs col 25 function containing `fmov s0, #1.0; fmov s1, #2.0`.
+    // Site 1: direct callee of a crop function containing `fmov s0, #1.0; fmov s1, #2.0` or the range as one constant.
     let mut slider_sites = Vec::new();
     let mut crop_new_candidates = Vec::new();
     for &cand in &crop_fns {
@@ -181,7 +208,11 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
             };
             let mut pc = cs;
             while pc + 8 <= ce {
-                if read_u32(image, pc) == Some(FMOV_S0_1_0) && read_u32(image, pc + 4) == Some(FMOV_S1_2_0) {
+                let (first, second) = (read_u32(image, pc), read_u32(image, pc + 4));
+                if first == Some(FMOV_S0_1_0) && second == Some(FMOV_S1_2_0)
+                    || first
+                        .is_some_and(|movz| movz & !0x1f == MOVZ_X_1_0 && second == Some(MOVK_X_HIGH_2_0 | movz & 0x1f))
+                {
                     slider_sites.push(pc + 4);
                     found_here = true;
                 }
@@ -204,7 +235,7 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
     let slider_max_site = *slider_max_site;
     let crop_new = *crop_new;
 
-    // Site 2: Bounded BFS (max 2500 nodes, depth <= 6, handler size <= 0x2000)
+    // Site 2: Bounded BFS (max 2500 nodes, depth <= `max_depth`, handler size <= 0x2000)
     // from `crop_new` across calls + vtables (+0x20) + tail branches to find `ImageCropState::set_zoom`
     // (`<= 0x100` bytes, `fmov s1, #1.0` followed within 16B by `fmov s1, #2.0`).
     let mut visited = HashSet::new();
@@ -212,7 +243,7 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
     queue.push_back((crop_new, 0usize));
     let mut set_zoom_sites = Vec::new();
     while let Some((func, depth)) = queue.pop_front() {
-        if depth > 6 || visited.len() > 2500 || !visited.insert(func) {
+        if depth > max_depth || visited.len() > 2500 || !visited.insert(func) {
             continue;
         }
         let Some((fs, fe)) = image.function_bounds(func) else {
@@ -232,14 +263,14 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
                 pc += 4;
             }
         }
-        if depth < 6 && fsize <= 0x2000 {
+        if depth < max_depth && fsize <= 0x2000 {
             for (_, raw_callee) in image.calls_in(fs, fe) {
                 let target = follow_tail_branches(image, raw_callee);
                 if !visited.contains(&target) && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000) {
                     queue.push_back((target, depth + 1));
                 }
             }
-            for (_, vt) in adrp_add_targets(image, fs, fe) {
+            for (_, vt) in flow::addresses(image, fs, fe) {
                 if let Some(vf) = image.slot(vt + 0x20, Slots::InImage) {
                     let target = follow_tail_branches(image, vf);
                     if !visited.contains(&target) && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000)
@@ -278,21 +309,29 @@ fn avatar_zoom_multiplier() -> usize {
 
 #[cfg(target_arch = "aarch64")]
 fn apply_avatar_zoom() {
-    let insn = encode_fmov_s1_zoom(avatar_zoom_multiplier());
-    let bytes = insn.to_le_bytes();
+    let mult = avatar_zoom_multiplier();
     let sites = ZOOM_CLAMP_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for addr in sites {
-        // SAFETY: each site is a verified `fmov s1, #imm8` instruction in host __TEXT.
-        let _ = unsafe { crate::utils::sys::write_code(addr, &bytes) };
+        // SAFETY: each site is an instruction the locator read in host __TEXT.
+        let current = unsafe { (addr as *const u32).read() };
+        let insn = encode_zoom_max(current, mult);
+        // SAFETY: each site is a verified `fmov s1, #imm8` or `movk x, #imm16, lsl #48` in host __TEXT.
+        let _ = unsafe { crate::utils::sys::write_code(addr, &insn.to_le_bytes()) };
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 fn apply_avatar_zoom() {
+    let mult = avatar_zoom_multiplier() as f32;
     let cell = ZOOM_CELL.load(Ordering::Acquire);
     if cell != 0 {
         // SAFETY: the cell is our own allocation, only read by the redirected `movss` loads.
-        unsafe { (cell as *mut f32).write_volatile(avatar_zoom_multiplier() as f32) };
+        unsafe { (cell as *mut f32).write_volatile(mult) };
+    }
+    let sites = ZOOM_CLAMP_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for at in sites {
+        // SAFETY: `install` only lists the 2.0 inside a verified `mov r64, imm64`.
+        let _ = unsafe { crate::utils::sys::write_code(at, &mult.to_le_bytes()) };
     }
 }
 
@@ -329,11 +368,16 @@ pub fn install(image: &Image) -> String {
         }
         // SAFETY: a fresh allocation of at least 4 bytes.
         unsafe { (cell as *mut f32).write(2.0) };
+        let mut immediates = Vec::new();
         for site in [targets.slider_max_site, targets.set_zoom_max_site] {
-            // SAFETY: `site` is a `movss` load the locator decoded inside the image.
+            // SAFETY: `site` is an instruction the locator decoded inside the image.
             let code = unsafe { std::slice::from_raw_parts(site as *const u8, 15) };
             let mut decoder = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE);
             let ins = decoder.decode();
+            if ins.op1_kind() == OpKind::Immediate64 {
+                immediates.push(site + decoder.get_constant_offsets(&ins).immediate_offset() + 4);
+                continue;
+            }
             let at = site + decoder.get_constant_offsets(&ins).displacement_offset();
             let disp = i32::try_from(cell as i64 - (site + ins.len()) as i64)
                 .map_err(|_| format!("cell out of reach of {site:#x}"))?;
@@ -343,12 +387,11 @@ pub fn install(image: &Image) -> String {
             }
         }
         ZOOM_CELL.store(cell, Ordering::Release);
+        *ZOOM_CLAMP_SITES.lock().unwrap_or_else(|e| e.into_inner()) = immediates;
         Ok(targets)
     });
     match zoom {
         Ok(targets) => {
-            *ZOOM_CLAMP_SITES.lock().unwrap_or_else(|e| e.into_inner()) =
-                vec![targets.slider_max_site, targets.set_zoom_max_site];
             apply_avatar_zoom();
             settings_model::on_change(on_avatar_zoom_setting_change);
             format!(
@@ -388,5 +431,13 @@ mod tests {
         assert_eq!(encode_fmov_s1_zoom(8), 0x1e24_1001);
         assert_eq!(encode_fmov_s1_zoom(16), 0x1e26_1001);
         assert_eq!(encode_fmov_s1_zoom(99), 0x1e26_1001);
+    }
+
+    #[test]
+    fn encodes_the_zoom_max_by_instruction() {
+        assert_eq!(encode_zoom_max(FMOV_S1_2_0, 4), 0x1e22_1001);
+        assert_eq!(encode_zoom_max(MOVK_X_HIGH_2_0 | 8, 2), 0xf2e8_0008);
+        assert_eq!(encode_zoom_max(MOVK_X_HIGH_2_0 | 8, 4), 0xf2e8_1008);
+        assert_eq!(encode_zoom_max(0xf2e8_1008, 16), 0xf2e8_3008);
     }
 }

@@ -50,7 +50,16 @@ just launch "/path/to/Discord Phoenix.app"
 
 This copies Phoenix to `~/Applications/Kittycord Phoenix.app`, signs the copy and starts it with Kittycord loaded.
 
-The log is at `%LOCALAPPDATA%\Kittycord\phoenix-next\kittycord.log` on Windows and `~/.local/share/kittycord/phoenix-next/kittycord.log` on Linux and macOS.
+To use your own name and icon, add `--name` and `--icon` (or `--image`). PNG, JPEG, WebP, GIF and ICO files work.
+
+```shell
+target\release\kittycord-inject.exe --install --name "My Chat" --icon C:\path\to\icon.png
+just launch --name "My Chat" --icon /path/to/icon.png /path/to/discord-phoenix
+```
+
+On Windows, `just inject` also takes them, but a name with spaces only works with the command above. On Linux and macOS, launching without them goes back to the default.
+
+The log is at `%LOCALAPPDATA%Kittycordphoenix-nextkittycord.log` on Windows and `~/.local/share/kittycord/phoenix-next/kittycord.log` on Linux and macOS.
 
 ## Contributing
 

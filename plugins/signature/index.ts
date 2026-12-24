@@ -1,13 +1,12 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
-import { addContextMenuItem, updateContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 let running = false;
 let removeButton: (() => void) | undefined;
-let removeMenu: (() => void) | undefined;
 
 const settings = definePluginSettings({
     name: {
@@ -33,9 +32,6 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Add option to toggle the functionality in the chat input context menu",
         default: true,
-        onChange(value: boolean) {
-            syncSlots({ contextMenu: value });
-        },
     },
     isEnabled: {
         type: OptionType.BOOLEAN,
@@ -61,7 +57,6 @@ function refreshButton(enabledOverride?: boolean) {
     if (!running) return;
     const state = buttonState(enabledOverride);
     if (removeButton) updateChatBarButton("signature", state);
-    if (removeMenu) updateContextMenuItem("textarea-context", "vc-Signature", { checked: state.active });
 }
 
 function toggle(enabled = !settings.store.isEnabled) {
@@ -69,10 +64,9 @@ function toggle(enabled = !settings.store.isEnabled) {
     refreshButton(enabled);
 }
 
-function syncSlots(override?: { showIcon?: boolean; contextMenu?: boolean; }) {
+function syncSlots(override?: { showIcon?: boolean; }) {
     if (!running) return;
     const showIcon = override?.showIcon ?? settings.store.showIcon;
-    const contextMenu = override?.contextMenu ?? settings.store.contextMenu;
     if (showIcon && !removeButton) {
         removeButton = addChatBarButton("signature", {
             chat: "main",
@@ -83,18 +77,20 @@ function syncSlots(override?: { showIcon?: boolean; contextMenu?: boolean; }) {
         removeButton();
         removeButton = undefined;
     }
-    if (contextMenu && !removeMenu) {
-        removeMenu = addContextMenuItem("textarea-context", {
-            id: "vc-Signature",
-            label: "Enable Signature",
-            checked: settings.store.isEnabled,
-            onClick: () => toggle(),
-        });
-    } else if (!contextMenu && removeMenu) {
-        removeMenu();
-        removeMenu = undefined;
-    }
 }
+
+const ChatBarContextCheckbox: NavContextMenuPatchCallback = children => {
+    if (!settings.store.contextMenu) return;
+    const group = findGroupChildrenByChildId("submit-button", children);
+    if (!group) return;
+    const idx = group.findIndex(c => c?.id === "submit-button");
+    group.splice(idx + 1, 0, {
+        id: "vc-Signature",
+        label: "Enable Signature",
+        checked: settings.store.isEnabled,
+        onClick: () => toggle(),
+    });
+};
 
 definePlugin({
     name: "Signature",
@@ -102,6 +98,9 @@ definePlugin({
     authors: [Devs.Ven, Devs.Rini, Devs.ImBanana, EquicordDevs.KrystalSkull],
     tags: ["Appearance", "Chat"],
     settings,
+    contextMenus: {
+        "textarea-context": ChatBarContextCheckbox,
+    },
     start() {
         running = true;
         syncSlots();
@@ -109,8 +108,7 @@ definePlugin({
     stop() {
         running = false;
         removeButton?.();
-        removeMenu?.();
-        removeButton = removeMenu = undefined;
+        removeButton = undefined;
     },
     commands: [{
         name: "signature",

@@ -2,12 +2,9 @@ use std::ops::ControlFlow;
 
 use iced_x86::{Code, Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
-use crate::utils::flow::{self, Value};
+use crate::utils::flow::{self, Holder, Value};
+use crate::utils::image::{Callees, Image, Slots, Survivors, choose};
 use crate::utils::ops::{Op, Target};
-use crate::utils::{
-    arguments,
-    image::{Callees, Image, Slots, Survivors, choose},
-};
 
 const ARC_DATA: usize = 0x10;
 
@@ -34,8 +31,6 @@ pub(super) fn unix_content(image: &Image, row: usize, id: usize) -> Result<usize
 
     // The row's markup path passes these two words to a UTF-8 character
     // iterator. The adjacent snowflake alone cannot prove the type.
-    let first =
-        flow::argument_registers(arguments::abi(image).map_err(|refusal| refusal.describe("message markup"))?)[0];
     let mut tried = HashSet::new();
     for target in prepares
         .into_iter()
@@ -47,15 +42,18 @@ pub(super) fn unix_content(image: &Image, row: usize, id: usize) -> Result<usize
         let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
             continue;
         };
-        let mut pointer = None;
         let mut consumers = Vec::new();
         flow::walk::<()>(image, start, end, |insn, state| {
             if let Op::Call(callee) = insn.op
-                && let Some((register, from)) = pointer
-                && register == first
+                && let Value::Offset {
+                    from: Holder::Loaded { from, offset },
+                    offset: data,
+                } = state.argument(0)
+                && offset == field as i64
+                && data == ARC_DATA as i64
                 && state.argument(1)
                     == (Value::Loaded {
-                        from,
+                        from: from.into(),
                         offset: (field + size_of::<usize>()) as i64,
                         size: 8,
                     })
@@ -65,17 +63,6 @@ pub(super) fn unix_content(image: &Image, row: usize, id: usize) -> Result<usize
                     Target::Slot(slot) => image.slot(slot, Slots::InImage),
                     _ => None,
                 });
-            }
-            if let Op::Add { dst, src, imm } = insn.op
-                && imm == ARC_DATA as i64
-                && let Value::Loaded { from, offset, size: 8 } = state.value(src)
-                && offset == field as i64
-            {
-                pointer = Some((dst, from));
-            } else if matches!(insn.op, Op::Call(_))
-                || pointer.is_some_and(|(register, _)| insn.writes & register.bit() != 0)
-            {
-                pointer = None;
             }
             ControlFlow::Continue(())
         });
@@ -87,8 +74,10 @@ pub(super) fn unix_content(image: &Image, row: usize, id: usize) -> Result<usize
 }
 
 fn reads_utf8(image: &Image, target: usize) -> bool {
-    let Some((from, to)) = image.function_bounds(target).filter(|&(from, _)| from == target) else {
-        return false;
+    let (from, to) = match image.function_bounds(target) {
+        Some(bounds) if bounds.0 == target => bounds,
+        None if image.arm64 && image.read(image.base, 2) == Some(b"MZ") => (target, target + 0x220),
+        _ => return false,
     };
     let Some(bytes) = image.read(from, (to - from).min(0x220)) else {
         return false;
@@ -101,8 +90,9 @@ fn reads_utf8(image: &Image, target: usize) -> bool {
             .iter()
             .enumerate()
             .map(|(index, &word)| decode(u32::from_le_bytes(word), from + index * 4))
+            .take_while(|ins| !matches!(ins, Ins::Ret))
             .collect();
-        let end = code.iter().take(8).find_map(|ins| match *ins {
+        let end = code.iter().take(16).find_map(|ins| match *ins {
             Ins::AddReg {
                 rd,
                 rn: 0,
@@ -130,7 +120,7 @@ fn reads_utf8(image: &Image, target: usize) -> bool {
     let code: Vec<_> = Decoder::with_ip(64, bytes, from as u64, DecoderOptions::NONE)
         .into_iter()
         .collect();
-    code.first().is_some_and(|ins| {
+    code.iter().take(4).any(|ins| {
         ins.mnemonic() == Mnemonic::Add && ins.op0_register() == Register::RSI && ins.op1_register() == Register::RDI
     }) && code.iter().any(|ins| {
         ins.mnemonic() == Mnemonic::Cmp && ins.op0_register() == Register::RDI && ins.op1_register() == Register::RSI
@@ -215,54 +205,19 @@ pub(crate) fn fields(image: &Image) -> Result<(usize, usize), String> {
                 }),
         );
     }
-    let probe = arguments::stack_probe(image, arguments::Abi::Win64);
-    let mut registers = vec![Register::RDX];
-    let mut info = InstructionInfoFactory::new();
-    let mut channel = None;
-    for instruction in code(prepare, end)
-        .ok_or("message prepare code unavailable")?
-        .into_iter()
-    {
-        if instruction.code() == Code::Mov_r64_rm64
-            && memory_field(&instruction)
-            && registers.contains(&instruction.memory_base())
+    let channel = flow::walk(image, prepare, end, |insn, state| {
+        if let Op::Load { mem, size: 8, .. } = insn.op
+            && let Value::Loaded {
+                from: Holder::Argument(1),
+                offset,
+                size: 8,
+            } = state.load(mem, 0, 8)
         {
-            channel = Some(instruction.memory_displacement64() as usize);
-            break;
+            return ControlFlow::Break(offset as usize);
         }
-        if instruction.code() == Code::Call_rel32_64 && probe(instruction.near_branch_target() as usize) {
-            continue;
-        }
-        let copy = matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-            && instruction.op0_kind() == OpKind::Register
-            && instruction.op1_kind() == OpKind::Register
-            && registers.contains(&instruction.op1_register());
-        if instruction.mnemonic() == Mnemonic::Call {
-            registers.retain(|reg| {
-                !matches!(
-                    reg,
-                    Register::RAX
-                        | Register::RCX
-                        | Register::RDX
-                        | Register::R8
-                        | Register::R9
-                        | Register::R10
-                        | Register::R11
-                )
-            });
-        }
-        for used in info.info(&instruction).used_registers() {
-            if matches!(
-                used.access(),
-                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-            ) {
-                registers.retain(|register| *register != used.register().full_register());
-            }
-        }
-        if copy {
-            registers.push(instruction.op0_register());
-        }
-    }
+        ControlFlow::Continue(())
+    });
+    let mut info = InstructionInfoFactory::new();
     let id = channel
         .and_then(|offset| offset.checked_sub(8))
         .filter(|id| id_fields.contains(id))
@@ -304,35 +259,21 @@ pub(crate) fn fields(image: &Image) -> Result<(usize, usize), String> {
 }
 
 fn reads_arc_str(image: &Image, target: usize) -> bool {
-    let Some(bytes) = image.read(target, 32) else {
-        return false;
+    let field = |offset| Value::Loaded {
+        from: Holder::Argument(0),
+        offset,
+        size: 8,
     };
-    let code: Vec<_> = Decoder::with_ip(64, bytes, target as u64, DecoderOptions::NONE)
-        .into_iter()
-        .take_while(|ins| !matches!(ins.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp))
-        .collect();
-    code.windows(3).any(|parts| {
-        let [pointer, length, header] = parts else { return false };
-        let load = |ins: &iced_x86::Instruction, offset: u64| {
-            ins.code() == Code::Mov_r64_rm64
-                && ins.memory_base() == Register::RCX
-                && ins.memory_index() == Register::None
-                && ins.memory_displacement64() == offset
-        };
-        if !load(pointer, 0) || !load(length, 8) || length.op0_register() != Register::RDX {
-            return false;
+    flow::walk(image, target, target + 32, |insn, state| match insn.op {
+        Op::Add { src, imm, .. }
+            if imm == ARC_DATA as i64 && state.value(src) == field(0) && state.argument(1) == field(8) =>
+        {
+            ControlFlow::Break(true)
         }
-        let register = pointer.op0_register();
-        (header.mnemonic() == Mnemonic::Add
-            && header.op0_register() == register
-            && matches!(header.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
-            && header.immediate(1) == ARC_DATA as u64)
-            || (header.code() == Code::Lea_r64_m
-                && header.op0_register() == Register::RCX
-                && header.memory_base() == register
-                && header.memory_index() == Register::None
-                && header.memory_displacement64() == ARC_DATA as u64)
+        Op::Return | Op::Jump(_) => ControlFlow::Break(false),
+        _ => ControlFlow::Continue(()),
     })
+    .unwrap_or(false)
 }
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 #[test]

@@ -102,7 +102,7 @@ function persistFavorites(): void {
     publishFavorites();
 }
 
-function extractEntries(rawMsg: Record<string, any> | undefined): FavoriteEntry[] {
+function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: string): FavoriteEntry[] {
     const msg = rawMsg?.message_snapshots?.[0]?.message ?? rawMsg;
     if (!msg) return [];
     const found: FavoriteEntry[] = [];
@@ -121,12 +121,14 @@ function extractEntries(rawMsg: Record<string, any> | undefined): FavoriteEntry[
     };
 
     for (const a of msg.attachments ?? []) {
+        if (attachmentId && String(a?.id) !== attachmentId) continue;
         add(a?.url || a?.proxy_url, a?.title || a?.filename, {
             size: typeof a?.size === "number" ? a.size : undefined,
             contentType: typeof a?.content_type === "string" ? a.content_type : undefined,
             preview: typeof a?.placeholder_url === "string" ? a.placeholder_url : undefined,
         });
     }
+    if (attachmentId) return found;
     for (const e of msg.embeds ?? []) {
         const thumbnail = e?.thumbnail?.proxy_url ?? e?.thumbnail?.url;
         add(e?.image?.url || e?.video?.url || thumbnail, e?.title, { preview: thumbnail });
@@ -165,31 +167,19 @@ function extractEntries(rawMsg: Record<string, any> | undefined): FavoriteEntry[
     return found;
 }
 
-async function toggleMessageFavorites(event: Equicord.UiClickEvent): Promise<void> {
+async function toggleMessageFavorites(event: Equicord.UiClickEvent, attachmentId?: string): Promise<void> {
     const msg = await getContextMessage(event);
-    const items = extractEntries(msg);
-    if (items.length > 0) {
-        const ids = new Set(items.map(entryKey));
-        const allSaved = [...ids].every(id => favorites.some(f => entryKey(f) === id));
-        if (allSaved) {
-            favorites = favorites.filter(f => !ids.has(entryKey(f)));
-            persistFavorites();
-            showToast?.(`Removed ${ids.size} favourite(s).`, "info");
-        } else {
-            let added = 0;
-            for (const item of items) {
-                if (!favorites.some(f => entryKey(f) === entryKey(item))) {
-                    favorites.push(item);
-                    added++;
-                }
-            }
-            persistFavorites();
-            showToast?.(`Saved ${added} favourite(s).`, "success");
+    const items = extractEntries(msg, attachmentId);
+    if (!items.length) return;
+    const ids = new Set(items.map(entryKey));
+    if ([...ids].every(id => favorites.some(f => entryKey(f) === id))) {
+        favorites = favorites.filter(f => !ids.has(entryKey(f)));
+    } else {
+        for (const item of items) {
+            if (!favorites.some(f => entryKey(f) === entryKey(item))) favorites.push(item);
         }
-        return;
     }
-
-    showToast?.("No saveable expressions or media in this message.", "info");
+    persistFavorites();
 }
 
 function entryKey(entry: FavoriteEntry): string {
@@ -253,7 +243,7 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         try {
             await sendFavorite(event.channelId, target);
         } catch {
-            showToast?.(`Could not send ${target.filename}.`, "critical");
+            showToast?.(`Couldn't upload ${target.filename}`, "critical");
         }
     }
 }
@@ -272,7 +262,7 @@ async function sendFavorite(channelId: string, target: FavoriteEntry): Promise<v
 
 definePlugin({
     name: "FavoriteAnything",
-    description: "Save expressions and media in the expression picker.",
+    description: "Favorite any image, video, or file attachment",
     tags: ["Chat", "Media", "Utility"],
     authors: [Devs.Davri, Devs.nin0dev],
     settings,
@@ -310,7 +300,9 @@ definePlugin({
                 icon: "icons/Star.svg",
                 id: "vc-favorite-anything",
                 label: "Favorite Attachment",
-                onClick: toggleMessageFavorites,
+                render({ attachmentId }) {
+                    return { onClick: event => toggleMessageFavorites(event, attachmentId) };
+                },
             }),
             addExpressionPickerButton(PICKER_ID, {
                 label: "Favourite Anything",

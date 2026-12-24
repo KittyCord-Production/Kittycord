@@ -1,8 +1,9 @@
+import { showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PresenceStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
-import { getUserSetting } from "@api/UserSettings";
+import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
+import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const ID_REGEX = /^\d{17,20}$/;
@@ -15,7 +16,28 @@ function parseIdList(str: string): string[] {
 let ignoredUsers: string[] = [];
 let notifyFor: string[] = [];
 
+function avatarUrl(user: Record<string, any>): string {
+    return user.avatar
+        ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128`
+        : `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(user.id) >> 22n) % 6n)}.png`;
+}
+
+function toastOptions() {
+    if (settings.store.useDesktopSettings) return undefined;
+    return {
+        position: settings.store.position ?? "bottom-left",
+        opacity: settings.store.opacity / 100,
+        timeout: Math.max(1, settings.store.timeout || 5) * 1000,
+        limit: Math.max(1, settings.store.maxNotifications || 3),
+    };
+}
+
 const settings = definePluginSettings({
+    useDesktopSettings: {
+        type: OptionType.BOOLEAN,
+        description: "Follow Kittycord's desktop notification settings instead of always showing a toast.",
+        default: false,
+    },
     position: {
         type: OptionType.SELECT,
         description: "The position of the toast notification.",
@@ -105,8 +127,16 @@ const settings = definePluginSettings({
             ],
         }),
         onAction: (action) => {
+            const me = UserStore.getCurrentUser();
             if (action === "example") {
-                showToast?.("Example Notification: This is an example toast notification!");
+                showNotification({
+                    title: "Example Notification",
+                    body: "This is an example toast notification!",
+                    icon: typeof me?.id === "string" ? avatarUrl(me) : undefined,
+                    permanent: false,
+                    noPersist: true,
+                    toast: toastOptions(),
+                });
             }
         },
     },
@@ -130,7 +160,6 @@ interface GuildNotifSettings {
 let selfId: string | null = null;
 let selfStatus = "online";
 let streamerModeEnabled = false;
-let activeToastExpiries: number[] = [];
 const friends = new Set<string>();
 const channels = new Map<string, ChannelInfo>();
 const guildSettings = new Map<string, GuildNotifSettings>();
@@ -216,8 +245,7 @@ definePlugin({
     start() {
         ignoredUsers = parseIdList(settings.store.ignoreUsers);
         notifyFor = parseIdList(settings.store.notifyFor);
-        streamerModeEnabled = Boolean(getUserSetting("streamer_mode", false));
-        activeToastExpiries = [];
+        streamerModeEnabled = Boolean(getLegacyUserSetting("streamer_mode", false));
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
         const st = PresenceStore.getStatus();
@@ -237,7 +265,6 @@ definePlugin({
         selfId = null;
         selfStatus = "online";
         streamerModeEnabled = false;
-        activeToastExpiries = [];
         friends.clear();
         channels.clear();
         guildSettings.clear();
@@ -323,7 +350,7 @@ definePlugin({
             if (ignoredUsers.includes(msg.author.id)) return;
             const currentStatus = selfStatus || PresenceStore.getStatus()?.status || "online";
             if (settings.store.respectDoNotDisturb && currentStatus === "dnd") return;
-            if (settings.store.disableInStreamerMode && (streamerModeEnabled || Boolean(getUserSetting("streamer_mode", false)))) return;
+            if (settings.store.disableInStreamerMode && (streamerModeEnabled || Boolean(getLegacyUserSetting("streamer_mode", false)))) return;
 
             const cachedStoreCh = ChannelStore.getChannel(msg.channel_id);
             const ch: ChannelInfo = channels.get(msg.channel_id) ?? (cachedStoreCh
@@ -354,13 +381,6 @@ definePlugin({
                 if (dmMutedChannels.has(ch.id)) return;
             }
 
-            const now = Date.now();
-            const timeoutMs = Math.max(1, settings.store.timeout || 5) * 1000;
-            const maxVisible = Math.max(1, settings.store.maxNotifications || 3);
-            activeToastExpiries = activeToastExpiries.filter(exp => exp > now);
-            if (activeToastExpiries.length >= maxVisible) return;
-            activeToastExpiries.push(now + timeoutMs);
-
             const author = msg.author.global_name || msg.author.username || "Unknown";
             let place = "";
             if (ch.guildId) {
@@ -382,7 +402,14 @@ definePlugin({
                 else if (Array.isArray(msg.sticker_items) && msg.sticker_items.length > 0) body = "[Sticker]";
                 else if (Array.isArray(msg.embeds) && msg.embeds.length > 0) body = "[Embed]";
             }
-            showToast?.(`${author}${place}: ${body}`);
+            showNotification({
+                title: `${author}${place}`,
+                body,
+                icon: avatarUrl(msg.author),
+                noPersist: true,
+                toast: toastOptions(),
+                onClick: () => openChannel?.(ch.id, ch.guildId),
+            });
         },
     },
 });

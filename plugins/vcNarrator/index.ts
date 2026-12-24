@@ -1,11 +1,9 @@
-import { definePluginSettings, migrateSettingsFromPlugin } from "@api/Settings";
-import * as Storage from "@api/Storage";
+import { definePluginSettings, migrateSettingFromStorage, migrateSettingsFromPlugin } from "@api/Settings";
 import { ChannelStore, GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { speak } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
-const VOICE_KEY = "selectedVoice";
 const STAGE_CHANNEL_TYPE = 13;
 
 interface UserIdentity {
@@ -52,7 +50,7 @@ function formatTemplate(
 
 function narrate(text: string): void {
     if (!text) return;
-    const voice = Storage.get<string>(VOICE_KEY, "");
+    const voice = settings.store.voice;
     const rawRate = Number(settings.store.rate);
     const rawVolume = Number(settings.store.volume);
     const rate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
@@ -62,44 +60,33 @@ function narrate(text: string): void {
 
 const SAMPLE_TYPES = ["join", "leave", "move", "mute", "unmute", "deafen", "undeafen"] as const;
 
+function handleAction(action: string, value?: string) {
+    if (action === "setVoice") {
+        settings.store.voice = (value ?? "").trim();
+    } else if (action.startsWith("sample:")) {
+        const key = `${action.slice("sample:".length)}Message` as keyof typeof settings.store;
+        const tmpl = settings.store[key];
+        if (typeof tmpl === "string") {
+            const me = UserStore.getCurrentUser();
+            const uname = me?.username || "Kittycord";
+            narrate(formatTemplate(tmpl, uname, "general", me?.global_name || uname, uname));
+        }
+    }
+}
+
 const settings = definePluginSettings({
     voice: {
         type: OptionType.COMPONENT,
+        default: "" as string,
         render: (): Equicord.UiNode => ({
             type: "stack",
             gap: 8,
             children: [
-                { type: "text", text: "You can customise the spoken messages below. You can disable specific messages by setting them to nothing" },
-                { type: "text", text: "The special placeholders {{USER}}, {{DISPLAY_NAME}}, {{NICKNAME}} and {{CHANNEL}} will be replaced with the user's name (nothing if it's yourself), the user's display name, the user's nickname on current server and the channel's name respectively" },
-                { type: "heading", title: "Play Example Sounds" },
-                {
-                    type: "row",
-                    gap: 6,
-                    wrap: true,
-                    children: SAMPLE_TYPES.map((t): Equicord.UiNode => ({
-                        type: "button",
-                        id: `vcn-sample-${t}`,
-                        label: t.charAt(0).toUpperCase() + t.slice(1),
-                        action: `sample:${t}`,
-                    })),
-                },
                 { type: "heading", title: "Voice" },
-                { type: "input", id: "vcn-voice", value: Storage.get<string>(VOICE_KEY, ""), placeholder: "Select a voice", action: "setVoice" },
+                { type: "input", id: "vcn-voice", value: settings.store.voice, placeholder: "Select a voice", action: "setVoice" },
             ],
         }),
-        onAction: (action, value) => {
-            if (action === "setVoice") {
-                Storage.set(VOICE_KEY, (value ?? "").trim());
-            } else if (action.startsWith("sample:")) {
-                const key = `${action.slice("sample:".length)}Message` as keyof typeof settings.store;
-                const tmpl = settings.store[key];
-                if (typeof tmpl === "string") {
-                    const me = UserStore.getCurrentUser();
-                    const uname = me?.username || "Kittycord";
-                    narrate(formatTemplate(tmpl, uname, "general", me?.global_name || uname, uname));
-                }
-            }
-        },
+        onAction: handleAction,
     },
     volume: {
         type: OptionType.SLIDER,
@@ -236,6 +223,28 @@ definePlugin({
     isVencord: true,
     tags: ["Voice", "Accessibility"],
     settings,
+    settingsAboutComponent(): Equicord.UiNode {
+        return {
+            type: "stack", gap: 8,
+            children: [
+                { type: "text", text: "You can customise the spoken messages below. You can disable specific messages by setting them to nothing" },
+                { type: "text", text: "The special placeholders {{USER}}, {{DISPLAY_NAME}}, {{NICKNAME}} and {{CHANNEL}} will be replaced with the user's name (nothing if it's yourself), the user's display name, the user's nickname on current server and the channel's name respectively" },
+                { type: "heading", title: "Play Example Sounds" },
+                {
+                    type: "row",
+                    gap: 6,
+                    wrap: true,
+                    children: SAMPLE_TYPES.map((t): Equicord.UiNode => ({
+                        type: "button",
+                        id: `vcn-sample-${t}`,
+                        label: t.charAt(0).toUpperCase() + t.slice(1),
+                        action: `sample:${t}`,
+                    })),
+                },
+            ],
+        };
+    },
+    onAboutAction: handleAction,
 
     start() {
         const me = UserStore.getCurrentUser();
@@ -362,3 +371,5 @@ definePlugin({
         },
     },
 });
+
+migrateSettingFromStorage("voice", "selectedVoice", voice => typeof voice === "string");

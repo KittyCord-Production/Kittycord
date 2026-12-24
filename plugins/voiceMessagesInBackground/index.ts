@@ -1,6 +1,4 @@
 import { createAudioPlayer } from "@api/AudioPlayer";
-import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
-import { addMessagePopoverButton } from "@api/MessagePopover";
 import { ChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { showToast } from "@utils/native";
@@ -28,11 +26,8 @@ interface ActiveBackgroundVoice {
 
 let pluginRunning = false;
 let voicePlaybackSpeed = 1;
-let lastVoice: VoiceAttachmentMeta | null = null;
 let active: ActiveBackgroundVoice | null = null;
 let endTimer: number | null = null;
-let unregHeaderBar: (() => void) | null = null;
-let unregPopover: (() => void) | null = null;
 
 function formatSecs(seconds: number): string {
     const clamped = Math.max(0, Math.floor(seconds));
@@ -89,28 +84,6 @@ function findVoiceMeta(msg: Record<string, any> | undefined, fallbackChannelId?:
     };
 }
 
-function updateHeaderButton(): void {
-    if (!active) {
-        updateHeaderBarButton("voice-messages-in-background", {
-            icon: "icons/Microphone.svg",
-            tooltip: "Voice Messages In-Background (idle)",
-            active: false,
-            color: "default",
-        });
-        return;
-    }
-    const ch = active.channelId ? ChannelStore.getChannel(active.channelId) : undefined;
-    const chLabel = ch?.name ? `#${ch.name}` : "Direct message";
-    const pos = formatSecs(currentPosition(active));
-    const timeStr = active.durationSecs > 0 ? `${pos}/${formatSecs(active.durationSecs)}` : pos;
-    updateHeaderBarButton("voice-messages-in-background", {
-        icon: active.paused ? "icons/Play.svg" : "icons/Pause.svg",
-        tooltip: `${active.paused ? "Resume" : "Pause"} voice message (${chLabel} · ${timeStr} · ${active.speed}x)`,
-        active: !active.paused,
-        color: active.paused ? "default" : "brand",
-    });
-}
-
 function stopPlayback(): void {
     clearEndTimer();
     if (!active) return;
@@ -121,7 +94,6 @@ function stopPlayback(): void {
         // ignore cleanup errors
     }
     active = null;
-    updateHeaderButton();
 }
 
 function startPlayback(meta: VoiceAttachmentMeta, speed = voicePlaybackSpeed): void {
@@ -139,21 +111,11 @@ function startPlayback(meta: VoiceAttachmentMeta, speed = voicePlaybackSpeed): v
         paused: false,
         player,
     };
-    lastVoice = meta;
     scheduleEndTimer();
-    updateHeaderButton();
 }
 
 function togglePlayback(): void {
-    if (!active) {
-        if (lastVoice) {
-            startPlayback(lastVoice, voicePlaybackSpeed);
-            showToast?.("Playing latest voice message in background", "info");
-        } else {
-            showToast?.("No voice message loaded for background playback", "info");
-        }
-        return;
-    }
+    if (!active) return;
     if (active.paused) {
         active.updatedAt = Date.now();
         active.player.play();
@@ -166,7 +128,6 @@ function togglePlayback(): void {
         active.paused = true;
         clearEndTimer();
     }
-    updateHeaderButton();
 }
 
 definePlugin({
@@ -175,57 +136,57 @@ definePlugin({
     tags: ["Voice", "Media", "Chat"],
     authors: [EquicordDevs.ELJoOker],
 
+    headerBarButton: {
+        icon: "icons/Microphone.svg",
+        location: "channeltoolbar",
+        priority: 30,
+        render() {
+            if (!active) return null;
+            const ch = active.channelId ? ChannelStore.getChannel(active.channelId) : undefined;
+            const chLabel = ch?.name ? `#${ch.name}` : "Direct message";
+            const pos = formatSecs(currentPosition(active));
+            const timeStr = active.durationSecs > 0 ? `${pos}/${formatSecs(active.durationSecs)}` : pos;
+            return {
+                icon: active.paused ? "icons/Play.svg" : "icons/Pause.svg",
+                tooltip: `${active.paused ? "Resume" : "Pause"} voice message (${chLabel} · ${timeStr} · ${active.speed}x)`,
+                active: !active.paused,
+                color: active.paused ? "default" : "brand",
+                onClick() {
+                    togglePlayback();
+                },
+            };
+        },
+    },
+
+    messagePopoverButton: {
+        icon: "icons/Waveform.svg",
+        render(message) {
+            if (message.author && !findVoiceMeta(message)) return null;
+            return {
+                label: "Play Voice Message in Background",
+                icon: "icons/Waveform.svg",
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
+                    if (!pluginRunning) return;
+                    const meta = findVoiceMeta(msg, event.channelId);
+                    if (!meta) {
+                        showToast?.("VoiceMessagesInBackground: no voice attachment on this message.", "info");
+                        return;
+                    }
+                    startPlayback(meta, voicePlaybackSpeed);
+                    showToast?.("Playing voice message in background", "success");
+                },
+            };
+        },
+    },
+
     start() {
         pluginRunning = true;
-        unregHeaderBar = addHeaderBarButton("voice-messages-in-background", {
-            location: "channeltoolbar",
-            priority: 30,
-            icon: "icons/Microphone.svg",
-            tooltip: "Voice Messages In-Background (idle)",
-            active: false,
-            color: "default",
-            onClick() {
-                togglePlayback();
-            },
-        });
-
-        const onPlayMessage = async (event: Equicord.UiClickEvent) => {
-            const msg = await getContextMessage(event);
-            if (!pluginRunning) return;
-            const meta = findVoiceMeta(msg, event.channelId);
-            if (!meta) {
-                showToast?.("VoiceMessagesInBackground: no voice attachment on this message.", "info");
-                return;
-            }
-            startPlayback(meta, voicePlaybackSpeed);
-            showToast?.("Playing voice message in background", "success");
-        };
-
-        unregPopover = addMessagePopoverButton("vmib-play", {
-            icon: "icons/Waveform.svg",
-            tooltip: "Play Voice Message in Background",
-            color: "default",
-            onClick: onPlayMessage,
-        });
     },
 
     stop() {
         pluginRunning = false;
         stopPlayback();
-        unregHeaderBar?.();
-        unregHeaderBar = null;
-        unregPopover?.();
-        unregPopover = null;
-        lastVoice = null;
         voicePlaybackSpeed = 1;
-    },
-
-    gateway: {
-        MESSAGE_CREATE(data: Record<string, any>) {
-            const meta = findVoiceMeta(data);
-            if (meta) {
-                lastVoice = meta;
-            }
-        },
     },
 });

@@ -4,8 +4,10 @@ use super::surface_style_layout::ComputedFields;
 use crate::utils::image::Image;
 
 struct Sites {
+    children: Option<usize>,
     resolver: usize,
     element_id: usize,
+    div_interactivity: usize,
     fields: ComputedFields,
     ancestry: Result<AncestrySites, String>,
     pointer_hits: Option<PointerHits>,
@@ -101,9 +103,11 @@ fn locate(image: &Image) -> Result<Sites, String> {
         .map_err(|_| "GPUI Div ancestry unavailable")
         .and_then(|drawable| super::surface_offset::OffsetStack::resolve(image, drawable.prepaint));
     Ok(Sites {
+        children: super::surface_layers::children_field(image, &basics).ok(),
         offset_stack,
         resolver: resolver.entry,
         element_id,
+        div_interactivity: resolver.div_interactivity,
         fields,
         pointer_hits: PointerHits::locate_native(image, resolver.entry),
         ancestry,
@@ -134,6 +138,7 @@ unsafe fn apply_style(
             let state = super::surface_css::State {
                 hovered,
                 focus_within: super::surface_refs::focus_within(window, inter as usize, name, key),
+                ..Default::default()
             };
             super::surface_refs::render_providers(name);
             super::surface_css::apply_native(out, &sites.fields, window, app, inter as usize, name, key, state);
@@ -194,7 +199,7 @@ mod runtime {
                 {
                     crate::log(&format!("surface classes: sprite scaling unavailable, {error}"));
                 }
-                if let Err(error) = super::super::surface_grid::install(image) {
+                if let Err(error) = super::super::surface_grid::install(image, &sites.fields) {
                     crate::log(&format!("surface classes: grid templates unavailable, {error}"));
                 }
             }
@@ -261,9 +266,12 @@ mod runtime {
         // SAFETY: forward the original live Window and App.
         surface_refs::draw(window, false, false, || unsafe {
             super::super::surface_scene::with_native_draw(window, || {
-                super::super::surface_native_hits::transform::with_draw(window, || original(window, app))
+                super::super::surface_native_hits::transform::with_draw(window, || {
+                    super::super::render_with_app(app as *mut _, || original(window, app))
+                })
             })
         });
+        crate::components::theme_engine::window_drawn();
     }
 
     fn install_pointer(sites: &'static Sites) -> Result<(), String> {
@@ -284,7 +292,11 @@ mod runtime {
         let hook = unsafe {
             Hook::install(
                 focus.registration,
-                register_focus as *const () as usize,
+                if focus.tree_offset.is_some() {
+                    register_tree_focus as *const () as usize
+                } else {
+                    register_focus as *const () as usize
+                },
                 &REGISTER_FOCUS,
             )?
         };
@@ -307,9 +319,12 @@ mod runtime {
                 // SAFETY: the original receives the same live Window and App.
                 let token = unsafe {
                     super::super::surface_scene::with_native_draw(window, || {
-                        super::super::surface_native_hits::transform::with_draw(window, || original(window, app))
+                        super::super::surface_native_hits::transform::with_draw(window, || {
+                            super::super::render_with_app(app as *mut _, || original(window, app))
+                        })
                     })
                 };
+                crate::components::theme_engine::window_drawn();
                 if let Some(hits) = hits.filter(|_| tracks_targets) {
                     // SAFETY: the current draw owns the rendered GPUI frame.
                     if let Some(ids) = unsafe { hits.live_ids(window) } {
@@ -323,6 +338,23 @@ mod runtime {
                 token
             },
         )
+    }
+
+    unsafe extern "C-unwind" fn register_tree_focus(tree: usize, generation: u32, key: u32) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(offset) = SITES.get().and_then(|sites| sites.focus.as_ref().ok()?.tree_offset)
+                && let Some(window) = tree.checked_sub(offset)
+                && surface_refs::collecting_focus(window)
+            {
+                surface_refs::register_focus([generation, key]);
+            }
+        }));
+        // SAFETY: the verified tree method takes the two focus words in separate registers.
+        unsafe {
+            let original: unsafe extern "C-unwind" fn(usize, u32, u32) =
+                std::mem::transmute(REGISTER_FOCUS.load(Ordering::Acquire));
+            original(tree, generation, key);
+        }
     }
 
     unsafe extern "C-unwind" fn register_focus(window: usize, handle: *const [u32; 2], app: usize) {
@@ -443,8 +475,9 @@ mod runtime {
         result
     }
 
-    unsafe fn ancestry_scope(drawable: *const u8) -> Option<surface_css::ElementScope> {
-        if drawable.is_null() || !surface_css::needs_ancestry() {
+    unsafe fn ancestry_scope(drawable: *mut u8, layout_app: Option<usize>) -> Option<surface_css::ElementScope> {
+        let track = surface_css::needs_ancestry();
+        if drawable.is_null() || (layout_app.is_none() && !track) {
             return None;
         }
         let sites = SITES.get()?;
@@ -460,11 +493,43 @@ mod runtime {
                 if inter.is_null() {
                     return None;
                 }
-                Some(super::super::surface_identity::with_id(
-                    inter.add(sites.element_id),
-                    IMAGE.get(),
-                    |id, _| surface_css::enter(inter as usize, id),
-                ))
+                let id = inter.add(sites.element_id);
+                if !track && !matches!(id.read(), 2 | 5) {
+                    return None;
+                }
+                super::super::surface_identity::with_id(id, IMAGE.get(), |id, key| {
+                    if matches!(id, "badge-directory-content" | "badge-detail-scroller")
+                        && let Some(app) = layout_app
+                        && super::super::is_ready()
+                    {
+                        let div = drawable.add(ancestry.interactivity - sites.div_interactivity);
+                        crate::plugin_api::badges::row::append_directory(div.cast(), app, id, key);
+                    }
+                    let scope = track.then(|| {
+                        surface_css::enter(inter as usize, id, drawable as usize, &[], || {
+                            sites
+                                .children
+                                .map(|field| {
+                                    let div = drawable.add(ancestry.interactivity - sites.div_interactivity);
+                                    super::super::surface_layers::child_positions(div.cast(), field)
+                                })
+                                .unwrap_or_default()
+                        })
+                    });
+                    if surface_css::has_child_rules()
+                        && let (Some(app), Some(field)) = (layout_app, sites.children)
+                    {
+                        let div = drawable.add(ancestry.interactivity - sites.div_interactivity);
+                        super::super::surface_layers::style_children(
+                            div.cast(),
+                            sites.div_interactivity,
+                            field,
+                            inter as usize,
+                            app,
+                        );
+                    }
+                    scope
+                })
             }
         }))
         .ok()
@@ -483,7 +548,7 @@ mod runtime {
             });
         let _grid = super::super::surface_grid::enter_layout(identity);
         // SAFETY: the hooked native method received a live Drawable<Div>.
-        let _scope = unsafe { ancestry_scope(drawable) };
+        let _scope = unsafe { ancestry_scope(drawable, Some(app)) };
         // SAFETY: the validated Drawable layout method returns its native LayoutId.
         let original: Layout = unsafe { std::mem::transmute(LAYOUT.load(Ordering::Acquire)) };
         // SAFETY: these unchanged arguments belong to the native call.
@@ -494,7 +559,7 @@ mod runtime {
 
     unsafe extern "C-unwind" fn prepaint(drawable: *mut u8, window: usize, app: usize) {
         // SAFETY: the hooked native method received a live Drawable<Div>.
-        let _scope = unsafe { ancestry_scope(drawable) };
+        let _scope = unsafe { ancestry_scope(drawable, None) };
         let _offset = SITES.get().and_then(|sites| {
             let stack = sites.offset_stack.as_ref().ok()?;
             let ancestry = sites.ancestry.as_ref().ok()?;
@@ -528,7 +593,7 @@ mod runtime {
             unsafe { super::super::surface_scene::enter_paint(window, identity) }
         });
         // SAFETY: the hooked native method received a live Drawable<Div>.
-        let _scope = unsafe { ancestry_scope(drawable) };
+        let _scope = unsafe { ancestry_scope(drawable, None) };
         // SAFETY: the trampoline is the verified Drawable paint method.
         let original: DrawPhase = unsafe { std::mem::transmute(PAINT.load(Ordering::Acquire)) };
         // SAFETY: these unchanged arguments belong to the native call.

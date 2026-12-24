@@ -1,6 +1,5 @@
 import { ChannelStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const DOUBLE_CLICK_WINDOW_MS = 500;
@@ -75,9 +74,6 @@ definePlugin({
                 clickTimers.delete(targetId);
             }, DOUBLE_CLICK_WINDOW_MS);
             clickTimers.set(targetId, { timeout, count: 1 });
-
-            const chName = ch?.name ? `#${ch.name}` : "voice channel";
-            showToast?.(`Click again to join ${chName}`, "info");
             return false;
         },
     },

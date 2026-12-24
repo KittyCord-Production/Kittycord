@@ -102,6 +102,7 @@ fn toggle() {
         lock(&QUERY).clear();
         Gpui.reset_menu_scroll(PLUGIN_ROWS);
         Gpui.reset_menu_navigation();
+        crate::bridge::refresh_toolbox();
         Some(Page::Home)
     };
 }

@@ -1,14 +1,10 @@
-import { addContextMenuItem } from "@api/ContextMenu";
-import * as DataStore from "@api/DataStore";
-import { pickJson, saveJson } from "@api/Files";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
-import definePlugin, { OptionType } from "@utils/types";
-
-const STORE_KEY = "EditUsers_overrides";
+import definePlugin from "@utils/types";
 
 const enum OverrideFlags {
     None = 0,
@@ -33,30 +29,34 @@ interface CosmeticOverride {
 }
 
 interface UserOverride {
-    username?: string;
-    usernameColor?: string;
-    avatarUrl?: string;
-    bannerUrl?: string;
-    bannerColor?: string;
-    pronouns?: string;
-    decoration?: string | CosmeticOverride;
-    profileEffect?: string | CosmeticOverride;
-    nameplate?: string | CosmeticOverride;
-    profileFrame?: string | CosmeticOverride;
-    tag?: UserTag;
-    flags?: OverrideFlags;
+    username: string;
+    usernameColor: string;
+    avatarUrl: string;
+    bannerUrl: string;
+    bannerColor: string;
+    pronouns: string;
+    decoration: string | CosmeticOverride;
+    profileEffect: string | CosmeticOverride;
+    nameplate: string | CosmeticOverride;
+    profileFrame: string | CosmeticOverride;
+    tag: UserTag;
+    flags: OverrideFlags;
 }
 
-const FLAG_DEFS: readonly { key: string; flag: OverrideFlags; label: string; }[] = [
-    { key: "disableNicks", flag: OverrideFlags.DisableNicks, label: "Hide server nicknames" },
-    { key: "preferServerNicks", flag: OverrideFlags.PreferServerNicks, label: "Prefer server nicknames over override" },
-    { key: "overrideRoleColor", flag: OverrideFlags.OverrideRoleColor, label: "Override server role colours" },
-    { key: "useDefaultAvatar", flag: OverrideFlags.UseDefaultAvatar, label: "Use Discord's default avatar" },
-    { key: "disableServerAvatars", flag: OverrideFlags.DisableServerAvatars, label: "Hide server avatars" },
-    { key: "keepServerAvatar", flag: OverrideFlags.KeepServerAvatar, label: "Prefer server avatars over override" },
-    { key: "disableServerBanners", flag: OverrideFlags.DisableServerBanners, label: "Hide server banners" },
-    { key: "keepServerBanner", flag: OverrideFlags.KeepServerBanner, label: "Prefer server banners over override" },
-];
+const TABS = [
+    { id: "name", label: "Display Name" },
+    { id: "avatar", label: "Avatar" },
+    { id: "banner", label: "Banner" },
+    { id: "profile", label: "Profile" },
+] as const;
+
+type Tab = typeof TABS[number]["id"];
+
+const GUILD_OPTIONS = {
+    name: [OverrideFlags.DisableNicks, OverrideFlags.PreferServerNicks, "nicknames"],
+    avatar: [OverrideFlags.DisableServerAvatars, OverrideFlags.KeepServerAvatar, "avatars"],
+    banner: [OverrideFlags.DisableServerBanners, OverrideFlags.KeepServerBanner, "banners"],
+} as const;
 
 const TAG_OPTIONS: readonly { label: string; value: UserTag; }[] = [
     { label: "Default", value: "" },
@@ -67,54 +67,28 @@ const TAG_OPTIONS: readonly { label: string; value: UserTag; }[] = [
     { label: "Hide tag", value: "NONE" },
 ];
 
-let overrides: Record<string, UserOverride> = {};
-let editorUserId = "";
-let active = false;
-let currentRunId = 0;
-const cleanups: (() => void)[] = [];
+const emptyOverride: UserOverride = Object.freeze({
+    username: "",
+    usernameColor: "",
+    avatarUrl: "",
+    bannerUrl: "",
+    bannerColor: "",
+    pronouns: "",
+    decoration: "",
+    profileEffect: "",
+    nameplate: "",
+    profileFrame: "",
+    tag: "",
+    flags: OverrideFlags.None,
+});
 
 function hasFlag(flags: OverrideFlags | undefined, flag: OverrideFlags): boolean {
     return Boolean((flags ?? 0) & flag);
 }
 
-function normalizeHex(raw: string): string {
-    const clean = raw.trim().replace(/^#/, "");
-    return /^[0-9a-fA-F]{6}$/.test(clean) ? clean.toLowerCase() : "";
-}
-
-function isEmptyOverride(ov: UserOverride): boolean {
-    return !ov.username &&
-        !ov.usernameColor &&
-        !ov.avatarUrl &&
-        !ov.bannerUrl &&
-        !ov.bannerColor &&
-        !ov.pronouns &&
-        !ov.decoration &&
-        !ov.profileEffect &&
-        !ov.nameplate &&
-        !ov.profileFrame &&
-        !ov.tag &&
-        !(ov.flags ?? 0);
-}
-
-function saveOverrides(): void {
-    void DataStore.set(STORE_KEY, overrides);
-}
-
-function updateUserOverride(userId: string, updater: (ov: UserOverride) => void): void {
-    const next: UserOverride = { ...(overrides[userId] ?? {}) };
-    updater(next);
-    if (isEmptyOverride(next)) {
-        delete overrides[userId];
-    } else {
-        overrides[userId] = next;
-    }
-    saveOverrides();
-}
-
 function getEffectiveName(userId: string | undefined, nickname?: string | null): string | undefined {
     if (!userId) return nickname ?? undefined;
-    const ov = overrides[userId];
+    const ov = settings.plain.users?.[userId];
     if (!ov) return nickname ?? undefined;
     if (hasFlag(ov.flags, OverrideFlags.DisableNicks)) {
         return ov.username || undefined;
@@ -127,7 +101,7 @@ function getEffectiveName(userId: string | undefined, nickname?: string | null):
 
 function applyToUserObject(user: Record<string, any> | undefined): boolean {
     if (!user || typeof user.id !== "string") return false;
-    const ov = overrides[user.id];
+    const ov = settings.plain.users?.[user.id];
     if (!ov) return false;
     let changed = false;
     if (ov.username) {
@@ -173,7 +147,7 @@ function applyToUserObject(user: Record<string, any> | undefined): boolean {
 
 function applyToMember(userId: string | undefined, member: Record<string, any> | undefined): boolean {
     if (!userId || !member || typeof member !== "object") return false;
-    const ov = overrides[userId];
+    const ov = settings.plain.users?.[userId];
     if (!ov) return false;
     let changed = false;
     const nextNick = getEffectiveName(userId, member.nick);
@@ -226,186 +200,138 @@ function applyToMessage(data: Record<string, any>): boolean {
     return changed;
 }
 
-async function exportOverridesBackup(): Promise<void> {
-    const ok = await saveJson("edit-users-overrides.json", JSON.stringify(overrides, null, 2));
-    if (ok) showToast?.(`Exported ${Object.keys(overrides).length} user override(s).`, "success");
-}
+const settings = definePluginSettings({}).withPrivateSettings<{
+    users?: Record<string, Partial<UserOverride>>;
+}>();
 
-async function importOverridesBackup(): Promise<void> {
-    const raw = await pickJson();
-    if (!raw) return;
-    try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            showToast?.("Backup must be a JSON object mapping user IDs to overrides.", "danger");
-            return;
-        }
-        let count = 0;
-        for (const [uid, entry] of Object.entries(parsed)) {
-            if (!/^\d{17,20}$/.test(uid) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-            overrides[uid] = { ...(overrides[uid] ?? {}), ...(entry as UserOverride) };
-            count++;
-        }
-        saveOverrides();
-        showToast?.(`Imported overrides for ${count} ${count === 1 ? "user" : "users"}.`, "success");
-    } catch {
-        showToast?.("Failed to parse EditUsers backup JSON.", "danger");
-    }
-}
+function openUserEditModal(userId: string): void {
+    const user = UserStore.getUser(userId);
+    const original: UserOverride = { ...emptyOverride, ...settings.plain.users?.[userId] };
+    let override: UserOverride = { ...original };
+    let tab: Tab = "name";
+    let error: { tab?: Tab; message: string; } | undefined;
 
-const settings = definePluginSettings({
-    userOverridesEditor: {
-        type: OptionType.COMPONENT,
-        description: "Manage local user appearance overrides and import/export backups.",
-        render(): Equicord.UiNode {
-            const entries = Object.entries(overrides);
-            const selectedId = editorUserId.trim();
-            const current: UserOverride = selectedId ? (overrides[selectedId] ?? {}) : {};
+    const toggleFlag = (flag: OverrideFlags, value: string) => {
+        const enabled = value === "true" || (value !== "false" && !hasFlag(override.flags, flag));
+        override.flags = enabled ? override.flags | flag : override.flags & ~flag;
+    };
 
-            const children: Equicord.UiNode[] = [
-                {
-                    type: "heading",
-                    title: "Edit Users",
-                    description: `${entries.length} user override(s) saved locally. Back up or edit overrides below.`,
-                },
-                {
-                    type: "row",
-                    gap: 8,
-                    wrap: true,
-                    children: [
-                        { type: "button", id: "eu-import", label: "Import Backup", icon: "icons/Download.svg", variant: "secondary", action: "import" },
-                        { type: "button", id: "eu-export", label: "Export Backup", icon: "icons/CloudUpload.svg", variant: "secondary", action: "export" },
-                    ],
-                },
-                { type: "divider" },
-                {
-                    type: "input",
-                    id: "eu-user-id",
-                    value: editorUserId,
-                    placeholder: "Target User ID (snowflake)",
-                    action: "set-user-id",
-                },
-            ];
-
-            if (entries.length > 0) {
-                children.push({
-                    type: "select",
-                    id: "eu-pick-existing",
-                    value: overrides[selectedId] ? selectedId : "",
-                    options: [
-                        { label: "Select an edited user...", value: "" },
-                        ...entries.map(([id, ov]) => ({
-                            label: `${ov.username || UserStore.getUser(id)?.username || id} (${id})`,
-                            value: id,
-                        })),
-                    ],
-                    action: "select-existing",
-                });
-            }
-
-            if (/^\d{1,20}$/.test(selectedId)) {
+    const buildBody = (): Equicord.UiNode => {
+        const children: Equicord.UiNode[] = [{ type: "tabs", items: TABS, active: tab, action: "tab" }];
+        if (error && (!error.tab || error.tab === tab)) children.push({ type: "notice", color: "danger", text: error.message });
+        if (tab === "name") {
+            children.push(
+                { type: "heading", title: "Display Name" },
+                { type: "input", id: "username", value: override.username, placeholder: user?.global_name || user?.username || "", action: "username" },
+                { type: "heading", title: "Username Colour" },
+                { type: "color", id: "usernameColor", value: override.usernameColor ? `#${override.usernameColor}` : "", placeholder: "Default", action: "usernameColor" },
+                { type: "switch", id: "overrideRoleColor", label: "Override server role colours", description: "Use the custom username colour even when the user has a coloured role.", value: hasFlag(override.flags, OverrideFlags.OverrideRoleColor), disabled: !override.usernameColor, action: "overrideRoleColor" },
+            );
+        } else if (tab === "avatar" || tab === "banner") {
+            const useDefault = tab === "avatar" && hasFlag(override.flags, OverrideFlags.UseDefaultAvatar);
+            const urlKey = tab === "avatar" ? "avatarUrl" : "bannerUrl";
+            children.push({ type: "heading", title: tab === "avatar" ? "Avatar Image" : "Banner Image" });
+            if (useDefault) {
+                children.push({ type: "text", text: "Using Discord's default avatar.", color: "muted" });
+            } else {
                 children.push(
-                    { type: "input", id: "eu-name", value: current.username ?? "", placeholder: "Display Name override", action: "set-username" },
-                    { type: "color", id: "eu-color", value: current.usernameColor ? `#${current.usernameColor}` : "", placeholder: "Username Colour (#rrggbb)", action: "set-color" },
-                    { type: "input", id: "eu-pronouns", value: current.pronouns ?? "", placeholder: "Pronouns override", action: "set-pronouns" },
-                    { type: "color", id: "eu-banner-color", value: current.bannerColor ? `#${current.bannerColor}` : "", placeholder: "Banner Colour (#rrggbb)", action: "set-banner-color" },
-                    { type: "input", id: "eu-avatar-url", value: current.avatarUrl ?? "", placeholder: "Optional Avatar URL (https://...)", action: "set-avatar-url" },
-                    { type: "input", id: "eu-banner-url", value: current.bannerUrl ?? "", placeholder: "Optional Banner URL (https://...)", action: "set-banner-url" },
-                    {
-                        type: "select",
-                        id: "eu-tag",
-                        value: current.tag ?? "",
-                        options: TAG_OPTIONS.map(t => ({ label: `Message Tag: ${t.label}`, value: t.value })),
-                        action: "set-tag",
-                    },
-                    ...FLAG_DEFS.map<Equicord.UiNode>(f => ({
-                        type: "switch",
-                        id: `eu-flag-${f.key}`,
-                        label: f.label,
-                        value: hasFlag(current.flags, f.flag),
-                        action: `toggle-flag:${f.key}`,
-                    })),
-                    {
-                        type: "row",
-                        gap: 8,
-                        children: [
-                            { type: "button", id: "eu-reset-user", label: "Reset All", variant: "danger_secondary", action: "reset-user" },
-                        ],
-                    },
+                    { type: "input", id: urlKey, value: override[urlKey], placeholder: `Optional ${tab} URL`, action: urlKey },
+                    { type: "button", id: "resetImage", label: "Reset Image", variant: "secondary", disabled: !override[urlKey], action: "resetImage" },
                 );
             }
-
-            return { type: "stack", gap: 8, children };
-        },
-        onAction(action, value) {
-            if (action === "import") { void importOverridesBackup(); return; }
-            if (action === "export") { void exportOverridesBackup(); return; }
-            if (action === "set-user-id" || action === "select-existing") {
-                editorUserId = (value ?? "").replace(/\D/g, "");
-                return;
+            if (tab === "avatar") {
+                children.push({ type: "switch", id: "useDefaultAvatar", label: "Use Discord’s default avatar", description: "Show the default Discord avatar for this user in every server and DM.", value: useDefault, action: "useDefaultAvatar" });
+            } else {
+                children.push(
+                    { type: "heading", title: "Banner Colour" },
+                    { type: "color", id: "bannerColor", value: override.bannerColor ? `#${override.bannerColor}` : "", placeholder: "Default", action: "bannerColor" },
+                );
             }
-            const uid = editorUserId.trim();
-            if (!uid) return;
-            if (action === "reset-user") {
-                delete overrides[uid];
-                saveOverrides();
-                showToast?.(`Cleared overrides for ${uid}.`, "info");
-                return;
-            }
-            if (action === "set-username") {
-                updateUserOverride(uid, ov => { ov.username = (value ?? "").trim() || undefined; });
-            } else if (action === "set-color") {
-                const hex = normalizeHex(value ?? "");
-                updateUserOverride(uid, ov => { ov.usernameColor = hex || undefined; });
-            } else if (action === "set-pronouns") {
-                updateUserOverride(uid, ov => { ov.pronouns = (value ?? "").trim() || undefined; });
-            } else if (action === "set-banner-color") {
-                const hex = normalizeHex(value ?? "");
-                updateUserOverride(uid, ov => { ov.bannerColor = hex || undefined; });
-            } else if (action === "set-avatar-url") {
-                const url = (value ?? "").trim();
-                if (!url || /^https?:\/\//i.test(url)) {
-                    updateUserOverride(uid, ov => { ov.avatarUrl = url || undefined; });
-                }
-            } else if (action === "set-banner-url") {
-                const url = (value ?? "").trim();
-                if (!url || /^https?:\/\//i.test(url)) {
-                    updateUserOverride(uid, ov => { ov.bannerUrl = url || undefined; });
-                }
-            } else if (action === "set-tag") {
-                const tag = (value ?? "") as UserTag;
-                updateUserOverride(uid, ov => { ov.tag = tag || undefined; });
-            } else if (action.startsWith("toggle-flag:")) {
-                const key = action.slice("toggle-flag:".length);
-                const def = FLAG_DEFS.find(f => f.key === key);
-                if (!def) return;
-                const enabled = value === "true";
-                updateUserOverride(uid, ov => {
-                    const prev = ov.flags ?? OverrideFlags.None;
-                    ov.flags = enabled ? (prev | def.flag) : (prev & ~def.flag);
-                });
-            }
-        },
-    },
-});
+        } else {
+            children.push(
+                { type: "heading", title: "Pronouns" },
+                { type: "input", id: "pronouns", value: override.pronouns, placeholder: "Enter pronouns", action: "pronouns" },
+                { type: "divider" },
+                { type: "heading", title: "Message Tag" },
+                { type: "select", id: "tag", value: override.tag, options: TAG_OPTIONS, action: "tag" },
+            );
+        }
+        if (tab !== "profile") {
+            const [hideFlag, preferFlag, noun] = GUILD_OPTIONS[tab];
+            const disabled = tab === "avatar" && hasFlag(override.flags, OverrideFlags.UseDefaultAvatar);
+            children.push(
+                { type: "divider" },
+                { type: "switch", id: "hideServer", label: `Hide server ${noun}`, value: hasFlag(override.flags, hideFlag), disabled, action: "hideServer" },
+                { type: "switch", id: "preferServer", label: `Prefer server ${noun} over the override`, value: hasFlag(override.flags, preferFlag), disabled: disabled || hasFlag(override.flags, hideFlag), action: "preferServer" },
+            );
+        }
+        return { type: "stack", gap: 12, children };
+    };
 
-function handleEditUserClick(event: Equicord.UiClickEvent): void {
-    const userId = event.userId || "";
-    if (!userId) return;
-
-    editorUserId = userId;
-    const user = UserStore.getUser(userId);
-    const editor = settings.def.userOverridesEditor;
     const modal = openModal({
-        title: `Edit User ${user?.global_name || user?.username || userId}`,
-        size: "md",
-        body: editor.render(),
+        title: `Edit User ${user?.username ?? userId}`,
+        size: "lg",
+        body: buildBody(),
+        footer: [
+            { id: "reset", label: "Reset All", variant: "critical-primary", action: "reset" },
+            { id: "save", label: "Save", variant: "primary", action: "save" },
+        ],
         onAction(action, value) {
-            editor.onAction?.(action, value);
-            modal.update({ body: editor.render() });
+            const text = value ?? "";
+            if (action === "tab") {
+                tab = text as Tab;
+            } else if (action === "save") {
+                const next = { ...override };
+                for (const key of ["username", "pronouns", "avatarUrl", "bannerUrl"] as const) next[key] = next[key].trim();
+                const badKind = (["avatar", "banner"] as const).find(kind => {
+                    const key = kind === "avatar" ? "avatarUrl" : "bannerUrl";
+                    return next[key] && next[key] !== original[key] && !/^https?:\/\//i.test(next[key]);
+                });
+                if (badKind) {
+                    error = { tab: badKind, message: "Image URLs must start with http:// or https://." };
+                    tab = badKind;
+                } else {
+                    const users = settings.store.users ??= {};
+                    if (Object.values(next).some(Boolean)) users[userId] = next;
+                    else delete users[userId];
+                    modal.close();
+                    showToast?.("User edits saved.", "success");
+                    return;
+                }
+            } else if (action === "reset") {
+                override = { ...emptyOverride };
+                error = undefined;
+            } else if (action === "username" || action === "pronouns" || action === "avatarUrl" || action === "bannerUrl") {
+                override[action] = text;
+            } else if (action === "usernameColor" || action === "bannerColor") {
+                const hex = text.trim().replace(/^#/, "").toLowerCase();
+                if (!hex || /^[0-9a-f]{6}$/.test(hex)) override[action] = hex;
+            } else if (action === "tag") {
+                override.tag = text as UserTag;
+            } else if (action === "resetImage") {
+                override[tab === "avatar" ? "avatarUrl" : "bannerUrl"] = "";
+                error = undefined;
+            } else if (action === "overrideRoleColor") {
+                toggleFlag(OverrideFlags.OverrideRoleColor, text);
+            } else if (action === "useDefaultAvatar") {
+                toggleFlag(OverrideFlags.UseDefaultAvatar, text);
+                error = undefined;
+            } else if ((action === "hideServer" || action === "preferServer") && tab !== "profile") {
+                toggleFlag(GUILD_OPTIONS[tab][action === "hideServer" ? 0 : 1], text);
+            }
+            modal.update({ body: buildBody() });
         },
     });
 }
+
+const addEditUser: NavContextMenuPatchCallback = (children, { userId }) => {
+    if (!userId) return;
+    children.push({
+        id: "vc-edit-user",
+        label: "Edit User",
+        onClick: () => openUserEditModal(userId),
+    });
+};
 
 definePlugin({
     name: "EditUsers",
@@ -415,32 +341,9 @@ definePlugin({
     isVencord: true,
     settings,
 
-    async start() {
-        active = true;
-        const runId = ++currentRunId;
-        const saved = await DataStore.get<Record<string, UserOverride>>(STORE_KEY);
-        if (!active || runId !== currentRunId) return;
-        if (saved && typeof saved === "object") overrides = { ...saved };
-
-        const menuItem = {
-            icon: "icons/Pencil.svg",
-            id: "vc-edit-user",
-            label: "Edit User",
-            requires: "user" as const,
-            onClick: handleEditUserClick,
-        };
-        cleanups.push(
-            addContextMenuItem("user-context", menuItem),
-            addContextMenuItem("user-profile-overflow-menu", menuItem),
-        );
-    },
-
-    stop() {
-        active = false;
-        currentRunId++;
-        while (cleanups.length) cleanups.pop()?.();
-        overrides = {};
-        editorUserId = "";
+    contextMenus: {
+        "user-context": addEditUser,
+        "user-profile-overflow-menu": addEditUser,
     },
 
     gatewayBefore: {

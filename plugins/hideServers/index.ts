@@ -1,11 +1,11 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addServerListElement, updateServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
-import { ChannelStore, GuildStore } from "@api/Stores";
-import { getUserSetting } from "@api/UserSettings";
+import { GuildStore } from "@api/Stores";
+import { getLegacyUserSetting } from "@api/UserSettings";
 import { EquicordDevs } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
+import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -19,9 +19,8 @@ interface GuildFolder {
 }
 
 let active = false;
-let draftGuildId = "";
+let modal: Equicord.CustomModalHandle | undefined;
 let removeIndicator: (() => void) | null = null;
-const cleanups: (() => void)[] = [];
 const knownGuildNames = new Map<string, string>();
 
 function loadHidden(): string[] {
@@ -30,7 +29,7 @@ function loadHidden(): string[] {
 }
 
 function getGuildFolders(): GuildFolder[] {
-    const raw = getUserSetting<unknown>("guild_folders", []);
+    const raw = getLegacyUserSetting<unknown>("guild_folders", []);
     if (!Array.isArray(raw)) return [];
     const out: GuildFolder[] = [];
     for (const f of raw) {
@@ -68,35 +67,25 @@ function indicatorMeta() {
 
 function updateIndicator() {
     if (!active) return;
-    if (settings.store.showIndicator) {
+    const meta = indicatorMeta();
+    if (settings.store.showIndicator && meta.badge) {
         if (!removeIndicator) {
             removeIndicator = addServerListElement(INDICATOR_ID, {
-                ...indicatorMeta(),
+                ...meta,
                 onClick() {
-                    const hidden = hiddenGuildOnlyIds(loadHidden());
-                    if (!hidden.length) {
-                        showToast?.("No hidden servers.", "info");
-                        return;
-                    }
-                    const lines = hidden.map(id => {
-                        const name = knownGuildNames.get(id) || GuildStore.getGuild(id)?.name;
-                        const folder = getFolderForGuild(id);
-                        const suffix = folder ? ` [${folder.name}]` : "";
-                        return name ? `• ${name} (${id})${suffix}` : `• ${id}${suffix}`;
-                    });
-                    confirmAction({
-                        title: `Hidden Servers (${hidden.length})`,
-                        body: `${lines.join("\n")}\n\nUnhide individual servers in HideServers settings, or reset all below.`,
-                        confirmText: "Reset Hidden Servers",
-                        onConfirm() {
-                            saveHidden([]);
-                            showToast?.("Cleared all hidden servers.", "success");
+                    modal = openModal({
+                        title: "Hidden Servers",
+                        size: "lg",
+                        body: hiddenServersMenu(),
+                        onAction: restore,
+                        onClose() {
+                            modal = undefined;
                         },
                     });
                 },
             });
         } else {
-            updateServerListElement(INDICATOR_ID, indicatorMeta());
+            updateServerListElement(INDICATOR_ID, meta);
         }
     } else if (removeIndicator) {
         removeIndicator();
@@ -107,6 +96,7 @@ function updateIndicator() {
 function saveHidden(ids: string[]): void {
     Storage.set(STORAGE_KEY, [...new Set(ids)]);
     updateIndicator();
+    modal?.update({ body: hiddenServersMenu() });
 }
 
 function restoreGuild(guildId: string): void {
@@ -121,7 +111,6 @@ function toggleGuildHidden(guildId: string) {
     const name = knownGuildNames.get(guildId) || GuildStore.getGuild(guildId)?.name || guildId;
     if (hidden.includes(guildId)) {
         restoreGuild(guildId);
-        showToast?.(`Unhid server ${name}.`, "info");
     } else {
         saveHidden([...hidden, guildId]);
         showToast?.(`Hid server ${name}. Takes effect on next READY/session refresh.`, "info");
@@ -135,12 +124,58 @@ function toggleFolderHidden(folder: GuildFolder) {
         hidden.delete(`folder-${folder.id}`);
         for (const gid of folder.guildIds) hidden.delete(gid);
         saveHidden([...hidden]);
-        showToast?.(`Unhid folder ${folder.name} (${folder.guildIds.length} servers).`, "info");
     } else {
         hidden.add(`folder-${folder.id}`);
         for (const gid of folder.guildIds) hidden.add(gid);
         saveHidden([...hidden]);
         showToast?.(`Hid folder ${folder.name} (${folder.guildIds.length} servers). Takes effect on next READY/session refresh.`, "info");
+    }
+}
+
+function hiddenServersMenu(): Equicord.UiNode {
+    const hidden = new Set(hiddenGuildOnlyIds(loadHidden()));
+    if (!hidden.size) return { type: "text", text: "No hidden servers" };
+    const children: Equicord.UiNode[] = [];
+    for (const folder of [...getGuildFolders(), { id: "", name: "Guilds", guildIds: [...hidden] }]) {
+        const ids = folder.guildIds.filter(id => hidden.delete(id));
+        if (!ids.length) continue;
+        const rows: Equicord.UiNode[] = [{
+            type: "row", justify: "between",
+            children: [
+                { type: "text", text: folder.name, size: 13, weight: 600 },
+                { type: "button", id: `hs-unhide-folder-${folder.id}`, label: "Remove All", variant: "danger_secondary", size: "small", action: `unhide-folder:${folder.id}` },
+            ],
+        }];
+        for (const id of ids) {
+            const name = knownGuildNames.get(id) || GuildStore.getGuild(id)?.name || id;
+            rows.push({
+                type: "row", gap: 8, justify: "between",
+                children: [
+                    { type: "text", text: name, size: 13 },
+                    { type: "button", id: `hs-unhide-${id}`, label: "", icon: "icons/XSmall.svg", variant: "danger_secondary", size: "small", action: `unhide:${id}` },
+                ],
+            });
+        }
+        children.push({ type: "card", gap: 8, padding: 10, bordered: true, children: rows });
+    }
+    return { type: "stack", gap: 8, children };
+}
+
+function restore(action: string) {
+    if (action.startsWith("unhide:")) {
+        restoreGuild(action.slice("unhide:".length));
+    } else if (action.startsWith("unhide-folder:")) {
+        const folderId = action.slice("unhide-folder:".length);
+        const folders = getGuildFolders();
+        if (!folderId) {
+            const grouped = new Set(folders.flatMap(folder => folder.guildIds));
+            saveHidden(loadHidden().filter(id => id.startsWith("folder-") || grouped.has(id)));
+            return;
+        }
+        const folder = folders.find(f => f.id === folderId);
+        if (!folder) return;
+        const drop = new Set([`folder-${folder.id}`, ...folder.guildIds]);
+        saveHidden(loadHidden().filter(id => !drop.has(id)));
     }
 }
 
@@ -154,93 +189,8 @@ const settings = definePluginSettings({
     guildsList: {
         type: OptionType.COMPONENT,
         description: "Remove hidden servers",
-        render: (): Equicord.UiNode => {
-            const hidden = hiddenGuildOnlyIds(loadHidden());
-            const children: Equicord.UiNode[] = [
-                {
-                    type: "row",
-                    gap: 8,
-                    children: [
-                        { type: "input", id: "hs-add-input", value: draftGuildId, placeholder: "Server ID to hide", action: "draft" },
-                        { type: "button", id: "hs-add-btn", label: "Hide Server", icon: "icons/EyeSlash.svg", variant: "primary", size: "small", action: "add" },
-                    ],
-                },
-            ];
-            if (hidden.length === 0) {
-                children.push({ type: "text", text: "No hidden servers", size: 12, color: "muted" });
-            } else {
-                const foldersById = new Map<string, { folder: GuildFolder; guildIds: string[]; }>();
-                const ungrouped: string[] = [];
-                for (const id of hidden) {
-                    const folder = getFolderForGuild(id);
-                    if (folder) {
-                        const existing = foldersById.get(folder.id);
-                        if (existing) existing.guildIds.push(id);
-                        else foldersById.set(folder.id, { folder, guildIds: [id] });
-                    } else {
-                        ungrouped.push(id);
-                    }
-                }
-
-                for (const { folder, guildIds } of foldersById.values()) {
-                    children.push({
-                        type: "row",
-                        gap: 8,
-                        justify: "between",
-                        children: [
-                            { type: "text", text: folder.name, size: 13, weight: 600 },
-                            { type: "button", id: `hs-unhide-folder-${folder.id}`, label: "Remove All", icon: "icons/Eye.svg", variant: "danger_secondary", size: "small", action: `unhide-folder:${folder.id}` },
-                        ],
-                    });
-                    for (const id of guildIds) {
-                        const name = knownGuildNames.get(id) || GuildStore.getGuild(id)?.name;
-                        const label = name ? `${name} (${id})` : id;
-                        children.push({
-                            type: "row",
-                            gap: 8,
-                            justify: "between",
-                            children: [
-                                { type: "text", text: label, size: 13 },
-                                { type: "button", id: `hs-unhide-${id}`, label: "Unhide", icon: "icons/Eye.svg", variant: "secondary", size: "small", action: `unhide:${id}` },
-                            ],
-                        });
-                    }
-                }
-
-                for (const id of ungrouped) {
-                    const name = knownGuildNames.get(id) || GuildStore.getGuild(id)?.name;
-                    const label = name ? `${name} (${id})` : id;
-                    children.push({
-                        type: "row",
-                        gap: 8,
-                        justify: "between",
-                        children: [
-                            { type: "text", text: label, size: 13 },
-                            { type: "button", id: `hs-unhide-${id}`, label: "Unhide", icon: "icons/Eye.svg", variant: "secondary", size: "small", action: `unhide:${id}` },
-                        ],
-                    });
-                }
-            }
-            return { type: "card", gap: 8, padding: 10, bordered: true, children };
-        },
-        onAction: (action, value) => {
-            if (action === "draft") {
-                draftGuildId = (value ?? "").trim();
-            } else if (action === "add" && draftGuildId) {
-                saveHidden([...loadHidden(), draftGuildId]);
-                draftGuildId = "";
-            } else if (action.startsWith("unhide-folder:")) {
-                const folderId = action.slice("unhide-folder:".length);
-                const folder = getGuildFolders().find(f => f.id === folderId);
-                if (folder) {
-                    const drop = new Set([`folder-${folder.id}`, ...folder.guildIds]);
-                    saveHidden(loadHidden().filter(id => !drop.has(id)));
-                }
-            } else if (action.startsWith("unhide:")) {
-                const target = action.slice("unhide:".length);
-                restoreGuild(target);
-            }
-        },
+        render: hiddenServersMenu,
+        onAction: restore,
     },
     resetHidden: {
         type: OptionType.COMPONENT,
@@ -255,11 +205,19 @@ const settings = definePluginSettings({
         onAction: action => {
             if (action === "reset") {
                 saveHidden([]);
-                showToast?.("Cleared all hidden servers.");
             }
         },
     },
 });
+
+const Patch: NavContextMenuPatchCallback = (children, { guildId }) => {
+    if (!guildId) return;
+    findGroupChildrenByChildId("privacy", children)?.push({
+        id: "vc-hide-server",
+        label: loadHidden().includes(guildId) ? "Unhide Server" : "Hide Server",
+        onClick: () => toggleGuildHidden(guildId),
+    });
+};
 
 definePlugin({
     name: "HideServers",
@@ -268,6 +226,21 @@ definePlugin({
     tags: ["Servers", "Utility"],
     settings,
 
+    contextMenus: {
+        "guild-header-popout": Patch,
+        "guild-context": (children, context) => {
+            Patch(children, context);
+            const folder = context.guildId ? getFolderForGuild(context.guildId) : undefined;
+            if (!folder) return;
+            const hidden = loadHidden();
+            children.push({
+                id: "vc-hide-folder",
+                label: folder.guildIds.every(id => hidden.includes(id)) ? "Unhide Folder" : "Hide Folder",
+                onClick: () => toggleFolderHidden(folder),
+            });
+        },
+    },
+
     start() {
         active = true;
         for (const g of GuildStore.getGuilds()) {
@@ -275,47 +248,6 @@ definePlugin({
                 knownGuildNames.set(g.id, g.name);
             }
         }
-        const onGuildMenu = (event: Equicord.UiClickEvent) => {
-            const guildId = event.guildId || (event.channelId ? ChannelStore.getChannel(event.channelId)?.guild_id : undefined) || "";
-            if (!guildId) {
-                showToast?.("No server in context.", "warning");
-                return;
-            }
-            toggleGuildHidden(guildId);
-        };
-        for (const navId of ["guild-context", "guild-header-popout"] as const) {
-            cleanups.push(
-                addContextMenuItem(navId, {
-                    id: "vc-hide-server",
-                    label: "Hide / Unhide Server",
-                    icon: "icons/EyeSlash.svg",
-                    render: ({ guildId }) => guildId ? { label: loadHidden().includes(guildId) ? "Unhide Server" : "Hide Server" } : {},
-                    onClick: onGuildMenu,
-                }),
-            );
-        }
-        cleanups.push(
-            addContextMenuItem("guild-context", {
-                id: "vc-hide-folder",
-                label: "Hide / Unhide Folder",
-                icon: "icons/Folder.svg",
-                render({ guildId }) {
-                    const folder = guildId ? getFolderForGuild(guildId) : undefined;
-                    if (!folder) return guildId ? null : {};
-                    const hidden = loadHidden();
-                    return { label: folder.guildIds.every(id => hidden.includes(id)) ? "Unhide Folder" : "Hide Folder" };
-                },
-                onClick(event) {
-                    const guildId = event.guildId || (event.channelId ? ChannelStore.getChannel(event.channelId)?.guild_id : undefined) || "";
-                    const folder = guildId ? getFolderForGuild(guildId) : undefined;
-                    if (!folder) {
-                        showToast?.("This server is not inside a folder.", "info");
-                        return;
-                    }
-                    toggleFolderHidden(folder);
-                },
-            }),
-        );
         updateIndicator();
     },
 
@@ -323,9 +255,9 @@ definePlugin({
         active = false;
         removeIndicator?.();
         removeIndicator = null;
-        while (cleanups.length) cleanups.pop()?.();
         knownGuildNames.clear();
-        draftGuildId = "";
+        modal?.close();
+        modal = undefined;
     },
 
     gatewayBefore: {

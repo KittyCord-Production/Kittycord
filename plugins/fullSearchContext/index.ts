@@ -1,12 +1,9 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { MessageStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
-
-const cleanups: (() => void)[] = [];
 
 async function resolveMessage(channelId: string, messageId: string): Promise<Record<string, any> | undefined> {
     return MessageStore.getMessage(channelId, messageId) ?? await RestAPI.get<Record<string, any>[]>({
@@ -21,30 +18,20 @@ definePlugin({
     tags: ["Utility"],
     authors: [Devs.Ven, Devs.Aria],
     isVencord: true,
-
-    start() {
-        cleanups.push(
-            addContextMenuItem("message-actions", {
-                icon: "icons/Id.svg",
+    contextMenus: {
+        "message-actions": (children, { channelId, messageId, userId }) => {
+            const row = {
                 id: "vc-full-search-copy-author-id",
                 label: "Copy Author ID",
-                async onClick(event) {
-                    const msg = event.channelId && event.messageId
-                        ? await resolveMessage(event.channelId, event.messageId)
-                        : undefined;
-                    const authorId = msg?.author?.id || event.userId;
-                    if (!authorId) {
-                        showToast?.("FullSearchContext: no author ID available", "warning");
-                        return;
-                    }
-                    copyToClipboard?.(String(authorId));
-                    showToast?.(`Copied Author ID: ${authorId}`, "success");
+                async onClick() {
+                    const msg = channelId && messageId ? await resolveMessage(channelId, messageId) : undefined;
+                    const authorId = msg?.author?.id || userId;
+                    if (authorId) copyToClipboard?.(String(authorId));
                 },
-            }),
-        );
-    },
-
-    stop() {
-        while (cleanups.length) cleanups.pop()?.();
+            };
+            const group = findGroupChildrenByChildId("copy-id", children, true);
+            if (group) group.push(row);
+            else children.push([row]);
+        },
     },
 });

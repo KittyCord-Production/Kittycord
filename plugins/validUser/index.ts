@@ -53,7 +53,7 @@ function addWaiter(userId: string, channelId?: string, messageId?: string): void
 }
 
 function fetchUser(id: string, channelId?: string, messageId?: string): void {
-    if (userCache.has(id) || missingUsers.has(id)) return;
+    if (!RestAPI || userCache.has(id) || missingUsers.has(id)) return;
     addWaiter(id, channelId, messageId);
     if (inFlight.has(id) || retryPending.has(id)) return;
     inFlight.add(id);

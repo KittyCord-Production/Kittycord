@@ -1,13 +1,12 @@
 import * as DataStore from "@api/DataStore";
 import { sendGatewayPayload } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
+import { definePluginSettings, PlainSettings, SettingsStore } from "@api/Settings";
 import { PresenceStore } from "@api/Stores";
-import { getUserSetting, updateUserSettings } from "@api/UserSettings";
+import { getUserSettingLazy } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
+import { log } from "@utils/Logger";
 import { confirmAction } from "@utils/modal";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const enum ActivityType {
@@ -61,85 +60,122 @@ const ACTIVITY_TYPE_LABELS: Record<number, string> = {
     [ActivityType.COMPETING]: "Competing in",
 };
 
+const LEGACY_KEYS = [
+    "appID", "appName", "details", "detailsURL",
+    "state", "stateURL", "type", "streamLink",
+    "timestampMode", "startTime", "endTime", "imageBig",
+    "imageBigURL", "imageBigTooltip", "imageSmall", "imageSmallURL",
+    "imageSmallTooltip", "buttonOneText", "buttonOneURL", "buttonTwoText",
+    "buttonTwoURL", "partySize", "partyMaxSize",
+] as const;
+
 const resolvedAssetCache = new Map<string, string>();
+const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 let startTimestamp = Date.now();
 let loopInterval: number | undefined;
 let loopAnchor = 0;
 let lastInjectedSignature: { name: string; appId: string; type: number } | null = null;
-let validationError: string | null = null;
+const fieldErrors: Record<string, string> = {};
 let active = false;
 
 function getProfiles(): RpcProfile[] {
-    const list = Storage.get<RpcProfile[]>("profiles", []);
-    return Array.isArray(list) ? list : [];
-}
-
-function saveProfiles(list: RpcProfile[]): void {
-    Storage.set("profiles", list as unknown as Equicord.Json);
-}
-
-function getSelectedId(): string {
-    return Storage.get<string>("selectedProfileId", "");
+    return settings.store.profiles ?? [];
 }
 
 function getActiveProfile(): RpcProfile | undefined {
     const list = getProfiles();
-    const sel = getSelectedId();
-    return list.find(p => p.id === sel) ?? list[0];
+    return list.find(p => p.id === settings.store.selectedProfileId) ?? list[0];
+}
+
+function selectProfile(id: string | undefined): void {
+    settings.store.selectedProfileId = id;
+    if (!active) return;
+    startTimestampLoop();
+    pushPresence();
 }
 
 function makeProfileId(): string {
     return `rpc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function maxLength(max: number, isRequired = false) {
+    return (value: string) => {
+        if (isRequired && !value) return "This field is required.";
+        if (value.length > max) return `Must be not longer than ${max} characters.`;
+        return null;
+    };
+}
+
 function isAppIdValid(value: string): string | null {
-    if (value && !/^\d{16,21}$/.test(value)) return "Application ID must be a valid Discord snowflake (16-21 digits).";
+    if (value && !/^\d{16,21}$/.test(value)) return "Must be a valid Discord ID.";
     return null;
 }
 
 function isUrlValid(value: string): string | null {
-    if (value && !/^https?:\/\/.+/.test(value)) return "Must be a valid http(s) URL.";
+    if (value && !/^https?:\/\/.+/.test(value)) return "Must be a valid URL.";
     return null;
 }
 
 function isStreamLinkValid(value: string): string | null {
-    if (value && !/https?:\/\/(www\.)?(twitch\.tv|youtube\.com)\/\w+/.test(value)) {
-        return "Streaming link must be a valid Twitch or YouTube URL.";
-    }
-    if (value.length > 512) return "Streaming link must be at most 512 characters.";
+    if (!/https?:\/\/(www\.)?(twitch\.tv|youtube\.com)\/\w+/.test(value)) return "Streaming link must be a valid URL.";
+    if (value && value.length > 512) return "Streaming link must be not longer than 512 characters.";
     return null;
 }
 
 function isImageKeyValid(value: string): string | null {
-    if (/https?:\/\/(cdn|media)\.discordapp\.(com|net)\//.test(value)) {
-        return "Don't use a Discord link. Use a direct external image URL or application asset key.";
-    }
-    if (/https?:\/\/(?!i\.)?imgur\.com\//.test(value)) {
-        return "Imgur link must be a direct image URL (https://i.imgur.com/...).";
-    }
-    if (/https?:\/\/(?!media\.)?tenor\.com\//.test(value)) {
-        return "Tenor link must be a direct image URL (https://media.tenor.com/...).";
-    }
+    if (/https?:\/\/(cdn|media)\.discordapp\.(com|net)\//.test(value)) return "Don't use a Discord link. Use an Imgur image link instead.";
+    if (/https?:\/\/(?!i\.)?imgur\.com\//.test(value)) return "Imgur link must be a direct link to the image (e.g. https://i.imgur.com/...). Right click the image and click 'Copy image address'";
+    if (/https?:\/\/(?!media\.)?tenor\.com\//.test(value)) return "Tenor link must be a direct link to the image (e.g. https://media.tenor.com/...). Right click the GIF and click 'Copy image address'";
     return null;
 }
 
+const TEXT_VALIDATORS: Partial<Record<keyof RpcProfile, (value: string) => string | null>> = {
+    appID: isAppIdValid,
+    appName: maxLength(128, true),
+    details: maxLength(128),
+    detailsURL: isUrlValid,
+    state: maxLength(128),
+    stateURL: isUrlValid,
+    streamLink: isStreamLinkValid,
+    imageBig: isImageKeyValid,
+    imageBigTooltip: maxLength(128),
+    imageBigURL: isUrlValid,
+    imageSmall: isImageKeyValid,
+    imageSmallTooltip: maxLength(128),
+    imageSmallURL: isUrlValid,
+    buttonOneText: maxLength(31),
+    buttonOneURL: isUrlValid,
+    buttonTwoText: maxLength(31),
+    buttonTwoURL: isUrlValid,
+};
+
+const NUMBER_FIELDS: readonly (keyof RpcProfile)[] = ["partySize", "partyMaxSize", "startTime", "endTime"];
+
 async function resolveExternalAsset(appId: string, rawKey: string): Promise<void> {
-    if (!appId || appId === "0" || !/^https?:\/\//.test(rawKey)) return;
+    if (!appId || appId === "0") return;
     const cacheKey = `${appId}:${rawKey}`;
     if (resolvedAssetCache.has(cacheKey)) return;
+    resolvedAssetCache.set(cacheKey, rawKey);
     try {
-        const res = await RestAPI.post<Array<{ external_asset_path?: string }>>({
-            url: `/applications/${encodeURIComponent(appId)}/external-assets`,
-            body: { urls: [rawKey] },
-        });
-        if (!active) return;
-        const path = Array.isArray(res.body) ? res.body[0]?.external_asset_path : undefined;
-        if (path) {
-            resolvedAssetCache.set(cacheKey, path.startsWith("mp:") ? path : `mp:${path}`);
-            pushPresence();
+        let id: string | undefined;
+        if (/^https?:\/\//.test(rawKey)) {
+            const res = await RestAPI.post<Array<{ external_asset_path?: string }>>({
+                url: `/applications/${encodeURIComponent(appId)}/external-assets`,
+                body: { urls: [rawKey] },
+            });
+            const path = Array.isArray(res.body) ? res.body[0]?.external_asset_path : undefined;
+            if (path) id = path.startsWith("mp:") ? path : `mp:${path}`;
+        } else {
+            const res = await RestAPI.get<Array<{ id: string; name: string }>>({
+                url: `/oauth2/applications/${encodeURIComponent(appId)}/assets`,
+            });
+            id = Array.isArray(res.body) ? res.body.find(a => a.name === rawKey)?.id : undefined;
         }
-    } catch {
-        // Fallback to raw asset key
+        if (!active || !id) return;
+        resolvedAssetCache.set(cacheKey, id);
+        pushPresence();
+    } catch (e) {
+        log.error("Failed to resolve asset", e);
     }
 }
 
@@ -147,9 +183,7 @@ function resolveImageAssetSync(appId: string, rawKey: string): string {
     const cacheKey = `${appId}:${rawKey}`;
     const cached = resolvedAssetCache.get(cacheKey);
     if (cached) return cached;
-    if (appId && appId !== "0" && /^https?:\/\//.test(rawKey)) {
-        void resolveExternalAsset(appId, rawKey);
-    }
+    void resolveExternalAsset(appId, rawKey);
     return rawKey;
 }
 
@@ -289,17 +323,27 @@ function pushPresence(disable = !settings.store.enablePresence): void {
 }
 
 function updateActiveProfile(patch: Partial<RpcProfile>): void {
-    const list = getProfiles();
     const current = getActiveProfile();
-    if (!current) {
-        const created: RpcProfile = { id: makeProfileId(), label: patch.appName || "New profile", type: ActivityType.PLAYING, ...patch };
-        saveProfiles([created]);
-        Storage.set("selectedProfileId", created.id);
-    } else {
-        saveProfiles(list.map(p => (p.id === current.id ? { ...p, ...patch } : p)));
-    }
+    if (!current) return;
+    settings.store.profiles = getProfiles().map(p => (p.id === current.id ? { ...p, ...patch } : p));
     startTimestampLoop();
     pushPresence();
+}
+
+function migrateProfiles(): void {
+    const legacy = PlainSettings.plugins.CustomRPC;
+    if (!legacy || legacy.profiles) return;
+    const config: Partial<RpcProfile> = {};
+    for (const key of LEGACY_KEYS) {
+        if (key in legacy) {
+            Object.assign(config, { [key]: legacy[key] });
+            delete legacy[key];
+        }
+    }
+    if (Object.keys(config).length) {
+        legacy.profiles = [{ ...config, id: "default", label: config.appName || "Default" }];
+        SettingsStore.markAsChanged();
+    }
 }
 
 function isSameActivity(a: any, b: Record<string, any>): boolean {
@@ -319,26 +363,22 @@ function isSameActivity(a: any, b: Record<string, any>): boolean {
 }
 
 async function migrateLegacyPresets(): Promise<void> {
-    try {
-        const presets = await DataStore.get<Array<{ name: string; config: Partial<RpcProfile> & { enabled?: boolean; enablePresence?: boolean } }>>("CustomRPC_presets");
-        if (!active || !Array.isArray(presets) || presets.length === 0) return;
-        const existing = getProfiles();
-        const migrated: RpcProfile[] = presets.map(({ name, config }) => {
-            const { enabled: _e, enablePresence: _ep, ...rest } = config ?? {};
-            return {
-                ...rest,
-                id: makeProfileId(),
-                label: name || rest.appName || "Imported profile",
-            };
-        });
-        saveProfiles([...existing, ...migrated]);
-        if (!getSelectedId() && migrated[0]) {
-            Storage.set("selectedProfileId", migrated[0].id);
-        }
-        await DataStore.del("CustomRPC_presets");
-    } catch {
-        // Ignore migration errors
-    }
+    const presets = await DataStore.get<Array<{ name: string; config: Partial<RpcProfile> & { enabled?: boolean; enablePresence?: boolean } }>>("CustomRPC_presets");
+    if (!active || !presets?.length) return;
+    settings.store.profiles = [
+        ...getProfiles(),
+        ...presets.map(({ name, config: { enabled: _e, enablePresence: _ep, ...config } }) => ({ ...config, id: makeProfileId(), label: name })),
+    ];
+    await DataStore.del("CustomRPC_presets");
+}
+
+function textField(prof: RpcProfile, key: keyof RpcProfile, label: string): Equicord.UiNode[] {
+    const value = prof[key];
+    return [
+        { type: "heading", title: label },
+        { type: "input", id: `rpc-${key}`, value: value === undefined || value === 0 ? "" : String(value), placeholder: "Enter a value", action: `field:${key}` },
+        ...(fieldErrors[key] ? [{ type: "text" as const, text: fieldErrors[key], color: "danger" }] : []),
+    ];
 }
 
 const settings = definePluginSettings({
@@ -347,6 +387,7 @@ const settings = definePluginSettings({
         description: "Whether to show the presence",
         default: true,
         onChange(enabled) {
+            if (!active) return;
             if (enabled) startTimestampLoop();
             else stopTimestampLoop();
             pushPresence(!enabled);
@@ -354,82 +395,22 @@ const settings = definePluginSettings({
     },
     config: {
         type: OptionType.COMPONENT,
-        description: "Configure CustomRPC profiles",
         render(): Equicord.UiNode {
             const profiles = getProfiles();
             const prof = getActiveProfile();
-            const children: Equicord.UiNode[] = [];
-
-            if (!settings.store.enablePresence) {
-                children.push(
-                    {
-                        type: "notice",
-                        icon: "icons/Warning.svg",
-                        color: "warn",
-                        text: "The \"Enable Presence\" setting is disabled, so your presence won't show.",
-                    },
-                    {
-                        type: "row",
-                        gap: 8,
-                        children: [
-                            { type: "button", id: "rpc-enable-presence", label: "Enable Presence", icon: "icons/CheckmarkSmall.svg", variant: "primary", size: "small", action: "enable-presence" },
-                        ],
-                    },
-                );
-            }
-
-            if (getUserSetting<boolean>("show_current_game", true) === false) {
-                children.push(
-                    {
-                        type: "notice",
-                        icon: "icons/CircleError.svg",
-                        color: "danger",
-                        text: "Activity Sharing isn't enabled, so people won't be able to see your custom rich presence!",
-                    },
-                    {
-                        type: "row",
-                        gap: 8,
-                        children: [
-                            { type: "button", id: "rpc-enable-sharing", label: "Enable Activity Sharing", icon: "icons/CheckmarkSmall.svg", variant: "primary", size: "small", action: "enable-activity-sharing" },
-                        ],
-                    },
-                );
-            }
-
-            if (validationError) {
-                children.push({
-                    type: "notice",
-                    icon: "icons/CircleError.svg",
-                    color: "danger",
-                    text: validationError,
-                });
-            }
-
-            if (profiles.length > 0) {
-                children.push({
+            const children: Equicord.UiNode[] = [
+                { type: "heading", title: "Profile" },
+                {
                     type: "select",
                     id: "rpc-profile-select",
                     value: prof?.id ?? "",
-                    options: profiles.map(p => ({ label: p.label || p.appName || "Unnamed profile", value: p.id })),
+                    options: [
+                        ...profiles.map(p => ({ label: p.label || "Unnamed profile", value: p.id })),
+                        { label: "Add profile", value: "add" },
+                    ],
                     action: "select-profile",
-                });
-            } else {
-                children.push({
-                    type: "text",
-                    text: "No CustomRPC profile configured yet. Click Add Profile.",
-                    color: "muted",
-                });
-            }
-
-            children.push({
-                type: "row",
-                gap: 8,
-                wrap: true,
-                children: [
-                    { type: "button", id: "add-profile", label: "Add Profile", icon: "icons/PlusSmall.svg", variant: "secondary", action: "add-profile" },
-                    { type: "button", id: "push", label: "Apply Presence", icon: "icons/GameController.svg", variant: "primary", action: "push" },
-                ],
-            });
+                },
+            ];
 
             if (prof) {
                 const actType = prof.type ?? ActivityType.PLAYING;
@@ -449,7 +430,7 @@ const settings = definePluginSettings({
                             }]
                             : []),
                     ]
-                    : [{ type: "text", text: "Enter an Application Name to preview this presence.", color: "muted" }];
+                    : [];
 
                 children.push({
                     type: "card",
@@ -457,10 +438,10 @@ const settings = definePluginSettings({
                     padding: 12,
                     bordered: true,
                     children: [
-                        { type: "heading", title: prof.label || prof.appName || "Profile Editor" },
+                        { type: "heading", title: "Profile name" },
+                        { type: "input", id: "rpc-label", value: prof.label ?? "", action: "field:label" },
                         ...previewLines,
-                        { type: "divider" },
-                        { type: "input", id: "rpc-label", value: prof.label ?? "", placeholder: "Profile name", action: "field:label" },
+                        { type: "heading", title: "Activity Type" },
                         {
                             type: "select",
                             id: "rpc-type",
@@ -474,57 +455,50 @@ const settings = definePluginSettings({
                             ],
                             action: "field:type",
                         },
-                        { type: "input", id: "rpc-app-id", value: prof.appID ?? "", placeholder: "Application ID (optional)", action: "field:appID" },
-                        { type: "input", id: "rpc-app-name", value: prof.appName ?? "", placeholder: "Application Name (required)", action: "field:appName" },
-                        { type: "input", id: "rpc-details", value: prof.details ?? "", placeholder: "Detail (line 1)", action: "field:details" },
-                        { type: "input", id: "rpc-details-url", value: prof.detailsURL ?? "", placeholder: "Detail URL (optional)", action: "field:detailsURL" },
-                        { type: "input", id: "rpc-state", value: prof.state ?? "", placeholder: "State (line 2)", action: "field:state" },
-                        { type: "input", id: "rpc-state-url", value: prof.stateURL ?? "", placeholder: "State URL (optional)", action: "field:stateURL" },
-                        ...(actType === ActivityType.STREAMING
-                            ? [{ type: "input" as const, id: "rpc-stream", value: prof.streamLink ?? "", placeholder: "Stream Link (Twitch or YouTube)", action: "field:streamLink" }]
-                            : []),
+                        ...textField(prof, "appID", "Application ID (optional)"),
+                        ...textField(prof, "appName", "Application Name"),
+                        ...textField(prof, "details", "Detail (line 1)"),
+                        ...textField(prof, "detailsURL", "Detail URL"),
+                        ...textField(prof, "state", "State (line 2)"),
+                        ...textField(prof, "stateURL", "State URL"),
+                        ...(actType === ActivityType.STREAMING ? textField(prof, "streamLink", "Stream Link (Twitch or YouTube, only if activity type is Streaming)") : []),
                         ...(actType === ActivityType.PLAYING
-                            ? [
-                                { type: "input" as const, id: "rpc-party-size", value: prof.partySize ? String(prof.partySize) : "", placeholder: "Party Size", action: "field:partySize" },
-                                { type: "input" as const, id: "rpc-party-max", value: prof.partyMaxSize ? String(prof.partyMaxSize) : "", placeholder: "Maximum Party Size", action: "field:partyMaxSize" },
-                            ]
+                            ? [...textField(prof, "partySize", "Party Size"), ...textField(prof, "partyMaxSize", "Maximum Party Size")]
                             : []),
                         { type: "divider" },
-                        { type: "input", id: "rpc-img-big", value: prof.imageBig ?? "", placeholder: "Large Image URL/Key", action: "field:imageBig" },
-                        { type: "input", id: "rpc-img-big-tip", value: prof.imageBigTooltip ?? "", placeholder: "Large Image Text", action: "field:imageBigTooltip" },
-                        { type: "input", id: "rpc-img-big-url", value: prof.imageBigURL ?? "", placeholder: "Large Image Clickable URL", action: "field:imageBigURL" },
-                        { type: "input", id: "rpc-img-small", value: prof.imageSmall ?? "", placeholder: "Small Image URL/Key", action: "field:imageSmall" },
-                        { type: "input", id: "rpc-img-small-tip", value: prof.imageSmallTooltip ?? "", placeholder: "Small Image Text", action: "field:imageSmallTooltip" },
-                        { type: "input", id: "rpc-img-small-url", value: prof.imageSmallURL ?? "", placeholder: "Small Image Clickable URL", action: "field:imageSmallURL" },
+                        ...textField(prof, "imageBig", "Large Image URL/Key"),
+                        ...textField(prof, "imageBigTooltip", "Large Image Text"),
+                        ...textField(prof, "imageBigURL", "Large Image clickable URL"),
+                        ...textField(prof, "imageSmall", "Small Image URL/Key"),
+                        ...textField(prof, "imageSmallTooltip", "Small Image Text"),
+                        ...textField(prof, "imageSmallURL", "Small Image clickable URL"),
                         { type: "divider" },
-                        { type: "input", id: "rpc-btn1-text", value: prof.buttonOneText ?? "", placeholder: "Button 1 Text (max 31 chars)", action: "field:buttonOneText" },
-                        { type: "input", id: "rpc-btn1-url", value: prof.buttonOneURL ?? "", placeholder: "Button 1 URL", action: "field:buttonOneURL" },
-                        { type: "input", id: "rpc-btn2-text", value: prof.buttonTwoText ?? "", placeholder: "Button 2 Text (max 31 chars)", action: "field:buttonTwoText" },
-                        { type: "input", id: "rpc-btn2-url", value: prof.buttonTwoURL ?? "", placeholder: "Button 2 URL", action: "field:buttonTwoURL" },
+                        ...textField(prof, "buttonOneText", "Button1 Text"),
+                        ...textField(prof, "buttonOneURL", "Button1 URL"),
+                        ...textField(prof, "buttonTwoText", "Button2 Text"),
+                        ...textField(prof, "buttonTwoURL", "Button2 URL"),
                         { type: "divider" },
+                        { type: "heading", title: "Timestamp Mode" },
                         {
                             type: "select",
                             id: "rpc-ts-mode",
                             value: String(tsMode),
                             options: [
-                                { label: "Timestamp: None", value: String(TimestampMode.NONE) },
-                                { label: "Timestamp: Since Discord open", value: String(TimestampMode.NOW) },
-                                { label: "Timestamp: Same as your current time", value: String(TimestampMode.TIME) },
-                                { label: "Timestamp: Custom", value: String(TimestampMode.CUSTOM) },
+                                { label: "None", value: String(TimestampMode.NONE) },
+                                { label: "Since discord open", value: String(TimestampMode.NOW) },
+                                { label: "Same as your current time (not reset after 24h)", value: String(TimestampMode.TIME) },
+                                { label: "Custom", value: String(TimestampMode.CUSTOM) },
                             ],
                             action: "field:timestampMode",
                         },
                         ...(tsMode === TimestampMode.CUSTOM
-                            ? [
-                                { type: "input" as const, id: "rpc-ts-start", value: prof.startTime ? String(prof.startTime) : "", placeholder: "Start Timestamp (ms)", action: "field:startTime" },
-                                { type: "input" as const, id: "rpc-ts-end", value: prof.endTime ? String(prof.endTime) : "", placeholder: "End Timestamp (ms)", action: "field:endTime" },
-                            ]
+                            ? [...textField(prof, "startTime", "Start Timestamp (in milliseconds)"), ...textField(prof, "endTime", "End Timestamp (in milliseconds)")]
                             : []),
                         {
                             type: "row",
                             gap: 8,
                             children: [
-                                { type: "button", id: "delete-profile", label: "Delete Profile", icon: "icons/Trash.svg", variant: "danger_secondary", action: "delete-profile" },
+                                { type: "button", id: "delete-profile", label: "Delete profile", variant: "danger_secondary", action: "delete-profile" },
                             ],
                         },
                     ],
@@ -534,37 +508,15 @@ const settings = definePluginSettings({
             return { type: "stack", gap: 8, children };
         },
         onAction(action: string, value?: string) {
-            validationError = null;
-            if (action === "enable-presence") {
-                settings.store.enablePresence = true;
-                startTimestampLoop();
-                pushPresence(false);
-                showToast?.("CustomRPC: presence enabled", "success");
-                return;
-            }
-            if (action === "enable-activity-sharing") {
-                void updateUserSettings({ show_current_game: true })
-                    .then(() => showToast?.("Activity Sharing enabled.", "success"))
-                    .catch(() => showToast?.("Failed to enable Activity Sharing.", "danger"));
-                return;
-            }
-            if (action === "push") {
-                pushPresence();
-                showToast?.("CustomRPC: presence applied");
-                return;
-            }
-            if (action === "add-profile") {
-                const id = makeProfileId();
-                const next: RpcProfile = { id, label: "New profile", type: ActivityType.PLAYING, timestampMode: TimestampMode.NONE };
-                saveProfiles([...getProfiles(), next]);
-                Storage.set("selectedProfileId", id);
-                pushPresence();
-                return;
-            }
             if (action === "select-profile" && value) {
-                Storage.set("selectedProfileId", value);
-                startTimestampLoop();
-                pushPresence();
+                for (const key of Object.keys(fieldErrors)) delete fieldErrors[key];
+                if (value !== "add") {
+                    selectProfile(value);
+                    return;
+                }
+                const id = makeProfileId();
+                settings.store.profiles = [...getProfiles(), { id, label: "New profile" }];
+                selectProfile(id);
                 return;
             }
             if (action === "delete-profile") {
@@ -572,55 +524,48 @@ const settings = definePluginSettings({
                 if (!current) return;
                 confirmAction({
                     title: "Delete profile",
-                    body: `Delete "${current.label || current.appName || "Unnamed profile"}"?`,
+                    body: `Delete "${current.label}"?`,
                     confirmText: "Delete",
                     onConfirm() {
-                        const remaining = getProfiles().filter(p => p.id !== current.id);
-                        saveProfiles(remaining);
-                        Storage.set("selectedProfileId", remaining[0]?.id ?? "");
-                        startTimestampLoop();
-                        pushPresence();
-                        showToast?.(`Deleted profile "${current.label || current.appName || "Unnamed profile"}".`, "info");
+                        settings.store.profiles = getProfiles().filter(p => p.id !== current.id);
+                        selectProfile(getActiveProfile()?.id);
                     },
                 });
                 return;
             }
             if (!action.startsWith("field:")) return;
             const field = action.slice(6) as keyof RpcProfile;
-            const raw = (value ?? "").trim();
+            const raw = value ?? "";
 
-            if (field === "type" || field === "timestampMode" || field === "partySize" || field === "partyMaxSize" || field === "startTime" || field === "endTime") {
-                const num = raw ? parseInt(raw, 10) : 0;
-                if (Number.isNaN(num) || num < 0) {
-                    validationError = `${field} must be a non-negative number.`;
-                    return;
-                }
-                updateActiveProfile({ [field]: num } as Partial<RpcProfile>);
+            if (field === "type" || field === "timestampMode") {
+                updateActiveProfile({ [field]: parseInt(raw, 10) } as Partial<RpcProfile>);
                 return;
             }
 
-            if (field === "appID") {
-                const err = isAppIdValid(raw);
-                if (err) { validationError = err; return; }
-            } else if (field === "appName" || field === "details" || field === "state" || field === "imageBigTooltip" || field === "imageSmallTooltip") {
-                if (raw.length > 128) { validationError = `${field} must be at most 128 characters.`; return; }
-            } else if (field === "buttonOneText" || field === "buttonTwoText") {
-                if (raw.length > 31) { validationError = `${field} must be at most 31 characters.`; return; }
-            } else if (field === "detailsURL" || field === "stateURL" || field === "imageBigURL" || field === "imageSmallURL" || field === "buttonOneURL" || field === "buttonTwoURL") {
-                const err = isUrlValid(raw);
-                if (err) { validationError = err; return; }
-            } else if (field === "streamLink") {
-                const err = isStreamLinkValid(raw);
-                if (err) { validationError = err; return; }
-            } else if (field === "imageBig" || field === "imageSmall") {
-                const err = isImageKeyValid(raw);
-                if (err) { validationError = err; return; }
+            if (NUMBER_FIELDS.includes(field)) {
+                const num = raw ? parseInt(raw, 10) : 0;
+                const err = Number.isNaN(num) ? "Must be a number." : num < 0 ? "Must be a positive number." : null;
+                if (err) fieldErrors[field] = err;
+                else {
+                    delete fieldErrors[field];
+                    updateActiveProfile({ [field]: num } as Partial<RpcProfile>);
+                }
+                return;
             }
 
-            updateActiveProfile({ [field]: raw || undefined } as Partial<RpcProfile>);
+            const err = TEXT_VALIDATORS[field]?.(raw) ?? null;
+            if (err) {
+                fieldErrors[field] = err;
+                return;
+            }
+            delete fieldErrors[field];
+            updateActiveProfile({ [field]: raw } as Partial<RpcProfile>);
         },
     },
-});
+}).withPrivateSettings<{
+    profiles?: RpcProfile[];
+    selectedProfileId?: string;
+}>();
 
 definePlugin({
     name: "CustomRPC",
@@ -630,10 +575,92 @@ definePlugin({
     isVencord: true,
     settings,
 
+    settingsAboutComponent(): Equicord.UiNode {
+        const children: Equicord.UiNode[] = [];
+
+        if (!settings.store.enablePresence) {
+            children.push({
+                type: "card",
+                gap: 8,
+                padding: 12,
+                bordered: true,
+                children: [
+                    { type: "heading", title: "Custom RPC disabled" },
+                    { type: "text", text: "The \"Enable Presence\" setting is disabled, so your presence won't show. If this was unintentional, enable it below." },
+                    { type: "row", gap: 8, children: [{ type: "button", id: "rpc-enable-presence", label: "Enable Presence", variant: "primary", size: "small", action: "enable-presence" }] },
+                ],
+            });
+        }
+
+        if (ShowCurrentGame.getSetting() === false) {
+            children.push({
+                type: "card",
+                gap: 8,
+                padding: 12,
+                bordered: true,
+                children: [
+                    { type: "heading", title: "Activity Sharing disabled" },
+                    { type: "text", text: "Activity Sharing isn't enabled, so people won't be able to see your custom rich presence!" },
+                    { type: "row", gap: 8, children: [{ type: "button", id: "rpc-enable-sharing", label: "Enable Activity Sharing", variant: "primary", size: "small", action: "enable-activity-sharing" }] },
+                ],
+            });
+        }
+
+        children.push(
+            {
+                type: "card",
+                gap: 4,
+                padding: 12,
+                bordered: true,
+                children: [
+                    { type: "heading", title: "Images" },
+                    { type: "text", text: "To use an image link, you need to upload it to imgur first:\n1. Go to Imgur (https://imgur.com/upload) and upload your image.\n2. Once uploaded, right-click the image and click \"Copy image address\".\n3. Use the copied link as your image link." },
+                    { type: "text", text: "To use application assets:\n1. Go to the Discord Developer Portal (https://discord.com/developers/applications) to create an application and get the application ID.\n2. Navigate to the \"Rich Presence\" tab and upload your images." },
+                ],
+            },
+            {
+                type: "card",
+                gap: 4,
+                padding: 12,
+                bordered: true,
+                children: [
+                    { type: "heading", title: "Warning" },
+                    { type: "text", text: "You can't see your own buttons on your profile, but everyone else can see them fine." },
+                    { type: "text", text: "Some weird unicode text (\"fonts\" \u{1D591}\u{1D58E}\u{1D590}\u{1D58A} \u{1D599}\u{1D58D}\u{1D58E}\u{1D598}) may cause the rich presence to not show up, try using normal letters instead." },
+                ],
+            },
+        );
+
+        return { type: "stack", gap: 8, children };
+    },
+
+    onAboutAction(action: string) {
+        if (action === "enable-presence") {
+            settings.store.enablePresence = true;
+            startTimestampLoop();
+            pushPresence(false);
+        } else if (action === "enable-activity-sharing") {
+            void ShowCurrentGame.updateSetting(true);
+        }
+    },
+
+    toolboxActions() {
+        const actions: Record<string, () => void> = {
+            "Show Custom RPC"() {
+                settings.store.enablePresence = !settings.store.enablePresence;
+                pushPresence();
+            },
+        };
+        for (const profile of getProfiles()) {
+            actions[profile.label || "Unnamed profile"] = () => selectProfile(profile.id);
+        }
+        return actions;
+    },
+
     async start() {
         active = true;
         startTimestamp = Date.now();
-        validationError = null;
+        migrateProfiles();
         await migrateLegacyPresets();
         if (!active) return;
         startTimestampLoop();
@@ -649,7 +676,7 @@ definePlugin({
             pushPresence(true);
         }
         lastInjectedSignature = null;
-        validationError = null;
+        for (const key of Object.keys(fieldErrors)) delete fieldErrors[key];
     },
 
     gateway: {

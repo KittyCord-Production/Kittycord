@@ -216,6 +216,8 @@ definePlugin({
             id: `global_badges_badge_${idx}`,
             iconSrc: b.badge,
             description: b.tooltip,
+            style: "round" as const,
+            contextMenu: "copy" as const,
             position: BadgePosition.START,
             infoLabel: b.source,
             rarity: b.rarity,

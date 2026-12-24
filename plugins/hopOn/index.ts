@@ -1,5 +1,5 @@
 import { definePluginSettings } from "@api/Settings";
-import { RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { RelationshipStore, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -17,7 +17,6 @@ const settings = definePluginSettings({
     },
 });
 
-let selfId: string | null = null;
 let activeChannelId: string | null = null;
 
 function isBlockedUser(userId?: string): boolean {
@@ -34,13 +33,7 @@ definePlugin({
     tags: ["Fun"],
     settings,
 
-    start() {
-        const me = UserStore.getCurrentUser();
-        if (typeof me?.id === "string") selfId = me.id;
-    },
-
     stop() {
-        selfId = null;
         activeChannelId = null;
     },
 
@@ -59,9 +52,6 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string; }; }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
-        },
         // Retained as a test-compatible fallback; live Phoenix resolves active channel via stores.activeChannelId?.().
         CHANNEL_SELECT(data: { channelId?: string; channel_id?: string; }) {
             const cid = data?.channelId ?? data?.channel_id;
@@ -77,8 +67,6 @@ definePlugin({
                 SelectedChannelStore.getChannelId() || activeChannelId;
             if (!channelId || !currentChannelId || channelId !== currentChannelId) return;
             const authorId = msg.author?.id ? String(msg.author.id) : "";
-            const myId = selfId || (UserStore.getCurrentUser()?.id ? String(UserStore.getCurrentUser()?.id) : "");
-            if (myId && authorId === myId) return;
             if (isBlockedUser(authorId)) return;
 
             const pattern = settings.store.regex.trim();

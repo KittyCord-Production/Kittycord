@@ -2,7 +2,6 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -162,7 +161,7 @@ definePlugin({
         if (message.content.trim().startsWith("/")) return;
         const meId = selfId ?? (typeof UserStore.getCurrentUser()?.id === "string" ? UserStore.getCurrentUser()!.id : null);
         if (!meId || !message.content) return;
-        if ((message as Record<string, any>).message_reference) return;
+        if (message.messageReference) return;
         const last = getLastMessage(channelId);
         if (!last || last.authorId !== meId) return;
         if (last.type !== undefined && last.type !== 0 && last.type !== 19) return;
@@ -189,7 +188,6 @@ definePlugin({
             if (lastByChannel.get(channelId)?.id === last.id) {
                 last.content = prevContent;
             }
-            showToast?.("MessageBurst: failed to edit previous message.", "warning");
         });
 
         return { cancel: true };

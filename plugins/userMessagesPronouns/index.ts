@@ -1,22 +1,11 @@
 import { addMessageDecoration } from "@api/MessageDecorations";
-import { definePluginSettings } from "@api/Settings";
-import { UserStore } from "@api/Stores";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
+import { UserProfileStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 const AUTO_MODERATION_ACTION = 24;
 const MAX_TRACKED = 500;
-
-const PRONOUN_MAP: Record<string, string> = {
-    he: "he/him",
-    she: "she/her",
-    they: "they/them",
-    it: "it/its",
-    any: "any pronouns",
-    other: "other pronouns",
-    ask: "ask me my pronouns",
-    avoid: "avoid pronouns, use my name",
-};
 
 const settings = definePluginSettings({
     pronounsFormat: {
@@ -34,42 +23,17 @@ const settings = definePluginSettings({
     },
 });
 
-let running = false;
 let selfId: string | null = null;
 const cache = new Map<string, string>(); // userId -> global raw pronouns ("" = none)
 const guildPronouns = new Map<string, string>(); // `${guildId}:${userId}` -> guild profile pronouns
-const inFlight = new Set<string>();
 const decorations = new Map<string, () => void>();
 
 function formatPronouns(raw: string): string {
     const cleaned = raw.trim().replace(/\n+/g, "");
-    if (!cleaned) return "";
-    if (settings.store.pronounsFormat === "CAPITALIZED") {
-        return cleaned.replace(/(^|[\s/\\,-])[a-z]/g, s => s.toUpperCase());
-    }
-    return cleaned.toLowerCase();
+    return settings.store.pronounsFormat === "LOWERCASE" ? cleaned.toLowerCase() : cleaned;
 }
 
-function prefetchPronouns(userId: string): void {
-    if (cache.has(userId) || inFlight.has(userId)) return;
-    inFlight.add(userId);
-    fetch(`https://pronoundb.org/api/v2/lookup?platform=discord&ids=${encodeURIComponent(userId)}`)
-        .then(res => (res.ok ? res.json() : null))
-        .then(data => {
-            if (!running) return;
-            const sets: string[] | undefined = data?.[userId]?.sets?.en;
-            if (!Array.isArray(sets) || sets.length === 0) {
-                cache.set(userId, "");
-                return;
-            }
-            const mapped = sets.length === 1
-                ? (PRONOUN_MAP[sets[0]] ?? sets[0])
-                : sets.join("/");
-            cache.set(userId, mapped);
-        })
-        .catch(() => {})
-        .finally(() => inFlight.delete(userId));
-}
+migratePluginSettings("UserMessagesPronouns", "PronounDB");
 
 definePlugin({
     name: "UserMessagesPronouns",
@@ -80,19 +44,16 @@ definePlugin({
     settings,
 
     start() {
-        running = true;
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
     },
 
     stop() {
-        running = false;
         selfId = null;
         for (const dispose of decorations.values()) dispose();
         decorations.clear();
         cache.clear();
         guildPronouns.clear();
-        inFlight.clear();
     },
 
     gateway: {
@@ -134,15 +95,8 @@ definePlugin({
                 cache.set(uid, authorPronouns);
             }
 
-            const guildScoped = memberPronouns || (guildId ? guildPronouns.get(`${guildId}:${uid}`) : undefined);
-            let raw = guildScoped;
-            if (!raw) {
-                if (!cache.has(uid)) {
-                    prefetchPronouns(uid);
-                    return;
-                }
-                raw = cache.get(uid);
-            }
+            const guildScoped = UserProfileStore.getGuildMemberProfile(uid, guildId)?.pronouns || memberPronouns || (guildId ? guildPronouns.get(`${guildId}:${uid}`) : undefined);
+            const raw = guildScoped || UserProfileStore.getUserProfile(uid)?.pronouns || cache.get(uid);
             if (!raw) return;
             const formatted = formatPronouns(raw);
             if (!formatted) return;

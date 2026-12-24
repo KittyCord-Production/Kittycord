@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -77,7 +77,6 @@ function togglePopoutChannel(channelId: string): void {
     if (openPopoutChannelIds.has(channelId)) {
         openPopoutChannelIds.delete(channelId);
         syncPersistedPopoutWindows();
-        showToast?.(`Closed popout chat for ${getChannelTitle(channelId)}.`, "info");
         renderPanel();
         return;
     }
@@ -85,7 +84,6 @@ function togglePopoutChannel(channelId: string): void {
     syncPersistedPopoutWindows();
     const guild = ChannelStore.getChannel(channelId)?.guild_id ?? "@me";
     openExternal?.(`discord://-/channels/${guild}/${channelId}`);
-    showToast?.(`Opened popout chat for ${getChannelTitle(channelId)}.`, "info");
     renderPanel();
 }
 
@@ -233,6 +231,26 @@ async function togglePopoutForUser(userId: string) {
     showToast?.("SidebarChat: could not open DM channel for popout.", "warning");
 }
 
+const channelContextPatch: NavContextMenuPatchCallback = (children, { channelId }) => {
+    if (!channelId || !canViewChannel(channelId)) return;
+    children.push([
+        {
+            id: `${BUTTON_ID}-channel`,
+            label: "Open Sidebar Chat",
+            onClick() {
+                void openSidebar(channelId);
+            },
+        },
+        {
+            id: `${BUTTON_ID}-popout-channel`,
+            label: openPopoutChannelIds.has(channelId) ? "Close popout chat" : "Popout chat",
+            onClick() {
+                togglePopoutChannel(channelId);
+            },
+        },
+    ]);
+};
+
 function closeSidebar() {
     request++;
     if (activeChannelId) previousChannelId = activeChannelId;
@@ -248,6 +266,37 @@ definePlugin({
     tags: ["Appearance", "Chat", "Servers"],
     authors: [Devs.Joona, EquicordDevs.justjxke],
     settings,
+    contextMenus: {
+        "user-context": (children, { userId }) => {
+            if (!userId || userId === UserStore.getCurrentUser()?.id) return;
+            const channelId = findDmChannelId(userId);
+            children.push([
+                {
+                    id: `${BUTTON_ID}-user`,
+                    label: "Open Sidebar Chat",
+                    onClick() {
+                        void openSidebarForUser(userId);
+                    },
+                },
+                {
+                    id: `${BUTTON_ID}-popout-user`,
+                    label: channelId && openPopoutChannelIds.has(channelId) ? "Close popout chat" : "Popout chat",
+                    onClick() {
+                        void togglePopoutForUser(userId);
+                    },
+                },
+            ]);
+        },
+        "channel-context": channelContextPatch,
+        "thread-context": channelContextPatch,
+        "gdm-context": channelContextPatch,
+    },
+
+    toolboxActions: {
+        "Open Previous Chat"() {
+            if (previousChannelId) void openSidebar(previousChannelId);
+        },
+    },
 
     start() {
         running = true;
@@ -277,54 +326,6 @@ definePlugin({
                     }
                 },
             }),
-            addContextMenuItem("user-context", {
-                id: `${BUTTON_ID}-user`,
-                icon: "icons/PanelOpen.svg",
-                label: "Open Sidebar Chat",
-                render: ({ userId }) => userId && userId !== UserStore.getCurrentUser()?.id ? {} : null,
-                onClick({ userId }) {
-                    const meId = UserStore.getCurrentUser()?.id;
-                    if (userId && userId !== meId) void openSidebarForUser(userId);
-                },
-            }),
-            addContextMenuItem("user-context", {
-                id: `${BUTTON_ID}-popout-user`,
-                icon: "icons/WindowLaunch.svg",
-                label: "Popout chat",
-                render({ userId }) {
-                    if (!userId || userId === UserStore.getCurrentUser()?.id) return null;
-                    const channelId = findDmChannelId(userId);
-                    return { label: channelId && openPopoutChannelIds.has(channelId) ? "Close popout chat" : "Popout chat" };
-                },
-                onClick({ userId }) {
-                    const meId = UserStore.getCurrentUser()?.id;
-                    if (userId && userId !== meId) void togglePopoutForUser(userId);
-                },
-            }),
-            ...(["channel-context", "thread-context", "gdm-context"] as const).flatMap(navId => [
-                addContextMenuItem(navId, {
-                    id: `${BUTTON_ID}-${navId}`,
-                    icon: "icons/PanelOpen.svg",
-                    label: "Open Sidebar Chat",
-                    render: ({ channelId }) => canViewChannel(channelId) ? {} : null,
-                    onClick({ channelId }) {
-                        const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
-                        if (channelId && (PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel) || channel?.type === 3)) void openSidebar(channelId);
-                    },
-                }),
-                addContextMenuItem(navId, {
-                    id: `${BUTTON_ID}-popout-${navId}`,
-                    icon: "icons/WindowLaunch.svg",
-                    label: "Popout chat",
-                    render: ({ channelId }) => canViewChannel(channelId)
-                        ? { label: openPopoutChannelIds.has(channelId!) ? "Close popout chat" : "Popout chat" }
-                        : null,
-                    onClick({ channelId }) {
-                        const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
-                        if (channelId && (PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel) || channel?.type === 3)) togglePopoutChannel(channelId);
-                    },
-                }),
-            ]),
         );
         if (settings.store.persistSidebar && settings.store.sidebarChannelId) void openSidebar(settings.store.sidebarChannelId);
     },

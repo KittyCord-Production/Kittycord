@@ -1,11 +1,14 @@
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
-use iced_x86::{MemorySize, Mnemonic, OpKind, Register};
+use iced_x86::{Mnemonic, OpKind, Register};
 
 use super::{locate, surface_resolver::x64_function};
 use crate::utils::arm64::{self, Addressing, Ins};
+use crate::utils::flow::{self, Holder, Root, Value};
 use crate::utils::image::Image;
+use crate::utils::ops::Cond;
 
 static FRAME_REQUEST: OnceLock<FrameRequest> = OnceLock::new();
 
@@ -74,8 +77,8 @@ impl FrameRequest {
         let mut calls = BTreeSet::new();
         let mut preferences = BTreeSet::new();
         for &(start, end) in first.intersection(&second) {
+            preferences.extend(reduce_motion_field(image, start, end));
             if image.arm64 {
-                preferences.extend(arm64_reduce_motion(image, start));
                 calls.extend(
                     image
                         .calls_in(start, end)
@@ -84,7 +87,6 @@ impl FrameRequest {
                         .filter(|&to| uses_view(to)),
                 );
             } else if let Some(code) = x64_function(image, start) {
-                preferences.extend(x64_reduce_motion(image, &code));
                 calls.extend(
                     code.iter()
                         .filter_map(|ins| locate::call_target(image, ins))
@@ -230,123 +232,49 @@ fn arm64_view_count(image: &Image, entry: usize) -> Option<usize> {
     if views + 8 != count {
         return None;
     }
-    let tails = rest.windows(2).any(|pair| {
-        matches!(pair, [
-        Ins::LoadPair { rn, rt: 1, rt2: 2, offset: -8, size: 4, mode: Addressing::Offset, simd: false },
-        Ins::B(target),
-    ] if *rn == end_ptr && image.function_start(*target) == Some(*target) && *target != entry)
+    let tails = rest.iter().enumerate().any(|(i, ins)| {
+        if !matches!(ins, Ins::LoadPair { rn, rt: 1, rt2: 2, offset: -8, size: 4, mode: Addressing::Offset, simd: false } if *rn == end_ptr) {
+            return false;
+        }
+        let target = match &rest[i + 1..] {
+            [Ins::B(target), ..] => target,
+            [Ins::LoadPair { rn: 31, rt: 29, rt2: 30, offset: 16, size: 8, mode: Addressing::PostIndex, simd: false }, Ins::B(target), ..]
+                if image.read(image.base, 2) == Some(b"MZ") => target,
+            _ => return false,
+        };
+        *target != entry && image.function_start(*target) == Some(*target)
     });
     tails.then_some(count as usize)
 }
 
-fn x64_reduce_motion(image: &Image, code: &[iced_x86::Instruction]) -> Option<usize> {
-    let (args, _) = locate::abi(image);
+fn reduce_motion_field(image: &Image, start: usize, end: usize) -> Option<usize> {
     // The closure's second input captures the App in its first pointer.
-    let (at, app) = code.iter().take(32).enumerate().find_map(|(at, ins)| {
-        (ins.mnemonic() == Mnemonic::Mov
-            && ins.op1_kind() == OpKind::Memory
-            && ins.memory_size() == MemorySize::UInt64
-            && ins.memory_base() == args[1]
-            && ins.memory_index() == Register::None
-            && ins.memory_displacement64() == 0)
-            .then_some((at, ins.op0_register()))
-    })?;
-    let mut checks = code[at + 1..].iter().take(50).enumerate().filter_map(|(index, ins)| {
-        (ins.mnemonic() == Mnemonic::Cmp
-            && ins.op0_kind() == OpKind::Memory
-            && ins.memory_size() == MemorySize::UInt8
-            && ins.memory_base() == app
-            && ins.memory_index() == Register::None
-            && ins.op1_kind() == OpKind::Immediate8
-            && ins.immediate8() == 0
-            && code[at + 2 + index..]
-                .iter()
-                .find(|next| next.mnemonic() != Mnemonic::Mov)
-                .is_some_and(|next| next.mnemonic() == Mnemonic::Je))
-        .then_some(ins.memory_displacement64() as usize)
-    });
-    checks.next().filter(|_| checks.next().is_none())
-}
-
-fn arm64_reduce_motion(image: &Image, entry: usize) -> Option<usize> {
-    let (start, end) = image.function_bounds(entry)?;
-    let instructions = |from, len| -> Option<Vec<Ins>> {
-        Some(
-            image
-                .read(from, len)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(index, word)| arm64::decode(u32::from_le_bytes(*word), from + index * 4))
-                .collect(),
-        )
-    };
-    let code = instructions(start, (end - start).min(240))?;
-    let app = code.iter().find_map(|ins| match *ins {
-        Ins::Load {
-            rt,
-            rn: 0,
-            offset: 0,
-            size: 8,
-            mode: Addressing::Offset,
-            simd: false,
-        } => Some(rt),
-        _ => None,
-    })?;
-    let mut checks = code.iter().enumerate().filter_map(|(at, &ins)| {
-        if let Ins::Load {
-            rt,
-            rn,
-            offset,
-            size: 1,
-            mode: Addressing::Offset,
-            simd: false,
-        } = ins
-            && rn == app
-            && code[at + 1..]
-                .iter()
-                .find(|next| !matches!(next, Ins::Store { .. } | Ins::StorePair { .. }))
-                .is_some_and(
-                    |next| matches!(*next, Ins::Tbz { rt: tested, bit: 0, nonzero: false, .. } if tested == rt),
-                )
-        {
-            return usize::try_from(offset).ok();
-        }
-        let [
-            Ins::MovReg { rd: 0, rm },
-            Ins::Bl(query),
-            Ins::Tbz {
-                rt: 0,
-                bit: 0,
-                nonzero: false,
-                ..
-            },
-        ] = *code.get(at..at + 3)?
-        else {
-            return None;
-        };
-        if rm != app || image.function_start(query) != Some(query) {
-            return None;
-        }
-        let code = instructions(query, 8)?;
-        let [
-            Ins::Load {
-                rt: 0,
-                rn: 0,
+    let closure = if image.arm64 { 0 } else { 1 };
+    let mut checks = Vec::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Some(test) = state.test(insn)
+            && let Value::Loaded {
+                from:
+                    Holder::Loaded {
+                        from: Root::Argument(n),
+                        offset: 0,
+                    },
                 offset,
                 size: 1,
-                mode: Addressing::Offset,
-                simd: false,
-            },
-            Ins::Ret,
-        ] = *code
-        else {
-            return None;
-        };
-        usize::try_from(offset).ok()
+            } = test.lhs
+            && n == closure
+            && test.cond == Cond::Equal
+            && matches!(
+                (test.rhs, test.and),
+                (Value::Constant(0), false) | (Value::Constant(1), true)
+            )
+        {
+            checks.push(offset);
+        }
+        ControlFlow::Continue(())
     });
-    checks.next().filter(|_| checks.next().is_none())
+    let [offset] = checks[..] else { return None };
+    usize::try_from(offset).ok()
 }
 
 #[test]

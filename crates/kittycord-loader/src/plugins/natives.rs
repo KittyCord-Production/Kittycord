@@ -145,125 +145,82 @@ fn open_external(args: &Value) -> Result<Value, String> {
     if !valid_scheme {
         return Err("openExternal requires a URL with an allowed scheme".to_owned());
     }
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        {
-            // Keep discord:// deep links inside the running Phoenix .app bundle instead of
-            // letting LaunchServices route them to Discord Stable.
-            let mut cmd = clean_cmd("/usr/bin/open");
-            if url.to_ascii_lowercase().starts_with("discord://")
-                && let Ok(exe) = std::env::current_exe()
-                && let Some(app_bundle) = exe
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.parent())
-                    .filter(|p| p.extension().is_some_and(|e| e == "app"))
-            {
-                cmd.arg("-a").arg(app_bundle);
-            }
-            let _ = cmd
+    // Keep discord:// deep links inside the running Phoenix .app bundle instead of
+    // letting LaunchServices route them to Discord Stable. GPUI's open_url cannot pick the app.
+    #[cfg(target_os = "macos")]
+    if url.to_ascii_lowercase().starts_with("discord://")
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(app_bundle) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().is_some_and(|e| e == "app"))
+            .map(std::path::Path::to_path_buf)
+    {
+        std::thread::spawn(move || {
+            let _ = clean_cmd("/usr/bin/open")
+                .arg("-a")
+                .arg(app_bundle)
                 .arg(&url)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = clean_cmd("xdg-open")
-                .arg(&url)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            let _ = clean_cmd("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", &url])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
+        });
+        return Ok(Value::Null);
+    }
+    // SAFETY: app tasks run on the main thread with the live App.
+    crate::plugin_api::notifications::run_on_app(move |app| unsafe {
+        crate::components::gpui::platform::open_url(app, &url);
     });
+    crate::plugin_api::notifications::wake();
     Ok(Value::Null)
 }
 
 fn copy_to_clipboard(args: &Value) -> Result<Value, String> {
-    use std::io::Write;
-    let text = args[0].as_str().ok_or("copyToClipboard expects a string")?;
-
-    let try_pipe = |program: &str, cmd_args: &[&str]| -> bool {
-        let Ok(mut child) = clean_cmd(program)
-            .args(cmd_args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            return false;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        child.wait().is_ok_and(|s| s.success())
-    };
-
-    #[cfg(target_os = "macos")]
-    let ok = try_pipe("/usr/bin/pbcopy", &[]);
-    #[cfg(windows)]
-    let ok = try_pipe("clip.exe", &[]);
-    #[cfg(target_os = "linux")]
-    let ok = try_pipe("wl-copy", &[]) || try_pipe("xclip", &["-selection", "clipboard"]);
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    let ok = {
-        let _ = (&try_pipe, text);
-        false
-    };
-
-    Ok(Value::Bool(ok))
+    let text = args[0].as_str().ok_or("copyToClipboard expects a string")?.to_owned();
+    // SAFETY: app tasks run on the main thread with the live App.
+    let queued = crate::components::gpui::platform::ready()
+        && crate::plugin_api::notifications::run_on_app(move |app| unsafe {
+            crate::components::gpui::platform::write_to_clipboard(app, &text);
+        });
+    crate::plugin_api::notifications::wake();
+    Ok(Value::Bool(queued))
 }
 
 fn read_clipboard(_args: &Value) -> Result<Value, String> {
-    let try_read = |program: &str, cmd_args: &[&str]| -> Option<String> {
-        let out = clean_cmd(program)
-            .args(cmd_args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
+    use crate::components::gpui::{Gpui, click_app};
 
-    #[cfg(target_os = "macos")]
-    let text = try_read("/usr/bin/pbpaste", &[]);
-    #[cfg(windows)]
-    let text = try_read(
-        "powershell.exe",
-        &["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"],
-    );
-    #[cfg(target_os = "linux")]
-    let text = try_read("wl-paste", &["-n"]).or_else(|| try_read("xclip", &["-selection", "clipboard", "-o"]));
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    let text = {
-        let _ = try_read;
-        None::<String>
-    };
-
+    // The main thread cannot wait for its own app task.
+    if crate::components::settings::on_ui_thread() {
+        // SAFETY: on the main thread, click_app is the live App of the running click or 0.
+        let text = unsafe { Gpui::app_clipboard_text(click_app() as usize) };
+        return Ok(Value::String(text.unwrap_or_default()));
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let queued = crate::plugin_api::notifications::run_on_app(move |app| {
+        // SAFETY: app tasks run on the main thread with the live App.
+        let _ = send.send(unsafe { Gpui::app_clipboard_text(app as usize) });
+    });
+    crate::plugin_api::notifications::wake();
+    let text = queued
+        .then(|| {
+            receive
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .ok()
+                .flatten()
+        })
+        .flatten();
     Ok(Value::String(text.unwrap_or_default()))
 }
 
-fn list_plugin_settings(_args: &Value) -> Result<Value, String> {
+pub(crate) fn list_plugin_settings(_args: &Value) -> Result<Value, String> {
     let catalog = crate::plugins::all()
         .into_iter()
         .map(|plugin| {
             let settings: Vec<_> = plugin
                 .settings
                 .iter()
-                .filter(|setting| !setting.hidden)
                 .filter_map(|setting| setting.key.rsplit_once('.').map(|(_, key)| key))
                 .collect();
             (plugin.name.to_owned(), serde_json::json!(settings))
@@ -445,39 +402,13 @@ fn show_item_in_folder(args: &Value) -> Result<Value, String> {
     if !allowed {
         return Err("showItemInFolder only allows paths inside your home directory".to_owned());
     }
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = clean_cmd("/usr/bin/open")
-                .arg("-R")
-                .arg(&path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            let _ = clean_cmd("explorer.exe")
-                .arg(format!("/select,{}", path.display()))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(parent) = path.parent() {
-                let _ = clean_cmd("xdg-open")
-                    .arg(parent)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-        }
-    });
-    Ok(Value::Bool(true))
+    // SAFETY: app tasks run on the main thread with the live App.
+    let queued = crate::components::gpui::platform::ready()
+        && crate::plugin_api::notifications::run_on_app(move |app| unsafe {
+            crate::components::gpui::platform::reveal_path(app, &path);
+        });
+    crate::plugin_api::notifications::wake();
+    Ok(Value::Bool(queued))
 }
 
 #[cfg(target_os = "macos")]
@@ -626,6 +557,7 @@ pub fn register_os() {
     register("listPluginSettings", list_plugin_settings);
     register("resolveTimeZone", resolve_time_zone);
     register("getSpotifyState", get_spotify_state);
+    register("setLocalActivity", crate::plugin_api::local_activity::set);
     register("setMusicLyrics", set_music_lyrics);
     register("setExternalMusicState", set_external_music_state);
     #[cfg(any(windows, target_os = "macos"))]

@@ -177,14 +177,14 @@ extern "C" fn eq_prepare_pulse_config(orig: *const u8, scratch: *mut u8) -> *con
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_typing_dots_entry",
+    ".globl {eq_typing_dots_entry}",
     ".p2align 2",
-    "_eq_typing_dots_entry:",
+    "{eq_typing_dots_entry}:",
     "    mov x3, x8",
-    "    b _eq_typing_dots_detour",
-    ".globl _eq_pulse_anim_entry",
+    "    b {eq_typing_dots_detour}",
+    ".globl {eq_pulse_anim_entry}",
     ".p2align 2",
-    "_eq_pulse_anim_entry:",
+    "{eq_pulse_anim_entry}:",
     "    stp x29, x30, [sp, #-208]!",
     "    mov x29, sp",
     "    stp x0, x1, [sp, #16]",
@@ -196,7 +196,7 @@ core::arch::global_asm!(
     "    stp d2, d3, [sp, #192]",
     "    mov x0, x1",
     "    add x1, sp, #96",
-    "    bl _eq_prepare_pulse_config",
+    "    bl {eq_prepare_pulse_config}",
     "    mov x16, x0",
     "    ldp x2, x3, [sp, #32]",
     "    ldp x4, x5, [sp, #48]",
@@ -206,12 +206,15 @@ core::arch::global_asm!(
     "    ldp d2, d3, [sp, #192]",
     "    ldr x0, [sp, #16]",
     "    mov x1, x16",
-    "    adrp x16, {pulse_tramp}@PAGE",
-    "    ldr x16, [x16, {pulse_tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{pulse_tramp}"),
     "    blr x16",
     "    ldp x29, x30, [sp], #208",
     "    ret",
     pulse_tramp = sym PULSE_ANIM_TRAMP,
+    eq_typing_dots_entry = sym eq_typing_dots_entry,
+    eq_typing_dots_detour = sym eq_typing_dots_detour,
+    eq_pulse_anim_entry = sym eq_pulse_anim_entry,
+    eq_prepare_pulse_config = sym eq_prepare_pulse_config,
 );
 
 #[cfg(target_arch = "aarch64")]

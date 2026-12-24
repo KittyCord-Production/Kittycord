@@ -79,15 +79,9 @@ static HAS_INLINE_POINTER_EVENTS: AtomicBool = AtomicBool::new(false);
 ))]
 static HAS_INLINE_VARIABLES: AtomicBool = AtomicBool::new(false);
 
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
 pub(crate) const PREVENT_DEFAULT: u8 = 1;
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
 pub(crate) const STOP_PROPAGATION: u8 = 2;
 static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
 
@@ -107,10 +101,7 @@ pub(crate) enum SurfaceEvent {
     Leave = 7,
 }
 
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MouseData {
     pub position: [f32; 2],

@@ -2,8 +2,11 @@
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::patches::repatch::load_config::{BRANDING_ICON, BRANDING_NAME, BRANDING_RECORD};
 
 type Handle = *mut c_void;
 type Event = extern "system" fn(Handle, u32, Handle, i32, i32, u32, u32);
@@ -80,9 +83,14 @@ unsafe extern "system" {
 }
 
 impl ShellIdentity {
-    fn prepare() -> std::io::Result<Self> {
-        let icon = crate::home().join("kittycord-taskbar.ico");
-        if std::fs::read(&icon).as_deref().ok() != Some(ICON) {
+    fn prepare(exe: &Path) -> std::io::Result<Self> {
+        let custom = exe.with_file_name(BRANDING_ICON);
+        let icon = if custom.is_file() {
+            custom
+        } else {
+            crate::home().join("kittycord-taskbar.ico")
+        };
+        if icon.file_name() != Some(BRANDING_ICON.as_ref()) && std::fs::read(&icon).as_deref().ok() != Some(ICON) {
             if let Some(directory) = icon.parent() {
                 std::fs::create_dir_all(directory)?;
             }
@@ -93,12 +101,17 @@ impl ShellIdentity {
         let mut icon_location: Vec<_> = icon.as_os_str().encode_wide().collect();
         icon_location.extend([b',' as u16, b'0' as u16, 0]);
         let mut command = vec![b'"' as u16];
-        command.extend(std::env::current_exe()?.as_os_str().encode_wide());
+        command.extend(exe.as_os_str().encode_wide());
         command.extend([b'"' as u16, 0]);
         Ok(Self {
             icon: icon_location,
             command,
-            label: "Kittycord".encode_utf16().chain([0]).collect(),
+            label: std::fs::read_to_string(exe.with_file_name(BRANDING_NAME))
+                .as_deref()
+                .unwrap_or("Kittycord")
+                .encode_utf16()
+                .chain([0])
+                .collect(),
             app_id: "Kittycord.Phoenix".encode_utf16().chain([0]).collect(),
         })
     }
@@ -176,9 +189,9 @@ unsafe extern "system" {
     fn GetMessageW(message: *mut Message, window: Handle, first: u32, last: u32) -> i32;
 }
 
-fn icon_image(size: u8) -> Option<&'static [u8]> {
-    let count = u16::from_le_bytes(ICON.get(4..6)?.try_into().ok()?) as usize;
-    let entry = ICON
+fn icon_image(icon: &[u8], size: u8) -> Option<&[u8]> {
+    let count = u16::from_le_bytes(icon.get(4..6)?.try_into().ok()?) as usize;
+    let entry = icon
         .get(6..6 + count * 16)?
         .as_chunks::<16>()
         .0
@@ -186,7 +199,7 @@ fn icon_image(size: u8) -> Option<&'static [u8]> {
         .find(|entry| entry[0] == size)?;
     let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
     let start = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-    ICON.get(start..start.checked_add(len)?)
+    icon.get(start..start.checked_add(len)?)
 }
 
 extern "system" fn apply(window: Handle, _: isize) -> i32 {
@@ -224,9 +237,14 @@ extern "system" fn shown(_: Handle, _: u32, window: Handle, object: i32, child: 
 }
 
 pub(crate) fn start() {
-    std::thread::spawn(|| {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if !exe.with_file_name(BRANDING_RECORD).is_file() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let custom = std::fs::read(exe.with_file_name(BRANDING_ICON)).ok();
         let create = |size| {
-            let image = icon_image(size)?;
+            let image = icon_image(custom.as_deref().unwrap_or(ICON), size)?;
             // SAFETY: the selected ICO entry is one complete icon image and remains valid during the call.
             let icon = unsafe {
                 CreateIconFromResourceEx(
@@ -274,7 +292,7 @@ pub(crate) fn start() {
         // SAFETY: this dedicated event thread owns the apartment and the message pump below.
         let apartment = unsafe { CoInitializeEx(std::ptr::null_mut(), 2) };
         if apartment >= 0 {
-            match ShellIdentity::prepare() {
+            match ShellIdentity::prepare(&exe) {
                 Ok(shell) => {
                     SHELL.set(shell).ok();
                 }

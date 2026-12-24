@@ -6,7 +6,6 @@ const settings = definePluginSettings({
     nitroFirst: {
         description: "Default color source if both are present",
         type: OptionType.SELECT,
-        default: true,
         options: [
             { label: "Nitro colors", value: true, default: true },
             { label: "Fake colors", value: false },

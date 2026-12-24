@@ -522,7 +522,9 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, S
 }
 
 fn tool_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|_| std::env::var("CARGO_PKG_NAME").as_deref() == Ok(env!("CARGO_PKG_NAME")))
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
 }
 
 fn this_repo() -> PathBuf {

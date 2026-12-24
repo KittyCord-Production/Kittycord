@@ -7,6 +7,9 @@ use std::path::Path;
 
 const APP_DIR: u16 = 0x0200;
 pub const RECORD: &str = "kittycord-loadcfg.bak";
+pub const BRANDING_RECORD: &str = "kittycord-branding.bak";
+pub const BRANDING_NAME: &str = "kittycord-branding.txt";
+pub const BRANDING_ICON: &str = "kittycord-branding.ico";
 const HEADERS_BYTES: usize = 0x2000;
 const PE32_PLUS: u16 = 0x20B;
 const LOAD_CONFIG_ENTRY: usize = 112 + 10 * 8;

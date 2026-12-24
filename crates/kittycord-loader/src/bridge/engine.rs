@@ -1,36 +1,42 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
-use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runtime, Value as JsValue};
+use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runtime, TypedArray, Value as JsValue};
 use serde_json::{Value, json};
 
 use super::prelude_bytecode::PreludeBytecode;
-use super::{MetaEntry, Source, Task};
+use super::{MetaEntry, Source, Task, b64_decode};
 use crate::api::gateway::{self, Verdict};
-use crate::api::settings_model::{Choice, Choices, Literal, Setting};
+#[path = "plugin_settings.rs"]
+mod plugin_settings;
 use crate::api::{rest, settings_model};
 use crate::patches::declared;
 use crate::plugin_api::audio_player;
+use crate::plugin_api::images::{Job, Output};
 use crate::plugin_api::message_accessories;
 use crate::plugin_api::settings as settings_api;
 use crate::plugins::{self, Plugin};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::Image;
 use crate::{home, log};
+use plugin_settings::{leak, settings};
 
 const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
 static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| fnv1a_64(FNV1A_64_OFFSET, PRELUDE.as_bytes()));
+static UPLOAD_CHUNKS: Mutex<BTreeMap<(String, u32), Vec<u8>>> = Mutex::new(BTreeMap::new());
 const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run. Each one is
 // interrupted at its next check, so this only has to outlast a long queue.
 const FLUSH_LIMIT: Duration = TASK_LIMIT;
-const MEMORY_LIMIT: usize = 256 << 20;
+const MEMORY_LIMIT: usize = 512 << 20;
+const UPLOAD_CHUNK: u64 = 4 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
@@ -38,8 +44,19 @@ const OWN_TIME: Duration = Duration::from_millis(50);
 const MAX_EXCUSED: u32 = 10;
 const MOST_AUDIO_OPS: usize = 4096;
 
+struct MessageReply(Option<Task>);
+
+impl Drop for MessageReply {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            super::send(task);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
+    message_replies: RefCell<Option<std::sync::mpsc::Sender<MessageReply>>>,
     owner: gateway::Owner,
     deadline: Cell<Option<Instant>>,
     interrupted: Cell<bool>,
@@ -55,8 +72,6 @@ struct Shared {
 }
 
 struct LiveContext {
-    #[cfg(windows)]
-    toolbox_labels: std::sync::Arc<[&'static str]>,
     // Declared before `context` so the persistent value drops while its context is still alive.
     bridge: Persistent<Object<'static>>,
     context: Context,
@@ -81,90 +96,9 @@ pub struct Engine {
     prelude_bytecode: Option<PreludeBytecode>,
 }
 
-fn leak(text: &str) -> &'static str {
-    Box::leak(text.to_owned().into_boxed_str())
-}
-
-fn literal(value: &Value) -> Option<Literal> {
-    match value {
-        Value::Bool(value) => Some(Literal::Bool(*value)),
-        Value::Number(value) => value.as_f64().map(Literal::Number),
-        Value::String(value) => Some(Literal::Text(leak(value))),
-        _ => None,
-    }
-}
-
-fn settings(name: &str, defined: &Value) -> &'static [Setting] {
-    let mut out = Vec::new();
-    for def in defined.as_array().into_iter().flatten() {
-        let Some(key) = def["key"].as_str() else {
-            continue;
-        };
-        if def["component"] == true {
-            out.push(Setting {
-                key: leak(&format!("plugins.{name}.{key}")),
-                label: leak(def["label"].as_str().unwrap_or(key)),
-                description: leak(def["description"].as_str().unwrap_or("")),
-                default: Literal::Component,
-                choices: Choices::Free,
-                restart_needed: def["restartNeeded"] == true,
-                hidden: def["hidden"] == true,
-                requires: None,
-            });
-            continue;
-        }
-        if def["custom"] == true {
-            let default_json = def["default"].to_string();
-            out.push(Setting {
-                key: leak(&format!("plugins.{name}.{key}")),
-                label: leak(def["label"].as_str().unwrap_or(key)),
-                description: leak(def["description"].as_str().unwrap_or("")),
-                default: Literal::Custom(leak(&default_json)),
-                choices: Choices::Free,
-                restart_needed: def["restartNeeded"] == true,
-                hidden: true,
-                requires: None,
-            });
-            continue;
-        }
-        let Some(default) = literal(&def["default"]) else {
-            log(&format!("{name}: setting {} has no usable default", def["key"]));
-            continue;
-        };
-        let list: Vec<Choice> = def["choices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|choice| {
-                Some(Choice {
-                    label: leak(choice["label"].as_str()?),
-                    value: literal(&choice["value"])?,
-                })
-            })
-            .collect();
-        let choices = match (list.is_empty(), def["marks"] == true, def["stick"] == true) {
-            (true, ..) => Choices::Free,
-            (false, true, true) => Choices::Steps(Vec::leak(list)),
-            (false, true, false) => Choices::Marks(Vec::leak(list)),
-            (false, false, _) => Choices::Options(Vec::leak(list)),
-        };
-        out.push(Setting {
-            key: leak(&format!("plugins.{name}.{key}")),
-            label: leak(def["label"].as_str().unwrap_or(key)),
-            description: leak(def["description"].as_str().unwrap_or("")),
-            default,
-            choices,
-            restart_needed: def["restartNeeded"] == true,
-            hidden: def["hidden"] == true,
-            requires: None,
-        });
-    }
-    Vec::leak(out)
-}
-
 pub(crate) fn fits_pending(def: &Value, value: &Value) -> bool {
     if def["component"] == true {
-        return false;
+        return !def["default"].is_null() && value.to_string().len() <= settings_model::TEXT_LIMIT;
     }
     if def["custom"] == true {
         return value.to_string().len() <= settings_model::TEXT_LIMIT;
@@ -242,7 +176,7 @@ fn add_timer(shared: &Shared, name: &str, id: u32, wait: f64) {
         .insert((Instant::now() + wait, id), name.to_owned());
 }
 
-pub(crate) fn b64_encode(bytes: &[u8]) -> String {
+fn b64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -266,35 +200,13 @@ pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity((s.len() / 4) * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in s.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    out
-}
-
 fn settle(
+    shared: &Shared,
     plugin: String,
     id: u32,
     include_bytes: bool,
 ) -> impl FnOnce(Result<rest::Response, String>) + Send + 'static {
+    let replies = shared.message_replies.borrow().clone();
     move |result| {
         let json = match result {
             Ok(mut response) => {
@@ -314,11 +226,16 @@ fn settle(
             }
             Err(error) => json!({ "error": error }),
         };
-        super::send(Task::Settled {
+        let task = Task::Settled {
             plugin,
             id,
             json: json.to_string(),
-        });
+        };
+        if let Some(replies) = replies {
+            let _ = replies.send(MessageReply(Some(task)));
+        } else {
+            super::send(task);
+        }
     }
 }
 
@@ -466,24 +383,6 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             unsubscribe(&state, &owner, &kind, &event);
         })?,
     )?;
-    let owner = name.to_owned();
-    host.set(
-        "registerResponseFilter",
-        Function::new(
-            ctx.clone(),
-            move |spec: String| match crate::api::rest::response::register(&owner, &spec) {
-                Ok(id) => serde_json::json!({ "id": id }).to_string(),
-                Err(error) => serde_json::json!({ "error": error }).to_string(),
-            },
-        )?,
-    )?;
-    let owner = name.to_owned();
-    host.set(
-        "removeResponseFilter",
-        Function::new(ctx.clone(), move |id: u32| {
-            crate::api::rest::response::remove(&owner, id);
-        })?,
-    )?;
     let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "setTimer",
@@ -540,23 +439,29 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         })?,
     )?;
     let owner = name.to_owned();
+    let state = shared.clone();
     host.set(
         "request",
         Function::new(ctx.clone(), move |id: u32, json: String| {
-            rest::send(&json, settle(owner.clone(), id, false));
+            rest::send(&json, settle(&state, owner.clone(), id, false));
         })?,
     )?;
     let owner = name.to_owned();
+    let state = shared.clone();
     host.set(
         "fetch",
         Function::new(ctx.clone(), move |id: u32, json: String| {
             let request: Value = serde_json::from_str(&json).unwrap_or_default();
             if let Some(b64) = request["bodyBase64"].as_str() {
-                rest::external_raw(&request, b64_decode(b64), settle(owner.clone(), id, true));
+                rest::external_raw(&request, b64_decode(b64), settle(&state, owner.clone(), id, true));
             } else if let Some(body) = request["body"].as_str() {
-                rest::external_raw(&request, body.as_bytes().to_vec(), settle(owner.clone(), id, true));
+                rest::external_raw(
+                    &request,
+                    body.as_bytes().to_vec(),
+                    settle(&state, owner.clone(), id, true),
+                );
             } else {
-                rest::external(&request, settle(owner.clone(), id, true));
+                rest::external(&request, settle(&state, owner.clone(), id, true));
             }
         })?,
     )?;
@@ -602,6 +507,101 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     )?;
     let owner = name.to_owned();
     host.set(
+        "pickFiles",
+        Function::new(ctx.clone(), move |id: u32, accept: String, multiple: bool| {
+            let plugin = owner.clone();
+            let extensions: Vec<String> = accept
+                .split(',')
+                .filter_map(|entry| entry.trim().strip_prefix('.'))
+                .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                .map(str::to_ascii_lowercase)
+                .collect();
+            std::thread::spawn(move || {
+                let paths = crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple);
+                let total: u64 = paths
+                    .iter()
+                    .map(|path| std::fs::metadata(path).map_or(0, |meta| meta.len()))
+                    .sum();
+                let payload = if paths.is_empty() {
+                    json!({ "file": true, "cancelled": true })
+                } else if total > 32 << 20 {
+                    json!({ "file": true, "error": "file is too large" })
+                } else {
+                    paths
+                        .iter()
+                        .map(|path| {
+                            let bytes = std::fs::read(path)?;
+                            let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                            Ok(json!({ "name": name.unwrap_or_default(), "bytesBase64": b64_encode(&bytes) }))
+                        })
+                        .collect::<std::io::Result<Vec<Value>>>()
+                        .map_or_else(
+                            |err| json!({ "file": true, "error": err.to_string() }),
+                            |files| json!({ "file": true, "files": files }),
+                        )
+                };
+                super::send(Task::Settled {
+                    plugin,
+                    id,
+                    json: payload.to_string(),
+                });
+            });
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "readUpload",
+        Function::new(ctx.clone(), move |id: u32, upload: u32, offset: f64| {
+            let plugin = owner.clone();
+            let path = crate::plugin_api::commands::UPLOADS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(at, owner, _)| *at == u64::from(upload) && *owner == plugin)
+                .map(|(_, _, path)| path.clone());
+            std::thread::spawn(move || {
+                let chunk = path.map(|path| {
+                    std::fs::File::open(path).and_then(|mut file| {
+                        let size = file.metadata()?.len();
+                        file.seek(SeekFrom::Start(offset as u64))?;
+                        let mut chunk = Vec::new();
+                        file.take(UPLOAD_CHUNK).read_to_end(&mut chunk)?;
+                        Ok((size, chunk))
+                    })
+                });
+                let payload = match chunk {
+                    None => json!({ "file": true, "error": "the upload is gone" }),
+                    Some(Ok((size, chunk))) => {
+                        UPLOAD_CHUNKS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((plugin.clone(), id), chunk);
+                        json!({ "file": true, "size": size })
+                    }
+                    Some(Err(err)) => json!({ "file": true, "error": err.to_string() }),
+                };
+                super::send(Task::Settled {
+                    plugin,
+                    id,
+                    json: payload.to_string(),
+                });
+            });
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "takeUploadChunk",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| {
+            let chunk = UPLOAD_CHUNKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(owner.clone(), id))
+                .unwrap_or_default();
+            TypedArray::<u8>::new(ctx, chunk)
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
         "saveFile",
         Function::new(ctx.clone(), move |id: u32, default_name: String, content: String| {
             let plugin = owner.clone();
@@ -640,6 +640,71 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             });
         })?,
     )?;
+    let owner = name.to_owned();
+    host.set(
+        "saveBytes",
+        Function::new(
+            ctx.clone(),
+            move |id: u32, default_name: String, bytes: rquickjs::TypedArray<'js, u8>| {
+                let plugin = owner.clone();
+                // SAFETY: the bytes are copied out before any JS runs again.
+                let bytes = unsafe { bytes.as_bytes() }.unwrap_or_default().to_vec();
+                std::thread::spawn(move || {
+                    let payload = match crate::components::settings::tabs::backup_restore::save_path(&default_name) {
+                        None => json!({ "file": true, "saved": false }),
+                        Some(path) => match std::fs::write(&path, bytes) {
+                            Ok(()) => json!({ "file": true, "saved": true }),
+                            Err(err) => json!({ "file": true, "error": err.to_string() }),
+                        },
+                    };
+                    super::send(Task::Settled {
+                        plugin,
+                        id,
+                        json: payload.to_string(),
+                    });
+                });
+            },
+        )?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "image",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: u32, op: String, args: rquickjs::Array<'js>, width: u32, height: u32| {
+                let (slot, job) = Job::read(&ctx, &op, args, width, height)?;
+                let plugin = owner.clone();
+                std::thread::Builder::new()
+                    .name("equicord-image".into())
+                    .spawn(move || {
+                        let result = job.run().map_err(|err| err.to_string());
+                        super::send(Task::Image {
+                            plugin,
+                            id,
+                            result,
+                            slot,
+                        });
+                    })
+                    .map_err(|err| rquickjs::Exception::throw_message(&ctx, &err.to_string()))?;
+                Ok::<_, rquickjs::Error>(())
+            },
+        )?,
+    )?;
+    host.set(
+        "zip",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, names: Vec<String>, files: Vec<rquickjs::TypedArray<'js, u8>>, level: u8| {
+                let entries: Vec<(String, Vec<u8>)> = names
+                    .into_iter()
+                    .zip(&files)
+                    // SAFETY: every entry is copied out before any JS runs again.
+                    .map(|(name, file)| (name, unsafe { file.as_bytes() }.unwrap_or_default().to_vec()))
+                    .collect();
+                rquickjs::TypedArray::<u8>::new(ctx, crate::patches::auto_zipper::zip(&entries, level.min(10)))
+            },
+        )?,
+    )?;
     host.set(
         "storeQuery",
         Function::new(ctx.clone(), |op: String, arg1: String, arg2: String| {
@@ -656,6 +721,15 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 return Value::Bool(crate::plugin_api::notifications::card::focused()).to_string();
             }
             crate::api::state::query_json(&op, &arg1, &arg2)
+        })?,
+    )?;
+    host.set(
+        "frecencyOp",
+        Function::new(ctx.clone(), |op: String, proto: String| {
+            if op == "set" {
+                crate::plugin_api::frecency::set(&proto);
+            }
+            crate::plugin_api::frecency::current()
         })?,
     )?;
     let owner = name.to_owned();
@@ -790,6 +864,53 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             .to_string()
         })?,
     )?;
+    let owner = name.to_owned();
+    host.set(
+        "settingsTab",
+        Function::new(ctx.clone(), move |op: String| {
+            use crate::components::{gpui, settings};
+            match op.as_str() {
+                "open" => {
+                    return settings::tab_title(&owner).is_some_and(|title| {
+                        gpui::open_custom_view_modal(title, gpui::MODAL_SIZE_XL, |g, title| {
+                            const HEIGHT: f32 = 540.0;
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            let scroll = g
+                                .tracks_scroll_offsets()
+                                .then(|| (-g.menu_scroll_offset("settings-tab"), HEIGHT));
+                            #[cfg(not(all(windows, target_arch = "x86_64")))]
+                            let scroll = None;
+                            g.scroll_box(
+                                "settings-tab",
+                                None,
+                                Some(HEIGHT),
+                                None,
+                                false,
+                                settings::render_tab(g, title, scroll),
+                            )
+                        })
+                    });
+                }
+                "refresh" => {
+                    let _ = crate::plugin_api::notifications::on_app(gpui::Gpui::notify_current_view);
+                    let _ = gpui::redraw_view();
+                }
+                _ => return false,
+            }
+            true
+        })?,
+    )?;
+    host.set(
+        "iconNames",
+        Function::new(ctx.clone(), || {
+            crate::components::gpui::ICONS
+                .get()
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        })?,
+    )?;
     host.set(
         "settingsOp",
         Function::new(ctx.clone(), |op: String, payload: String| {
@@ -889,19 +1010,16 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 let Ok(patch @ Value::Object(_)) = serde_json::from_str(&patch_json) else {
                     return false;
                 };
-                if !crate::api::state::patch_message(&channel_id, &message_id, &patch) {
-                    return false;
-                }
-                if let Value::Object(mut fields) = patch
-                    && !fields.is_empty()
-                {
-                    fields.insert("id".to_owned(), Value::from(message_id));
-                    fields.insert("channel_id".to_owned(), Value::from(channel_id));
-                    super::send_after("MESSAGE_UPDATE", &Value::Object(fields).to_string());
-                }
-                true
+                super::update_message(&channel_id, &message_id, patch)
             },
         )?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "overlay",
+        Function::new(ctx.clone(), move |frame: String| {
+            crate::plugin_api::overlay::update(&owner, &frame)
+        })?,
     )?;
     let owner = name.to_owned();
     host.set(
@@ -966,11 +1084,15 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                         &owner,
                         payload["id"].as_str().unwrap_or_default(),
                         priority,
+                        payload["isCollection"].as_bool() == Some(true),
                     );
                     json!({ "ok": true })
                 }
                 "removeProfileSection" => json!({
-                    "ok": crate::plugin_api::profile_sections::remove(payload["id"].as_str().unwrap_or_default())
+                    "ok": crate::plugin_api::profile_sections::remove(
+                        payload["id"].as_str().unwrap_or_default(),
+                        payload["isCollection"].as_bool() == Some(true),
+                    )
                 }),
                 "profileSectionResult" => json!({
                     "ok": crate::plugin_api::profile_sections::accept(&owner, &payload)
@@ -984,6 +1106,10 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 "messageDecorationResult" => json!({
                     "ok": message_accessories::accept(message_accessories::DECORATION, &owner, &payload)
                 }),
+                "refreshMessageDecorations" => {
+                    message_accessories::refresh_decorations(payload["userId"].as_str());
+                    Value::Null
+                }
                 "messagePopoverResult" => json!({
                     "ok": message_accessories::accept(message_accessories::POPOVER, &owner, &payload)
                 }),
@@ -1103,6 +1229,18 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 }
                 "getAll" => json!({ "value": crate::plugin_api::user_settings::get_all() }),
                 "getProto" => json!({ "value": crate::plugin_api::user_settings::get_proto() }),
+                "definitions" => json!({ "value": crate::plugin_api::user_settings::definitions() }),
+                "getSetting" => json!({
+                    "value": crate::plugin_api::user_settings::get_setting(
+                        payload["group"].as_str().unwrap_or_default(),
+                        payload["name"].as_str().unwrap_or_default()
+                    )
+                }),
+                "updateSetting" => crate::plugin_api::user_settings::update_setting(
+                    payload["group"].as_str().unwrap_or_default(),
+                    payload["name"].as_str().unwrap_or_default(),
+                    &payload["value"],
+                ),
                 "applyPatch" => {
                     crate::plugin_api::user_settings::apply_local_patch(&payload["patch"]);
                     json!({ "ok": true })
@@ -1131,6 +1269,8 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         "audioNames",
         Function::new(ctx.clone(), audio_player::default_audio_names)?,
     )?;
+    host.set("soundpacks", Function::new(ctx.clone(), audio_player::soundpacks)?)?;
+    host.set("soundpackMap", Function::new(ctx.clone(), audio_player::soundpack_map)?)?;
     let owner = name.to_owned();
     host.set(
         "localSocketOp",
@@ -1306,17 +1446,18 @@ impl Drop for Engine {
         self.shared.settings.borrow_mut().clear();
         for loaded in &self.loaded {
             let name = loaded.plugin.name;
+            crate::components::settings::set_tab(name, false);
             crate::plugin_api::commands::clear_owner(name);
             crate::plugin_api::badges::clear_owner(name);
             crate::plugin_api::nickname_icons::clear_owner(name);
             crate::plugin_api::profile_sections::clear_owner(name);
             crate::plugin_api::member_list_decorators::clear_owner(name);
             crate::plugin_api::extensions::clear_owner(name);
+            crate::plugin_api::overlay::update(name, "[]");
             crate::plugin_api::notices::clear_owner(name);
             crate::api::styles::clear_owner(name);
             crate::plugin_api::audio_player::clear_owner(name);
             crate::api::local_net::clear_owner(name);
-            crate::api::rest::response::clear_owner(name);
             crate::plugin_api::tweaks::clear_owner(name);
             crate::components::plugin_modal::clear_owner(name);
             crate::components::settings::tabs::plugin_page::clear_owner(name);
@@ -1454,7 +1595,7 @@ impl Engine {
         let context = Context::full(&self.runtime).map_err(|err| err.to_string())?;
         let deadline = self.arm(TASK_LIMIT);
         let bridge = context.with(|ctx| {
-            let run = || -> rquickjs::Result<(bool, Vec<String>, Persistent<Object<'static>>)> {
+            let run = || -> rquickjs::Result<(bool, Persistent<Object<'static>>)> {
                 let setup = self.prelude(&ctx)?;
                 let manifest = ctx.json_parse(source.manifest.to_string())?;
                 let bridge: Object = setup.call((host(&ctx, &self.shared, &source.name)?, manifest))?;
@@ -1462,32 +1603,20 @@ impl Engine {
                 options.filename = Some(format!("{}.js", source.name));
                 ctx.eval_with_options::<(), _>(source.code.as_ref(), options)?;
                 let ready = bridge.get::<_, Function>("ready")?.call(())?;
-                #[cfg(windows)]
-                let toolbox_labels = bridge.get::<_, Function>("toolboxLabels")?.call::<_, Vec<String>>(())?;
-                #[cfg(not(windows))]
-                let toolbox_labels = Vec::new();
-                Ok((ready, toolbox_labels, Persistent::save(&ctx, bridge)))
+                Ok((ready, Persistent::save(&ctx, bridge)))
             };
             run().catch(&ctx).map_err(|err| err.to_string())
         });
         self.drain(&context, deadline);
         self.disarm();
-        let (ready, _toolbox_labels, bridge) = bridge?;
+        let (ready, bridge) = bridge?;
         if self.shared.interrupted.get() {
             return Err("the work it queued while loading took too long".to_owned());
         }
         if !ready {
             return Err("it never called definePlugin".to_owned());
         }
-        Ok(LiveContext {
-            bridge,
-            context,
-            #[cfg(windows)]
-            toolbox_labels: _toolbox_labels
-                .iter()
-                .filter_map(|label| crate::components::gpui::interned(label).ok())
-                .collect(),
-        })
+        Ok(LiveContext { bridge, context })
     }
 
     fn ensure_live(&mut self, index: usize) -> bool {
@@ -1713,6 +1842,7 @@ impl Engine {
 
     fn release(&self, name: &str) {
         crate::components::settings::tabs::plugin_page::clear_owner(name);
+        crate::components::settings::set_tab(name, false);
         for surface in crate::plugin_api::surface_classes::release(name) {
             super::send(Task::RefreshSurface {
                 owner: name.to_owned(),
@@ -1737,11 +1867,11 @@ impl Engine {
         crate::plugin_api::profile_sections::clear_owner(name);
         crate::plugin_api::member_list_decorators::clear_owner(name);
         crate::plugin_api::extensions::clear_owner(name);
+        crate::plugin_api::overlay::update(name, "[]");
         crate::plugin_api::notices::clear_owner(name);
         crate::api::styles::clear_owner(name);
         crate::plugin_api::audio_player::clear_owner(name);
         crate::api::local_net::clear_owner(name);
-        crate::api::rest::response::clear_owner(name);
         crate::plugin_api::tweaks::clear_owner(name);
         crate::components::plugin_modal::clear_owner(name);
     }
@@ -1755,6 +1885,10 @@ impl Engine {
             });
         }
         self.release(self.loaded[index].plugin.name);
+        UPLOAD_CHUNKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(owner, _), _| owner != self.loaded[index].plugin.name);
         if self.loaded[index].live.take().is_some() {
             self.trim_memory();
         }
@@ -1778,24 +1912,10 @@ impl Engine {
             .running
             .borrow_mut()
             .insert(self.loaded[index].plugin.name.to_owned());
-        #[cfg(windows)]
-        {
-            let loaded = &self.loaded[index];
-            if let Some(live) = loaded.live.as_ref().filter(|live| !live.toolbox_labels.is_empty()) {
-                super::TOOLBOX.lock().unwrap_or_else(|error| error.into_inner()).insert(
-                    loaded.plugin.name,
-                    super::ToolboxActions {
-                        owner: loaded.plugin,
-                        labels: live.toolbox_labels.clone(),
-                    },
-                );
-            }
-        }
         let started = self.call(index, TASK_LIMIT, |_, bridge| {
-            bridge.get::<_, Function>("start")?.call::<_, ()>(())
+            bridge.get::<_, Function>("start")?.call::<_, bool>(())
         });
-        if started.is_none() && self.loaded[index].running {
-            self.stop(index);
+        if !self.loaded[index].running {
             return;
         }
         let name = self.loaded[index].plugin.name;
@@ -1812,6 +1932,50 @@ impl Engine {
                 log(&format!("{name}: settings tab: {err}"));
             }
         }
+        let Some(has_tab) = started else {
+            return self.stop(index);
+        };
+        if has_tab {
+            crate::components::settings::set_tab(self.loaded[index].plugin.name, true);
+        }
+        #[cfg(windows)]
+        self.refresh_toolbox(index);
+    }
+
+    #[cfg(windows)]
+    fn refresh_toolbox(&mut self, index: usize) {
+        let labels = self.call(index, TASK_LIMIT, |_, bridge| {
+            bridge.get::<_, Function>("toolboxLabels")?.call::<_, Vec<String>>(())
+        });
+        let loaded = &self.loaded[index];
+        let Some(labels) = labels.filter(|_| loaded.running) else {
+            return;
+        };
+        let labels: std::sync::Arc<[&'static str]> = labels
+            .iter()
+            .filter_map(|label| crate::components::gpui::interned(label).ok())
+            .collect();
+        let mut toolbox = super::TOOLBOX.lock().unwrap_or_else(|error| error.into_inner());
+        if toolbox
+            .get(loaded.plugin.name)
+            .map_or(&[][..], |actions| &actions.labels[..])
+            == &labels[..]
+        {
+            return;
+        }
+        if labels.is_empty() {
+            toolbox.remove(loaded.plugin.name);
+        } else {
+            toolbox.insert(
+                loaded.plugin.name,
+                super::ToolboxActions {
+                    owner: loaded.plugin,
+                    labels,
+                },
+            );
+        }
+        drop(toolbox);
+        let _ = crate::plugin_api::notifications::on_app(crate::components::gpui::Gpui::notify_current_view);
     }
 
     fn listeners(&self, kind: &str, event: &str) -> Vec<usize> {
@@ -1852,8 +2016,62 @@ impl Engine {
             if left.is_zero() {
                 break;
             }
+            let shared = Rc::clone(&self.shared);
+            let owner = self.loaded[index].plugin.name;
             let result = self.call(index, left, |_, bridge| {
+                let started = Instant::now();
+                let existing = (started < deadline && matches!(event, "equicord:send" | "equicord:edit")).then(|| {
+                    shared
+                        .timers
+                        .borrow()
+                        .range((started, 0)..(deadline, 0))
+                        .filter_map(|(&key, name)| (name == owner).then_some(key))
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
+                let replies = existing.as_ref().map(|_| {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    shared.message_replies.replace(Some(sender));
+                    receiver
+                });
                 let value: JsValue = bridge.get::<_, Function>("before")?.call((event, data.as_str()))?;
+                let value = match value.as_promise() {
+                    Some(promise) => loop {
+                        match promise.finish::<JsValue>() {
+                            Err(rquickjs::Error::WouldBlock)
+                                if let (Some(existing), Some(replies)) = (&existing, &replies) =>
+                            {
+                                let timer = shared
+                                    .timers
+                                    .borrow()
+                                    .range((started, 0)..)
+                                    .take_while(|((at, _), _)| *at < deadline)
+                                    .find_map(|(&key, name)| {
+                                        (name == owner && !existing.contains(&key)).then_some(key)
+                                    });
+                                let until = timer.map_or(deadline, |(at, _)| at);
+                                let reply = replies.recv_timeout(until.saturating_duration_since(Instant::now()));
+                                if Instant::now() >= deadline {
+                                    return Ok(Verdict::Pass);
+                                }
+                                if let Ok(mut reply) = reply
+                                    && let Some(Task::Settled { id, json, .. }) = reply.0.take()
+                                {
+                                    bridge
+                                        .get::<_, Function>("settled")?
+                                        .call::<_, ()>((id, json.as_str()))?;
+                                    continue;
+                                }
+                                let Some((at, id)) = timer else {
+                                    return Ok(Verdict::Pass);
+                                };
+                                shared.timers.borrow_mut().remove(&(at, id));
+                                bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))?;
+                            }
+                            result => break result?,
+                        }
+                    },
+                    None => value,
+                };
                 if value.as_bool() == Some(false) {
                     return Ok(Verdict::Drop);
                 }
@@ -1862,6 +2080,7 @@ impl Engine {
                     None => Ok(Verdict::Pass),
                 }
             });
+            shared.message_replies.take();
             match result {
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
@@ -1943,6 +2162,15 @@ impl Engine {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("toolboxClick")?.call::<_, ()>((label,))
                     });
+                    self.refresh_toolbox(index);
+                }
+            }
+            #[cfg(windows)]
+            Task::ToolboxRefresh => {
+                for index in 0..self.loaded.len() {
+                    if self.loaded[index].running {
+                        self.refresh_toolbox(index);
+                    }
                 }
             }
             Task::Before {
@@ -2101,6 +2329,41 @@ impl Engine {
                         log(&format!("plugins: reloaded {name}"));
                     }
                     None => log(&format!("plugins: unloaded {name}")),
+                }
+            }
+            Task::Image {
+                plugin,
+                id,
+                result,
+                slot,
+            } => {
+                drop(slot);
+                if let Some(index) = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.running && loaded.plugin.name == plugin)
+                {
+                    self.call(index, TASK_LIMIT, |ctx, bridge| {
+                        let done = bridge.get::<_, Function>("imageDone")?;
+                        match result {
+                            Err(err) => done.call::<_, ()>((id, err)),
+                            Ok(Output::Bytes(bytes)) => done.call((id, (), TypedArray::new(ctx.clone(), bytes)?)),
+                            Ok(Output::Frames(frames)) => {
+                                let items = rquickjs::Array::new(ctx.clone())?;
+                                for (i, frame) in frames.into_iter().enumerate() {
+                                    let item = Object::new(ctx.clone())?;
+                                    let (ms, divisor) = frame.delay().numer_denom_ms();
+                                    item.set("delay", ms / divisor)?;
+                                    let image = frame.into_buffer();
+                                    item.set("width", image.width())?;
+                                    item.set("height", image.height())?;
+                                    item.set("data", TypedArray::new(ctx.clone(), image.into_raw())?)?;
+                                    items.set(i, item)?;
+                                }
+                                done.call((id, (), items))
+                            }
+                        }
+                    });
                 }
             }
             Task::Settled { plugin, id, json } => {

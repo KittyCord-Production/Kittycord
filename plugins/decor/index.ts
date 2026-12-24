@@ -3,7 +3,8 @@ import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
+import { log } from "@utils/Logger";
+import { confirmAction, openModal } from "@utils/modal";
 import { openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -11,9 +12,7 @@ const DEFAULT_BASE_URL = "https://decor.fieryflames.dev";
 const DEFAULT_CDN_URL = "https://ugc.decor.fieryflames.dev";
 const DEFAULT_CLIENT_ID = "1096966363416899624";
 const INVITE_KEY = "dXp2SdxDcP";
-const GUIDELINES_URL = "https://github.com/decor-discord/.github/blob/main/GUIDELINES.md";
-const CACHE_KEY = "Decor_usersCache";
-const AUTH_KEY = "decor-auth-tokens";
+const AUTH_KEY = "decor-auth";
 const DECORATION_FETCH_COOLDOWN = 1000 * 60 * 60 * 4; // 4 hours
 
 interface Decoration {
@@ -42,7 +41,6 @@ let clientId = DEFAULT_CLIENT_ID;
 let presets: DecorPreset[] = [];
 let ownDecorations: Decoration[] = [];
 let selectedDecoration: Decoration | null = null;
-let selectedHash = "";
 let authTokens: Record<string, string> = {};
 let active = false;
 
@@ -105,7 +103,7 @@ async function loadConfig(): Promise<void> {
             clientId = config.CLIENT_ID;
         }
     } catch {
-        // Retain defaults when offline.
+        log.error("failed to fetch decor config");
     }
 }
 
@@ -121,12 +119,11 @@ async function fetchDecorUsers(ids: string[]): Promise<void> {
                 fetchedAt.set(uid, now);
                 const asset = map[uid];
                 if (typeof asset === "string" && asset) userDecorations[uid] = asset;
-                else if (asset === null) delete userDecorations[uid];
+                else delete userDecorations[uid];
             }
-            await DataStore.set(CACHE_KEY, userDecorations);
         }
-    } catch {
-        // Offline / unreachable
+    } catch (e) {
+        log.error("Failed to fetch Decor users", e);
     }
 }
 
@@ -142,19 +139,8 @@ async function fetchOwnDecorations(): Promise<void> {
         const current = await curRes.json<Decoration | null>();
         ownDecorations = Array.isArray(list) ? list : [];
         selectedDecoration = current && typeof current === "object" && current.hash ? current : null;
-        const meId = UserStore.getCurrentUser()?.id || "";
-        if (meId) {
-            if (selectedDecoration) userDecorations[meId] = decorationToAsset(selectedDecoration);
-            else delete userDecorations[meId];
-            await DataStore.set(CACHE_KEY, userDecorations);
-        }
-        if (!selectedHash && selectedDecoration?.hash) {
-            selectedHash = selectedDecoration.hash;
-        } else if (!selectedHash && ownDecorations[0]?.hash) {
-            selectedHash = ownDecorations[0].hash;
-        }
-    } catch {
-        // Token may be expired or offline
+    } catch (e) {
+        log.error("Failed to fetch Decor decorations", e);
     }
 }
 
@@ -176,324 +162,230 @@ function queueUserFetch(userId: string, force = false): void {
 async function loadPresets(): Promise<void> {
     try {
         const res = await fetch(`${baseUrl()}/api/decorations/presets`);
-        if (!res.ok || !active) {
-            showToast?.("Failed to load Decor presets.", "warning");
-            return;
-        }
+        if (!res.ok || !active) return;
         const list = await res.json<DecorPreset[]>();
-        if (Array.isArray(list)) {
-            presets = list;
-            if (!selectedHash && list[0]?.decorations?.[0]?.hash) {
-                selectedHash = list[0].decorations[0].hash;
-            }
-            showToast?.(`Loaded ${list.length} Decor preset packs.`, "success");
-        }
-    } catch {
-        showToast?.("Could not reach Decor API.", "danger");
+        if (Array.isArray(list)) presets = list;
+    } catch (e) {
+        log.error("Failed to fetch Decor presets", e);
     }
 }
 
-async function equipDecoration(hashOrNull: string | null): Promise<void> {
-    const token = getToken();
-    if (!token) {
-        showToast?.("Set your Decor authorization token first to change your decoration.", "warning");
-        return;
-    }
-
-    const found = hashOrNull ? findDecorationByHash(hashOrNull) : null;
-    if (found?.decoration.reviewed === false) {
-        showToast?.("That decoration is still pending review and cannot be equipped yet.", "warning");
-        return;
-    }
-
-    const rawHash = found ? found.decoration.hash : (hashOrNull ? hashOrNull.replace(/^a_/, "") : null);
+async function selectDecoration(decoration: Decoration | null): Promise<void> {
+    if (selectedDecoration === decoration) return;
+    selectedDecoration = decoration;
     const boundary = `----KittycordDecor${Date.now().toString(36)}`;
     const body =
         `--${boundary}\r\n` +
         `Content-Disposition: form-data; name="hash"\r\n\r\n` +
-        `${rawHash ?? "null"}\r\n` +
+        `${decoration?.hash ?? "null"}\r\n` +
         `--${boundary}--\r\n`;
+    const meId = UserStore.getCurrentUser()?.id || "";
+    if (meId) {
+        if (decoration) userDecorations[meId] = decorationToAsset(decoration);
+        else delete userDecorations[meId];
+        fetchedAt.set(meId, Date.now());
+    }
     try {
         await fetchAuthApi("/users/@me/decoration", {
             method: "PUT",
-            headers: {
-                "Content-Type": `multipart/form-data; boundary=${boundary}`,
-            },
+            headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
             body,
         });
-        const meId = UserStore.getCurrentUser()?.id || "";
-        if (meId) {
-            if (rawHash) {
-                const asset = found ? decorationToAsset(found.decoration) : hashOrNull!;
-                userDecorations[meId] = asset;
-                selectedDecoration = found?.decoration ?? { hash: rawHash };
-            } else {
-                delete userDecorations[meId];
-                selectedDecoration = null;
-            }
-            await DataStore.set(CACHE_KEY, userDecorations);
-        }
-        showToast?.(rawHash ? "Decor avatar decoration updated." : "Decor avatar decoration removed.", "success");
-    } catch (e: any) {
-        showToast?.(`Failed to update Decor decoration: ${e?.message || "request failed"}`, "danger");
+    } catch (e) {
+        log.error("Failed to set Decor decoration", e);
     }
 }
 
-async function deleteOwnDecoration(hash: string): Promise<void> {
-    const token = getToken();
-    if (!token) {
-        showToast?.("Authorize with Decor before deleting a decoration.", "warning");
-        return;
-    }
-    try {
-        await fetchAuthApi(`/decorations/${encodeURIComponent(hash)}`, { method: "DELETE" });
-        ownDecorations = ownDecorations.filter(d => d.hash !== hash);
-        if (selectedDecoration?.hash === hash) {
-            selectedDecoration = null;
-            const meId = UserStore.getCurrentUser()?.id || "";
-            if (meId) {
-                delete userDecorations[meId];
-                await DataStore.set(CACHE_KEY, userDecorations);
-            }
-        }
-        if (selectedHash === hash) selectedHash = "";
-        showToast?.("Deleted Decor decoration.", "success");
-    } catch (e: any) {
-        showToast?.(`Failed to delete decoration: ${e?.message || "request failed"}`, "danger");
-    }
+async function saveTokens(): Promise<void> {
+    await DataStore.set(AUTH_KEY, { state: { tokens: authTokens }, version: 0 });
 }
 
 function openDecorOAuth(): void {
     const redirectUri = `${baseUrl()}/api/authorize`;
     const url = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(clientId)}&response_type=code&scope=identify&redirect_uri=${encodeURIComponent(redirectUri)}`;
     openExternal?.(url);
-    showToast?.("Opened Decor authorization in browser.", "info");
 }
 
-const settings = definePluginSettings({
-    changeDecoration: {
-        type: OptionType.COMPONENT,
-        description: "Manage your Decor avatar decoration",
-        render(): Equicord.UiNode {
-            const meId = UserStore.getCurrentUser()?.id || "";
-            const current = meId ? userDecorations[meId] : undefined;
-            const authorized = Boolean(getToken());
-            const presetHashes = new Set(presets.flatMap(p => (p.decorations ?? []).map(d => d.hash)));
-            const personalDecorations = ownDecorations.filter(d => !presetHashes.has(d.hash));
+function openChangeDecorationModal(): void {
+    let trying: Decoration | null | undefined;
+    void fetchOwnDecorations().then(() => modal.update({ body: render() }));
+    void loadPresets().then(() => modal.update({ body: render() }));
 
-            const pickerOptions: Array<{ label: string; value: string }> = [];
-            for (const dec of personalDecorations) {
-                const pending = dec.reviewed === false ? " [Pending review]" : "";
-                pickerOptions.push({
-                    label: `Your Decorations: ${dec.alt || dec.hash}${pending}`,
-                    value: dec.hash,
-                });
-            }
-            for (const preset of presets) {
-                for (const dec of preset.decorations ?? []) {
-                    pickerOptions.push({
-                        label: `${preset.name}: ${dec.alt || dec.hash}`,
-                        value: dec.hash,
-                    });
-                }
-            }
+    const tile = (key: string, selected: boolean, children: Equicord.UiNode[]): Equicord.UiNode => ({
+        type: "stack",
+        align: "center",
+        justify: "center",
+        width: 80,
+        height: 80,
+        radius: 8,
+        border: true,
+        active: selected,
+        hover: true,
+        action: `try:${key}`,
+        children,
+    });
+    const decorationTile = (dec: Decoration, selected: boolean): Equicord.UiNode => tile(dec.hash, selected, [
+        { type: "image", src: decorateUrl(decorationToAsset(dec)), size: 64 },
+        ...(dec.reviewed === false ? [{ type: "badge" as const, text: "Pending review" }] : []),
+    ]);
 
-            const chosen = selectedHash ? findDecorationByHash(selectedHash) : null;
-            const isOwnChosen = Boolean(chosen && chosen.decoration.authorId === meId && meId);
-            const hasPendingReview = ownDecorations.some(d => d.reviewed === false);
+    const render = (): Equicord.UiNode => {
+        const current = trying !== undefined ? trying : selectedDecoration;
+        const presetHashes = new Set(presets.flatMap(p => (p.decorations ?? []).map(d => d.hash)));
+        const own = ownDecorations.filter(d => !presetHashes.has(d.hash));
+        const activePreset = presets.find(p => p.id === current?.presetId);
+        const author = current?.authorId ? UserStore.getUser(current.authorId) : undefined;
+        const meId = UserStore.getCurrentUser()?.id;
 
-            const children: Equicord.UiNode[] = [
-                {
-                    type: "text",
-                    text: current
-                        ? `Current Decor decoration: ${selectedDecoration?.alt ? `${selectedDecoration.alt} (${current})` : current}`
-                        : "No Decor decoration set (or not fetched yet).",
-                    color: current ? "text" : "muted",
-                },
-                ...(hasPendingReview
-                    ? [{
-                        type: "notice" as const,
-                        icon: "icons/CircleInformation.svg",
-                        color: "info" as const,
-                        text: "You have a decoration pending review. Join Decor's Discord server to receive review updates.",
-                    }]
-                    : []),
+        const sections: Equicord.UiNode[] = [
+            { type: "heading", title: "Your Decorations" },
+            {
+                type: "row",
+                gap: 8,
+                wrap: true,
+                children: [
+                    tile("none", current === null, [{ type: "text", text: "None", color: "muted" }]),
+                    ...own.map(d => decorationTile(d, current?.hash === d.hash)),
+                ],
+            },
+        ];
+        for (const preset of presets) {
+            sections.push(
                 {
                     type: "row",
-                    gap: 8,
-                    wrap: true,
+                    gap: 4,
+                    align: "center",
                     children: [
-                        { type: "button", id: "decor-refresh", label: "Refresh", icon: "icons/Refresh.svg", variant: "secondary", action: "refresh" },
-                        { type: "button", id: "decor-presets", label: "Load Presets", icon: "icons/Sparkles.svg", variant: "primary", action: "load-presets" },
-                        ...(current
-                            ? [
-                                { type: "button" as const, id: "decor-copy", label: "Copy CDN URL", icon: "icons/Copy.svg", variant: "secondary" as const, action: "copy-current" },
-                                { type: "button" as const, id: "decor-copy-hash", label: "Copy Hash", icon: "icons/Copy.svg", variant: "secondary" as const, action: "copy-hash" },
-                                { type: "button" as const, id: "decor-open", label: "Preview", icon: "icons/LinkExternalSmall.svg", variant: "secondary" as const, action: "open-current" },
-                                { type: "button" as const, id: "decor-remove", label: "Remove Decoration", icon: "icons/Trash.svg", variant: "danger_secondary" as const, action: "remove" },
-                            ]
-                            : []),
+                        { type: "stack", flexGrow: 1, children: [{ type: "heading", title: preset.name, description: preset.description || undefined }] },
+                        ...(preset.authorIds ?? []).slice(0, 5).map(id => ({ type: "avatar" as const, userId: id, size: 16 })),
                     ],
-                },
-            ];
-
-            if (pickerOptions.length > 0) {
-                const effectiveSelected = pickerOptions.some(o => o.value === selectedHash)
-                    ? selectedHash
-                    : pickerOptions[0].value;
-                children.push(
-                    {
-                        type: "select",
-                        id: "decor-preset-select",
-                        value: effectiveSelected,
-                        options: pickerOptions.slice(0, 80),
-                        action: "select-preset",
-                    },
-                    {
-                        type: "row",
-                        gap: 8,
-                        wrap: true,
-                        children: [
-                            {
-                                type: "button",
-                                id: "decor-equip",
-                                label: "Equip Selected",
-                                icon: "icons/ImageSparkle.svg",
-                                variant: "positive",
-                                disabled: chosen?.decoration.reviewed === false,
-                                action: "equip-selected",
-                            },
-                            ...(chosen?.preset
-                                ? [{
-                                    type: "button" as const,
-                                    id: "decor-copy-preset",
-                                    label: "Copy Preset ID",
-                                    icon: "icons/Copy.svg",
-                                    variant: "secondary" as const,
-                                    action: "copy-preset-id",
-                                }]
-                                : []),
-                            ...(isOwnChosen
-                                ? [{
-                                    type: "button" as const,
-                                    id: "decor-delete-own",
-                                    label: "Delete Own Decoration",
-                                    icon: "icons/Trash.svg",
-                                    variant: "danger" as const,
-                                    action: "delete-selected",
-                                }]
-                                : []),
-                        ],
-                    },
-                );
-            }
-
-            children.push(
-                { type: "divider" },
-                {
-                    type: "input",
-                    id: "decor-token",
-                    value: getToken(),
-                    placeholder: "Decor Bearer token (for equipping/managing your decorations)",
-                    action: "set-token",
                 },
                 {
                     type: "row",
                     gap: 8,
                     wrap: true,
-                    children: [
-                        { type: "button", id: "decor-oauth", label: "Authorize in Browser", icon: "icons/LinkExternalSmall.svg", variant: "secondary", size: "small", action: "authorize" },
-                        { type: "button", id: "decor-discord", label: "Discord Server", icon: "icons/Group.svg", variant: "secondary", size: "small", action: "open-discord" },
-                        { type: "button", id: "decor-guidelines", label: settings.store.agreedToGuidelines ? "Guidelines (Agreed)" : "Review Guidelines", icon: "icons/BookCheck.svg", variant: "secondary", size: "small", action: "guidelines" },
-                        ...(authorized
-                            ? [{ type: "button" as const, id: "decor-logout", label: "Log Out", icon: "icons/DoorExit.svg", variant: "danger_secondary" as const, size: "small" as const, action: "logout" }]
-                            : []),
-                    ],
+                    children: (preset.decorations ?? []).map(d => decorationTile(d, current?.hash === d.hash)),
                 },
             );
+        }
 
-            return { type: "stack", gap: 8, children };
-        },
-        onAction(action: string, value?: string) {
-            const meId = UserStore.getCurrentUser()?.id || "";
-            if (action === "refresh" && meId) {
-                void Promise.all([fetchDecorUsers([meId]), fetchOwnDecorations()]).then(() =>
-                    showToast?.("Decor: refreshed current user.", "info"),
-                );
-            } else if (action === "load-presets") {
-                void loadPresets();
-            } else if (action === "select-preset" && value) {
-                selectedHash = value;
-            } else if (action === "equip-selected" && selectedHash) {
-                void equipDecoration(selectedHash);
-            } else if (action === "remove") {
-                void equipDecoration(null);
-            } else if (action === "delete-selected" && selectedHash) {
-                const targetHash = selectedHash;
-                const target = findDecorationByHash(targetHash)?.decoration;
-                confirmAction({
-                    title: "Delete Decoration",
-                    body: `Are you sure you want to delete ${target?.alt || targetHash}?`,
-                    confirmText: "Delete",
-                    onConfirm() {
-                        void deleteOwnDecoration(targetHash);
-                    },
-                });
-            } else if (action === "copy-current" && meId && userDecorations[meId]) {
-                copyToClipboard?.(decorateUrl(userDecorations[meId], true));
-                showToast?.("Copied Decor CDN URL.", "success");
-            } else if (action === "copy-hash") {
-                const hash = selectedHash || (meId ? userDecorations[meId] : "");
-                if (hash) {
-                    copyToClipboard?.(hash.replace(/^a_/, ""));
-                    showToast?.("Copied decoration hash.", "success");
-                }
-            } else if (action === "copy-preset-id" && selectedHash) {
-                const preset = findDecorationByHash(selectedHash)?.preset;
-                if (preset) {
-                    copyToClipboard?.(preset.id);
-                    showToast?.(`Copied preset ID: ${preset.id}`, "success");
-                }
-            } else if (action === "open-current" && meId && userDecorations[meId]) {
-                openExternal?.(decorateUrl(userDecorations[meId], true));
-            } else if (action === "set-token" && meId) {
-                const tok = (value ?? "").trim();
-                if (tok) authTokens[meId] = tok;
-                else delete authTokens[meId];
-                void DataStore.set(AUTH_KEY, authTokens);
-                if (tok) void fetchOwnDecorations();
-                else {
-                    ownDecorations = [];
-                    selectedDecoration = null;
-                }
-            } else if (action === "authorize") {
-                openDecorOAuth();
-            } else if (action === "open-discord") {
+        return {
+            type: "row",
+            gap: 16,
+            align: "start",
+            children: [
+                { type: "scroll", flexGrow: 1, maxHeight: 480, gap: 8, children: sections },
+                {
+                    type: "stack",
+                    gap: 8,
+                    width: 200,
+                    children: [
+                        {
+                            type: "stack",
+                            align: "center",
+                            children: [
+                                { type: "avatar", userId: meId, size: 80 },
+                                ...(current ? [{ type: "image" as const, src: decorateUrl(decorationToAsset(current)), size: 96 }] : []),
+                            ],
+                        },
+                        ...(activePreset ? [{ type: "heading" as const, title: `Part of the ${activePreset.name} Preset` }] : []),
+                        ...(current?.alt ? [{ type: "text" as const, text: current.alt, weight: 600 }] : []),
+                        ...(current?.authorId ? [{ type: "text" as const, text: `Created by @${author?.global_name || author?.username || current.authorId}` }] : []),
+                        ...(activePreset ? [{ type: "button" as const, id: "decor-copy-preset", label: "Copy Preset ID", action: "copy-preset" }] : []),
+                    ],
+                },
+            ],
+        };
+    };
+    const footer = (): Equicord.CustomModalFooterButton[] => [
+        { label: "Discord Server", variant: "secondary", action: "discord-server" },
+        { label: "Log Out", variant: "danger_secondary", action: "logout" },
+        { label: "Cancel", variant: "secondary", action: "cancel" },
+        { label: "Apply", variant: "primary", disabled: trying === undefined, action: "apply" },
+    ];
+
+    const modal = openModal({
+        title: "Change Decoration",
+        size: "lg",
+        body: render(),
+        footer: footer(),
+        onAction(action) {
+            if (action.startsWith("try:")) {
+                const key = action.slice(4);
+                const dec = key === "none" ? null : findDecorationByHash(key)?.decoration;
+                if (dec === undefined || dec?.reviewed === false) return;
+                trying = dec;
+                modal.update({ body: render(), footer: footer() });
+            } else if (action === "copy-preset") {
+                const preset = presets.find(p => p.id === (trying !== undefined ? trying : selectedDecoration)?.presetId);
+                if (!preset) return;
+                copyToClipboard?.(preset.id);
+                showToast?.("Copied to clipboard!", "success");
+            } else if (action === "discord-server") {
                 openExternal?.(`https://discord.gg/${INVITE_KEY}`);
-            } else if (action === "guidelines") {
-                confirmAction({
-                    title: "Hold on — Decor Guidelines",
-                    body: `By submitting a decoration, you agree to the Decor guidelines (${GUIDELINES_URL}). Not reading these guidelines may get your account suspended from creating more decorations in the future.`,
-                    confirmText: "Agree & Open Guidelines",
-                    onConfirm() {
-                        settings.store.agreedToGuidelines = true;
-                        openExternal?.(GUIDELINES_URL);
-                        showToast?.("Marked Decor guidelines as agreed.", "success");
-                    },
-                });
-            } else if (action === "logout" && meId) {
+            } else if (action === "logout") {
                 confirmAction({
                     title: "Log Out",
                     body: "Are you sure you want to log out of Decor?",
                     confirmText: "Log Out",
                     onConfirm() {
-                        delete authTokens[meId];
+                        const meId = UserStore.getCurrentUser()?.id;
+                        if (meId) delete authTokens[meId];
                         ownDecorations = [];
                         selectedDecoration = null;
-                        void DataStore.set(AUTH_KEY, authTokens);
-                        showToast?.("Logged out of Decor.", "info");
+                        void saveTokens();
+                        modal.close();
                     },
                 });
+            } else if (action === "cancel") {
+                modal.close();
+            } else if (action === "apply" && trying !== undefined) {
+                void selectDecoration(trying);
+                modal.close();
+            }
+        },
+    });
+}
+
+const settings = definePluginSettings({
+    changeDecoration: {
+        type: OptionType.COMPONENT,
+        render(): Equicord.UiNode {
+            if (!active) return { type: "text", text: "Enable Decor and restart your client to change your avatar decoration." };
+            const authorized = Boolean(getToken());
+            return {
+                type: "stack",
+                gap: 8,
+                children: [
+                    {
+                        type: "row",
+                        gap: 4,
+                        children: [
+                            { type: "button", id: "decor-change", label: "Change Decoration", variant: "primary", size: "small", action: "change" },
+                            ...(selectedDecoration && authorized
+                                ? [{ type: "button" as const, id: "decor-remove", label: "Remove Decoration", variant: "secondary" as const, size: "small" as const, action: "remove" }]
+                                : []),
+                        ],
+                    },
+                    ...(authorized
+                        ? []
+                        : [{ type: "input" as const, id: "decor-token", value: "", placeholder: "Decor token", sensitive: true, action: "set-token" }]),
+                ],
+            };
+        },
+        onAction(action: string, value?: string) {
+            const meId = UserStore.getCurrentUser()?.id || "";
+            if (action === "change") {
+                if (getToken()) openChangeDecorationModal();
+                else openDecorOAuth();
+            } else if (action === "remove") {
+                void selectDecoration(null);
+            } else if (action === "set-token" && meId) {
+                const tok = (value ?? "").trim();
+                if (!tok) return;
+                authTokens[meId] = tok;
+                void saveTokens();
+                void fetchOwnDecorations();
             }
         },
     },
@@ -522,14 +414,10 @@ definePlugin({
 
     async start() {
         active = true;
-        const [saved, savedTokens] = await Promise.all([
-            DataStore.get<Record<string, string>>(CACHE_KEY),
-            DataStore.get<Record<string, string>>(AUTH_KEY),
-        ]);
+        const saved = await DataStore.get<{ state?: { tokens?: Record<string, string> } } | string>(AUTH_KEY);
         if (!active) return;
-
-        if (saved && typeof saved === "object") userDecorations = { ...saved };
-        if (savedTokens && typeof savedTokens === "object") authTokens = { ...savedTokens };
+        const persisted = typeof saved === "string" ? JSON.parse(saved) : saved;
+        if (persisted?.state?.tokens) authTokens = { ...persisted.state.tokens };
 
         await loadConfig();
         if (!active) return;
@@ -548,10 +436,10 @@ definePlugin({
         }
         fetchQueue.clear();
         fetchedAt.clear();
+        userDecorations = {};
         presets = [];
         ownDecorations = [];
         selectedDecoration = null;
-        selectedHash = "";
         cdnUrl = DEFAULT_CDN_URL;
         clientId = DEFAULT_CLIENT_ID;
     },

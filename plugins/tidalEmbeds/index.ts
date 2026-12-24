@@ -1,4 +1,4 @@
-import { addMessageAccessoryButton } from "@api/MessageAccessories";
+import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { updateMessage } from "@api/MessageUpdater";
 import { MessageStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
@@ -14,7 +14,6 @@ const TIDAL_EMBED_PREFIXES = [
     "https://listen.tidal.com/album",
     "https://listen.tidal.com/track",
 ];
-const MAX_ACCESSORIES = 200;
 const MAX_CACHE = 500;
 
 interface TidalInfo {
@@ -29,7 +28,6 @@ interface TidalInfo {
 let running = false;
 const cache = new Map<string, TidalInfo>();
 const inFlight = new Map<string, Array<{ channelId: string; messageId: string; }>>();
-const accessoryDisposers = new Map<string, () => void>();
 
 function cacheSet(url: string, info: TidalInfo): void {
     if (cache.size >= MAX_CACHE) {
@@ -64,42 +62,12 @@ function buildRichEmbed(info: TidalInfo): Record<string, any> {
     };
 }
 
-function registerAccessory(messageId: string, info: TidalInfo): void {
-    const existing = accessoryDisposers.get(messageId);
-    if (existing) {
-        existing();
-        accessoryDisposers.delete(messageId);
-    }
-    if (accessoryDisposers.size >= MAX_ACCESSORIES) {
-        const oldestKey = accessoryDisposers.keys().next().value;
-        if (oldestKey !== undefined) {
-            accessoryDisposers.get(oldestKey)?.();
-            accessoryDisposers.delete(oldestKey);
-        }
-    }
-    const dispose = addMessageAccessoryButton(
-        `tidal-embed-${messageId}`,
-        {
-            label: `Play on TIDAL: ${info.title}`,
-            tooltip: `Open TIDAL player for ${info.title} (${info.author})`,
-            icon: info.kind === "album" ? "icons/MusicAlbum.svg" : "icons/Music.svg",
-            color: "brand",
-            onClick() {
-                openExternal?.(info.embedUrl);
-            },
-        },
-        messageId,
-    );
-    accessoryDisposers.set(messageId, dispose);
-}
-
 function applyEmbedToMessage(channelId: string, messageId: string, info: TidalInfo): void {
     const cachedMsg = MessageStore.getMessage(channelId, messageId);
     const existingEmbeds: Record<string, any>[] = Array.isArray(cachedMsg?.embeds) ? cachedMsg.embeds : [];
     const filtered = existingEmbeds.filter(e => !isTidalEmbed(e) && e?.url !== info.url);
     filtered.push(buildRichEmbed(info));
     updateMessage(channelId, messageId, { embeds: filtered });
-    registerAccessory(messageId, info);
 }
 
 function prefetchTidal(url: string, kind: string, id: string, channelId?: string, messageId?: string): void {
@@ -116,21 +84,7 @@ function prefetchTidal(url: string, kind: string, id: string, channelId?: string
         .then(data => {
             if (!running) return;
             const lowerKind = kind.toLowerCase();
-            if (!data || typeof data.title !== "string") {
-                if (lowerKind === "album" || lowerKind === "track") {
-                    const fallback: TidalInfo = {
-                        title: `TIDAL ${lowerKind === "album" ? "Album" : "Track"} ${id}`,
-                        author: "TIDAL",
-                        url,
-                        embedUrl: makeEmbedUrl(kind, id, url),
-                        kind: lowerKind,
-                    };
-                    for (const w of waiters) {
-                        registerAccessory(w.messageId, fallback);
-                    }
-                }
-                return;
-            }
+            if (!data || typeof data.title !== "string") return;
             const info: TidalInfo = {
                 title: data.title,
                 author: typeof data.author_name === "string" ? data.author_name : "TIDAL",
@@ -180,7 +134,6 @@ function handleMessage(msg: Record<string, any>) {
         : [];
     embeds.push(buildRichEmbed(info));
     msg.embeds = embeds;
-    if (messageId) registerAccessory(messageId, info);
     return msg;
 }
 
@@ -192,38 +145,29 @@ definePlugin({
 
     start() {
         running = true;
+        addMessageAccessory("TidalEmbeds", ({ message }) => {
+            const embed = Array.isArray(message.embeds) ? message.embeds.find(isTidalEmbed) : undefined;
+            const match = embed?.url.match(/\/(album|track)\/([0-9]+)/);
+            if (!match) return null;
+            const title = cache.get(embed.url)?.title ?? embed.title;
+            return {
+                type: "button",
+                id: "play",
+                label: title ? `Play on TIDAL: ${title}` : "Play on TIDAL",
+                icon: match[1] === "album" ? "icons/MusicAlbum.svg" : "icons/Music.svg",
+                color: "brand",
+                action: makeEmbedUrl(match[1], match[2], embed.url),
+            };
+        }, undefined, event => {
+            if (event.action) openExternal?.(event.action);
+        });
     },
 
     stop() {
         running = false;
         cache.clear();
         inFlight.clear();
-        for (const dispose of accessoryDisposers.values()) {
-            dispose();
-        }
-        accessoryDisposers.clear();
-    },
-
-    gateway: {
-        MESSAGE_DELETE(data: any) {
-            const id = typeof data?.id === "string" ? data.id : null;
-            if (!id) return;
-            const dispose = accessoryDisposers.get(id);
-            if (dispose) {
-                dispose();
-                accessoryDisposers.delete(id);
-            }
-        },
-        MESSAGE_DELETE_BULK(data: any) {
-            if (!Array.isArray(data?.ids)) return;
-            for (const id of data.ids) {
-                const dispose = accessoryDisposers.get(String(id));
-                if (dispose) {
-                    dispose();
-                    accessoryDisposers.delete(String(id));
-                }
-            }
-        },
+        removeMessageAccessory("TidalEmbeds");
     },
 
     gatewayBefore: {

@@ -1,9 +1,9 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
+import { MessageStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { openExternal, showToast, spawnMpv } from "@utils/native";
+import { showToast, spawnMpv } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-import { getContextMessage } from "../viewRaw/messageContext";
 
 const settings = definePluginSettings({
     openOnClick: {
@@ -13,8 +13,6 @@ const settings = definePluginSettings({
     },
 });
 
-const cleanups: (() => void)[] = [];
-
 const DISCORD_MEDIA_HOSTS = new Set([
     "cdn.discordapp.com",
     "media.discordapp.net",
@@ -22,7 +20,7 @@ const DISCORD_MEDIA_HOSTS = new Set([
     "images-ext-2.discordapp.net",
 ]);
 
-const MEDIA_EXTENSION = /\.(?:mp4|m4v|webm|mov|mkv|ogv|avi|gifv|ogg|mp3|wav)$/i;
+const MEDIA_EXTENSION = /\.(?:mp4|m4v|webm|mov|mkv|ogv|avi)$/i;
 
 function discordMediaUrl(value: unknown): string | undefined {
     if (typeof value !== "string") return;
@@ -36,12 +34,6 @@ function discordMediaUrl(value: unknown): string | undefined {
     }
 }
 
-function base64Url(value: string): string {
-    let binary = "";
-    for (const byte of new TextEncoder().encode(value)) binary += String.fromCharCode(byte);
-    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
 function isMediaUrl(value: unknown): boolean {
     const href = discordMediaUrl(value);
     if (!href) return false;
@@ -52,7 +44,7 @@ function extractMediaFromMessage(message: Record<string, any> | undefined): stri
     if (!message) return;
     const attachments: Record<string, any>[] = Array.isArray(message.attachments) ? message.attachments : [];
     for (const attachment of attachments) {
-        const isTypedMedia = /^(video|audio)\//.test(attachment.content_type ?? "");
+        const isTypedMedia = /^video\//.test(attachment.content_type ?? "");
         if (isTypedMedia || isMediaUrl(attachment.url) || isMediaUrl(attachment.proxy_url)) {
             const url = discordMediaUrl(attachment.url) ?? discordMediaUrl(attachment.proxy_url);
             if (url) return url;
@@ -64,29 +56,25 @@ function extractMediaFromMessage(message: Record<string, any> | undefined): stri
     }
 }
 
-function launchInMpv(url: string): boolean {
+function launchInMpv(url: string): void {
     try {
-        if (spawnMpv?.(url)) return true;
-    } catch {
-        // Fall through to mpv-handler:// URL scheme.
+        if (!spawnMpv?.(url)) showToast?.("Failed to open mpv: Could not start mpv.", "critical");
+    } catch (error) {
+        showToast?.(`Failed to open mpv: ${error}`, "critical");
     }
-    if (!openExternal) {
-        showToast?.("Failed to open mpv: neither mpv nor external URL launching is available.", "critical");
-        return false;
-    }
-    openExternal(`mpv-handler://play/${base64Url(url)}`);
-    return true;
 }
 
-async function openMediaInMpv(event: Equicord.UiClickEvent) {
-    const message = await getContextMessage(event);
-    const direct = isMediaUrl(event.value) ? discordMediaUrl(event.value) : undefined;
-    const url = direct ?? extractMediaFromMessage(message);
-    if (!url) {
-        showToast?.("Select a Discord video or audio attachment.", "warning");
-        return;
-    }
-    launchInMpv(url);
+function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
+    return (children, { channelId, messageId }) => {
+        if (!channelId || !messageId) return;
+        const url = extractMediaFromMessage(MessageStore.getMessage(channelId, messageId));
+        if (!url) return;
+        (findGroupChildrenByChildId(groupId, children) ?? children).push({
+            id: "open-in-mpv",
+            label: "Open in mpv",
+            onClick: () => launchInMpv(url),
+        });
+    };
 }
 
 definePlugin({
@@ -96,24 +84,8 @@ definePlugin({
     authors: [EquicordDevs.greyxp1],
     settings,
 
-    start() {
-        cleanups.push(
-            addContextMenuItem("message", {
-                icon: "icons/Play.svg",
-                id: "vc-open-in-mpv",
-                label: "Open in mpv",
-                onClick: event => void openMediaInMpv(event),
-            }),
-            addContextMenuItem("image-context", {
-                icon: "icons/Play.svg",
-                id: "vc-open-media-mpv",
-                label: "Open in mpv",
-                onClick: event => void openMediaInMpv(event),
-            }),
-        );
-    },
-
-    stop() {
-        while (cleanups.length) cleanups.pop()?.();
+    contextMenus: {
+        "message": contextMenuPatch("copy-link"),
+        "image-context": contextMenuPatch("copy-native-link"),
     },
 });

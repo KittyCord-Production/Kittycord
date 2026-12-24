@@ -1,9 +1,8 @@
-use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use iced_x86::{Mnemonic, OpKind, Register};
 
-use super::super::surface_native_hits::Records;
+use super::super::surface_native_hits::{Records, cached_div_functions};
 use super::locate::body;
 use crate::utils::image::Image;
 
@@ -45,16 +44,7 @@ pub(in crate::components::gpui) fn cache_available() -> bool {
 pub(super) fn locate(image: &Image) -> Option<usize> {
     // Div's cached-view prepaint copies its Option<Hitbox> to the caller's
     // result. Check the niche test and both result-copy paths.
-    let owners = |column| -> BTreeSet<_> {
-        image
-            .column_refs(b"elements/div/discord_cached_views.rs", column)
-            .into_iter()
-            .filter_map(|at| image.function_start(at))
-            .collect()
-    };
-    let a = owners(28);
-    let b = owners(35);
-    let mut layouts = a.intersection(&b).filter_map(|&function| {
+    let mut layouts = cached_div_functions(image).into_iter().filter_map(|function| {
         let code = body(image, function)?;
         let out = code
             .iter()

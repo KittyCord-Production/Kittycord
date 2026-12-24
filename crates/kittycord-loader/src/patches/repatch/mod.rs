@@ -106,7 +106,20 @@ fn repatch(root: &Path, running: &Path, record: &Path, lib: &Path) -> Result<Opt
         return Err(format!("{} is missing", exe.display()));
     }
     Ok(match patch(lib, &exe)? {
-        Patched::Now => Some(format!("repatch: patched {}", exe.display())),
+        Patched::Now => {
+            #[cfg(windows)]
+            for name in [
+                load_config::BRANDING_RECORD,
+                load_config::BRANDING_NAME,
+                load_config::BRANDING_ICON,
+            ] {
+                if running.join(name).is_file() {
+                    std::fs::copy(running.join(name), dir.join(name))
+                        .map_err(|err| format!("could not keep Kittycord branding in {}: {err}", dir.display()))?;
+                }
+            }
+            Some(format!("repatch: patched {}", exe.display()))
+        }
         Patched::Already => None,
     })
 }
@@ -193,6 +206,7 @@ mod tests {
         std::fs::write(root.join("lib"), b"loader bytes").unwrap();
         let record = root.join("install-state/phoenix.toml");
         let running = root.join("phoenix-2.0.1");
+        std::fs::write(running.join(load_config::BRANDING_RECORD), b"branded").unwrap();
 
         assert_eq!(
             repatch(&root, &running, &record, &root.join("lib")),
@@ -202,6 +216,7 @@ mod tests {
             )))
         );
         assert_eq!(std::fs::read(dir.join("version.dll")).unwrap(), b"loader bytes");
+        assert!(dir.join(load_config::BRANDING_RECORD).is_file());
         assert_eq!(repatch(&root, &running, &record, &root.join("lib")), Ok(None));
         std::fs::remove_dir_all(&root).unwrap();
     }

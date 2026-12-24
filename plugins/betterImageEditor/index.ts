@@ -1,6 +1,5 @@
 import * as DataStore from "@api/DataStore";
 import { pickJson, saveJson } from "@api/Files";
-import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
 import { confirmAction } from "@utils/modal";
@@ -60,17 +59,8 @@ const KIND_NAMES: Record<string, string> = {
 };
 
 const kindName = (kind: Kind) => KIND_NAMES[kind] ?? kind.toLowerCase().replace(/_/g, " ");
-const croppedLabel = (kind: Kind) => `Cropped ${kindName(kind)}`;
 
 let turn: Promise<unknown> = Promise.resolve();
-let cachedIndex: Entry[] = [];
-let appliedHistory: Record<string, (string | null)[]> = {};
-let activeKind: Kind = "AVATAR";
-let activeGroup: Group = "cropped";
-let searchFilter = "";
-let applyingFromLibrary = false;
-let active = false;
-let currentRunId = 0;
 
 function queued<T>(work: () => Promise<T>): Promise<T> {
     const result = turn.then(work);
@@ -190,12 +180,10 @@ function trim(entries: Entry[], limit: number): { kept: Entry[]; dropped: Entry[
 
 async function readIndex(): Promise<Entry[]> {
     const entries = await libraryStore.get<Entry[]>(INDEX);
-    cachedIndex = Array.isArray(entries) ? entries : [];
-    return cachedIndex;
+    return Array.isArray(entries) ? entries : [];
 }
 
 async function writeIndex(entries: Entry[]): Promise<void> {
-    cachedIndex = entries;
     await libraryStore.set(INDEX, entries);
 }
 
@@ -207,12 +195,8 @@ async function forgetBlobs(ids: string[]): Promise<void> {
 function recordApplied(kind: Kind, id: string | null): Promise<void> {
     return queued(async () => {
         const worn = (await libraryStore.get<(string | null)[]>(historyKey(kind))) ?? [];
-        if (worn[0] === id) {
-            appliedHistory[kind] = worn;
-            return;
-        }
+        if (worn[0] === id) return;
         const next = [id, ...worn.filter(seen => seen !== id)].slice(0, 5);
-        appliedHistory[kind] = next;
         await libraryStore.set(historyKey(kind), next);
     });
 }
@@ -245,38 +229,9 @@ function addDataUrl(dataUrl: string, kind: Kind, group: Group, limit: number, na
     });
 }
 
-function forget(id: string): Promise<void> {
-    return queued(async () => {
-        await writeIndex((await readIndex()).filter(entry => entry.id !== id));
-        await forgetBlobs([id]);
-    });
-}
-
-function togglePin(id: string): Promise<void> {
-    return queued(async () => {
-        const entries = await readIndex();
-        const entry = entries.find(item => item.id === id);
-        if (!entry) return;
-        entry.pinned = !entry.pinned;
-        await writeIndex(entries);
-    });
-}
-
-function touch(id: string): Promise<void> {
-    return queued(async () => {
-        const entries = await readIndex();
-        const entry = entries.find(item => item.id === id);
-        if (!entry) return;
-        entry.used = Date.now();
-        await writeIndex(byRecency(entries));
-    });
-}
-
 function clearLibraryStore(): Promise<void> {
     return queued(async () => {
         await libraryStore.clear();
-        cachedIndex = [];
-        appliedHistory = {};
     });
 }
 
@@ -368,40 +323,9 @@ function importAll(json: string, limit: number): Promise<number> {
     });
 }
 
-async function applyEntryToProfile(entry: Entry): Promise<void> {
-    const dataUrl = await libraryStore.get<string>(fileKey(entry.id));
-    if (!isDataUrl(dataUrl)) {
-        showToast?.("That picture is missing", "critical");
-        return;
-    }
-    applyingFromLibrary = true;
-    try {
-        if (entry.kind === "AVATAR") {
-            await RestAPI.patch({ url: "/users/@me", body: { avatar: dataUrl } });
-        } else if (entry.kind === "BANNER") {
-            await RestAPI.patch({ url: "/users/@me/profile", body: { banner: dataUrl } });
-        } else {
-            showToast?.(`Only personal avatars and banners can be applied directly (${kindName(entry.kind)}).`, "info");
-            return;
-        }
-        await touch(entry.id);
-        await recordApplied(entry.kind, entry.id);
-        showToast?.(`Applied "${entry.name}" as your ${entry.kind === "AVATAR" ? "avatar" : "banner"}.`, "success");
-    } catch (err) {
-        console.error("[BetterImageEditor] could not apply picture", err);
-        showToast?.("Could not apply that picture", "critical");
-    } finally {
-        applyingFromLibrary = false;
-    }
-}
-
 async function exportLibrary(): Promise<void> {
     try {
-        const content = await exportAll();
-        const saved = await saveJson(FILENAME, content);
-        if (saved) {
-            showToast?.("Exported your picture library", "success");
-        }
+        await saveJson(FILENAME, await exportAll());
     } catch (err) {
         console.error("[BetterImageEditor] could not export the library", err);
         showToast?.("Could not export your pictures", "critical");
@@ -424,7 +348,7 @@ async function importLibrary(): Promise<void> {
 }
 
 function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean): void {
-    if (applyingFromLibrary || !settings.store.saveCropped) return;
+    if (!settings.store.saveCropped) return;
     const run = () => {
         void addDataUrl(dataUrl, kind, "cropped", settings.store.librarySize)
             .then(entry => {
@@ -442,7 +366,7 @@ function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean)
 
     confirmAction({
         title: "Keep the cropped copy?",
-        body: `It goes on the ${croppedLabel(kind).toLowerCase()} shelf, next to your originals.`,
+        body: `It goes on the cropped ${kindName(kind)} shelf, next to your originals.`,
         confirmText: "Keep",
         onConfirm: run,
     });
@@ -454,6 +378,7 @@ const settings = definePluginSettings({
         description: "How many pictures to keep on each shelf.",
         markers: [6, 12, 24, 48, 100],
         default: 24,
+        stickToMarkers: true,
     },
     rememberCrop: {
         type: OptionType.BOOLEAN,
@@ -468,7 +393,6 @@ const settings = definePluginSettings({
                 type: "button",
                 id: "bie-forget",
                 label: "Forget remembered framing",
-                tooltip: "Clear remembered zoom and position for all saved pictures",
                 icon: "icons/Crop.svg",
                 variant: "secondary",
                 action: "forget-framing",
@@ -505,234 +429,18 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Carry your pictures, and how each one is framed, to another device.",
         render(): Equicord.UiNode {
-            const shelfEntries = cachedIndex
-                .filter(entry => entry.kind === activeKind && entry.group === activeGroup)
-                .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.used ?? b.added) - (a.used ?? a.added));
-            const needle = searchFilter.trim().toLowerCase();
-            const shown = needle
-                ? shelfEntries.filter(entry => entry.name.toLowerCase().includes(needle))
-                : shelfEntries;
-            const wornId = appliedHistory[activeKind]?.[0] ?? null;
-            const prevId = appliedHistory[activeKind]?.[1] ?? null;
-            const putBackEntry = prevId ? cachedIndex.find(e => e.id === prevId) ?? null : null;
-
             return {
-                type: "stack",
+                type: "row",
                 gap: 8,
                 children: [
-                    {
-                        type: "row",
-                        gap: 8,
-                        children: [
-                            {
-                                type: "button",
-                                id: "bie-export",
-                                label: "Export to a file",
-                                tooltip: "Export saved pictures and crops as JSON",
-                                icon: "icons/CloudDownload.svg",
-                                variant: "secondary",
-                                action: "export",
-                            },
-                            {
-                                type: "button",
-                                id: "bie-import",
-                                label: "Import from a file",
-                                tooltip: "Import saved pictures and crops from JSON",
-                                icon: "icons/CloudUpload.svg",
-                                variant: "secondary",
-                                action: "import",
-                            },
-                        ],
-                    },
-                    {
-                        type: "card",
-                        gap: 6,
-                        padding: 8,
-                        bordered: true,
-                        children: [
-                            {
-                                type: "row",
-                                gap: 6,
-                                wrap: true,
-                                justify: "between",
-                                children: [
-                                    {
-                                        type: "select",
-                                        id: "bie-kind",
-                                        value: activeKind,
-                                        options: [
-                                            { label: "Avatars", value: "AVATAR" },
-                                            { label: "Banners", value: "BANNER" },
-                                            { label: "Server Icons", value: "GUILD_ICON" },
-                                            { label: "Server Banners", value: "GUILD_BANNER" },
-                                        ],
-                                        action: "set-kind",
-                                    },
-                                    {
-                                        type: "row",
-                                        gap: 6,
-                                        children: [
-                                            {
-                                                type: "button",
-                                                id: "bie-tab-original",
-                                                label: "Originals",
-                                                icon: "icons/Image.svg",
-                                                variant: activeGroup === "original" ? "primary" : "secondary",
-                                                size: "small",
-                                                action: "set-group:original",
-                                            },
-                                            {
-                                                type: "button",
-                                                id: "bie-tab-cropped",
-                                                label: croppedLabel(activeKind),
-                                                icon: "icons/Crop.svg",
-                                                variant: activeGroup === "cropped" ? "primary" : "secondary",
-                                                size: "small",
-                                                action: "set-group:cropped",
-                                            },
-                                        ],
-                                    },
-                                ],
-                            },
-                            ...(putBackEntry ? [{
-                                type: "button" as const,
-                                id: "bie-put-back",
-                                label: `Put back the last one (${putBackEntry.name})`,
-                                icon: "icons/Retry.svg",
-                                variant: "secondary" as const,
-                                size: "small" as const,
-                                action: `apply:${putBackEntry.id}`,
-                            }] : []),
-                            ...(shelfEntries.length > 12 ? [{
-                                type: "input" as const,
-                                id: "bie-search",
-                                value: searchFilter,
-                                placeholder: "Search saved pictures",
-                                action: "search",
-                            }] : []),
-                            {
-                                type: "text",
-                                text: needle
-                                    ? `${shown.length} of ${shelfEntries.length} (${cachedIndex.length} total saved)`
-                                    : `${shelfEntries.length} kept (${cachedIndex.length} total saved)`,
-                                color: "muted",
-                            },
-                            ...(shown.length === 0
-                                ? [{
-                                    type: "text" as const,
-                                    text: shelfEntries.length
-                                        ? "Nothing here matches that"
-                                        : activeGroup === "original"
-                                            ? "Pictures you pick, paste or drop land here"
-                                            : "Pictures you crop land here",
-                                    color: "muted" as const,
-                                }]
-                                : shown.slice(0, 12).map((entry): Equicord.UiNode => ({
-                                    type: "row",
-                                    gap: 6,
-                                    justify: "between",
-                                    children: [
-                                        {
-                                            type: "text",
-                                            text: `${entry.pinned ? "📌 " : ""}${entry.name}${entry.id === wornId ? " (wearing)" : ""}${entry.crop ? " · framed" : ""}`,
-                                        },
-                                        {
-                                            type: "row",
-                                            gap: 4,
-                                            children: [
-                                                ...((entry.kind === "AVATAR" || entry.kind === "BANNER") ? [{
-                                                    type: "button" as const,
-                                                    id: `bie-apply-${entry.id}`,
-                                                    label: "Apply",
-                                                    tooltip: `Apply ${entry.name}`,
-                                                    icon: "icons/CheckmarkSmall.svg",
-                                                    variant: "secondary" as const,
-                                                    size: "small" as const,
-                                                    action: `apply:${entry.id}`,
-                                                }] : []),
-                                                {
-                                                    type: "button",
-                                                    id: `bie-pin-${entry.id}`,
-                                                    label: entry.pinned ? "Unpin" : "Pin",
-                                                    tooltip: entry.pinned
-                                                        ? "Pinned, so it never drops off the shelf"
-                                                        : "Pin so it never drops off the shelf",
-                                                    icon: "icons/Pin.svg",
-                                                    active: Boolean(entry.pinned),
-                                                    variant: "secondary",
-                                                    size: "small",
-                                                    action: `pin:${entry.id}`,
-                                                },
-                                                {
-                                                    type: "button",
-                                                    id: `bie-remove-${entry.id}`,
-                                                    label: "Remove",
-                                                    tooltip: `Remove ${entry.name}`,
-                                                    icon: "icons/Trash.svg",
-                                                    variant: "danger_secondary",
-                                                    color: "danger",
-                                                    size: "small",
-                                                    action: `remove:${entry.id}`,
-                                                },
-                                            ],
-                                        },
-                                    ],
-                                }))),
-                        ],
-                    },
+                    { type: "button", id: "bie-export", label: "Export to a file", variant: "secondary", action: "export" },
+                    { type: "button", id: "bie-import", label: "Import from a file", variant: "secondary", action: "import" },
                 ],
             };
         },
-        onAction(action: string, value?: string) {
-            if (action === "export") {
-                void exportLibrary();
-                return;
-            }
-            if (action === "import") {
-                void importLibrary();
-                return;
-            }
-            if (action === "set-kind" && typeof value === "string") {
-                activeKind = value;
-                searchFilter = "";
-                return;
-            }
-            if (action === "set-group:original") {
-                activeGroup = "original";
-                return;
-            }
-            if (action === "set-group:cropped") {
-                activeGroup = "cropped";
-                return;
-            }
-            if (action === "search") {
-                searchFilter = value ?? "";
-                return;
-            }
-            if (action.startsWith("pin:")) {
-                const id = action.slice(4);
-                void togglePin(id).catch(err => console.error("[BetterImageEditor] could not pin that picture", err));
-                return;
-            }
-            if (action.startsWith("apply:")) {
-                const id = action.slice(6);
-                const entry = cachedIndex.find(item => item.id === id);
-                if (entry) void applyEntryToProfile(entry);
-                return;
-            }
-            if (action.startsWith("remove:")) {
-                const id = action.slice(7);
-                const entry = cachedIndex.find(item => item.id === id);
-                if (!entry) return;
-                confirmAction({
-                    title: "Remove this picture?",
-                    body: `${entry.name} goes from your saved pictures, along with the crop remembered for it.`,
-                    confirmText: "Remove",
-                    onConfirm() {
-                        void forget(id).catch(err => console.error("[BetterImageEditor] could not remove that picture", err));
-                    },
-                });
-            }
+        onAction(action: string) {
+            if (action === "export") void exportLibrary();
+            else if (action === "import") void importLibrary();
         },
     },
     clearLibrary: {
@@ -743,7 +451,6 @@ const settings = definePluginSettings({
                 type: "button",
                 id: "bie-clear",
                 label: "Clear saved pictures",
-                tooltip: "Delete all saved pictures and remembered crops",
                 icon: "icons/Trash.svg",
                 variant: "danger_secondary",
                 color: "danger",
@@ -757,9 +464,7 @@ const settings = definePluginSettings({
                 body: "Every picture you have saved here goes, along with the crop remembered for each one. Discord's own archive and your current avatar and banner are not touched.",
                 confirmText: "Clear",
                 onConfirm() {
-                    void clearLibraryStore()
-                        .then(() => showToast?.("Cleared saved pictures", "success"))
-                        .catch(err => console.error("[BetterImageEditor] could not clear the library", err));
+                    void clearLibraryStore().catch(err => console.error("[BetterImageEditor] could not clear the library", err));
                 },
             });
         },
@@ -775,29 +480,6 @@ definePlugin({
     description: "Keeps a shelf of your pictures in the avatar and banner editor, and remembers how you cropped each one.",
     authors: [EquicordDevs.heart_menace],
     settings,
-
-    async start() {
-        active = true;
-        const runId = ++currentRunId;
-        const entries = await libraryStore.get<Entry[]>(INDEX);
-        if (!active || runId !== currentRunId) return;
-        cachedIndex = Array.isArray(entries) ? entries : [];
-        const [avatarHist, bannerHist] = await Promise.all([
-            libraryStore.get<(string | null)[]>(historyKey("AVATAR")),
-            libraryStore.get<(string | null)[]>(historyKey("BANNER")),
-        ]);
-        if (!active || runId !== currentRunId) return;
-        if (Array.isArray(avatarHist)) appliedHistory.AVATAR = avatarHist;
-        if (Array.isArray(bannerHist)) appliedHistory.BANNER = bannerHist;
-    },
-
-    stop() {
-        active = false;
-        currentRunId++;
-        cachedIndex = [];
-        appliedHistory = {};
-        searchFilter = "";
-    },
 
     onBeforeRestRequest(request) {
         if (request.method !== "PATCH" || !request.body || typeof request.body !== "object") return;

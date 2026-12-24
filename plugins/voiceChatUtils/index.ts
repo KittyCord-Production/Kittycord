@@ -1,8 +1,9 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -24,7 +25,6 @@ let selfId: string | null = null;
 let runGeneration = 0;
 const activeTimers = new Set<number>();
 const userVoice = new Map<string, { guildId: string; channelId: string }>();
-const menuCleanups: (() => void)[] = [];
 
 function sleepCancellable(ms: number): Promise<void> {
     return new Promise(resolve => {
@@ -90,6 +90,43 @@ async function runBulkPatch(
     }
 }
 
+const VoiceChannelContext: NavContextMenuPatchCallback = (children, { channelId }) => {
+    const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
+    if (!channel || (channel.type !== 2 && channel.type !== 13)) return;
+    if (!getChannelVoiceContext(channelId, channel.guild_id)?.userIds.length) return;
+    const voiceChannels = ChannelStore.getChannels(channel.guild_id)
+        .filter(ch => (ch.type === 2 || ch.type === 13) && ch.id !== channel.id)
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+    const patchAll = (body: Record<string, Equicord.Json>, bypassSelf = false) => () => {
+        const ctx = getChannelVoiceContext(channelId, channel.guild_id);
+        if (ctx) void runBulkPatch(ctx.guildId, ctx.userIds, body, bypassSelf);
+    };
+    const mentionAll = () => {
+        const meId = selfId ?? UserStore.getCurrentUser()?.id ?? null;
+        const mentions = getChannelVoiceContext(channelId, channel.guild_id)?.userIds
+            .filter(uid => uid !== meId)
+            .map(uid => `<@${uid}>`) ?? [];
+        if (mentions.length) insertTextIntoChatInputBox(`${mentions.join(" ")} `);
+    };
+    children.splice(-1, 0, {
+        id: "voice-tools",
+        label: "Voice Tools",
+        children: [
+            { id: "voice-tools-mention-all", label: "Mention all Users", onClick: mentionAll },
+            { id: "voice-tools-disconnect-all", label: "Disconnect all", onClick: patchAll({ channel_id: null }) },
+            { id: "voice-tools-mute-all", label: "Mute all", onClick: patchAll({ mute: true }) },
+            { id: "voice-tools-unmute-all", label: "Unmute all", onClick: patchAll({ mute: false }) },
+            { id: "voice-tools-deafen-all", label: "Deafen all", onClick: patchAll({ deaf: true }) },
+            { id: "voice-tools-undeafen-all", label: "Undeafen all", onClick: patchAll({ deaf: false }) },
+            {
+                id: "voice-tools-move-all",
+                label: "Move all",
+                children: voiceChannels.map(vc => ({ id: String(vc.id), label: String(vc.name), onClick: patchAll({ channel_id: vc.id }, true) })),
+            },
+        ],
+    });
+};
+
 definePlugin({
     name: "VoiceChatUtilities",
     description: "This plugin allows you to perform multiple actions on an entire channel (move, mute, disconnect, etc.) (originally by dutake)",
@@ -97,51 +134,20 @@ definePlugin({
     tags: ["Chat", "Servers", "Voice"],
     settings,
 
+    contextMenus: {
+        "channel-context": VoiceChannelContext,
+    },
+
     start() {
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
         for (const g of GuildStore.getGuilds()) recordGuildVoiceStates(g);
-
-        const patchAll = (body: Record<string, Equicord.Json>, bypassSelf = false) => (ev: Equicord.UiClickEvent) => {
-            const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
-            if (ctx) void runBulkPatch(ctx.guildId, ctx.userIds, body, bypassSelf);
-        };
-
-        menuCleanups.push(
-            addContextMenuItem("channel-context", {
-                id: "voice-tools",
-                label: "Voice Tools",
-                render({ channelId }) {
-                    const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
-                    if (!channel || (channel.type !== 2 && channel.type !== 13)) return null;
-                    if (!getChannelVoiceContext(channelId, channel.guild_id)?.userIds.length) return null;
-                    const voiceChannels = ChannelStore.getChannels(channel.guild_id)
-                        .filter(ch => (ch.type === 2 || ch.type === 13) && ch.id !== channel.id)
-                        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
-                    return {
-                        children: [
-                            { id: "voice-tools-disconnect-all", label: "Disconnect all", onClick: patchAll({ channel_id: null }) },
-                            { id: "voice-tools-mute-all", label: "Mute all", onClick: patchAll({ mute: true }) },
-                            { id: "voice-tools-unmute-all", label: "Unmute all", onClick: patchAll({ mute: false }) },
-                            { id: "voice-tools-deafen-all", label: "Deafen all", onClick: patchAll({ deaf: true }) },
-                            { id: "voice-tools-undeafen-all", label: "Undeafen all", onClick: patchAll({ deaf: false }) },
-                            {
-                                id: "voice-tools-move-all",
-                                label: "Move all",
-                                children: voiceChannels.map(vc => ({ id: String(vc.id), label: String(vc.name), onClick: patchAll({ channel_id: vc.id }, true) })),
-                            },
-                        ],
-                    };
-                },
-            }),
-        );
     },
 
     stop() {
         runGeneration++;
         for (const id of activeTimers) clearTimeout(id);
         activeTimers.clear();
-        while (menuCleanups.length) menuCleanups.pop()?.();
         selfId = null;
         userVoice.clear();
     },

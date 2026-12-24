@@ -1,5 +1,6 @@
 import * as DataStore from "@api/DataStore";
 import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard";
+import { draw, viewport } from "@api/Overlay";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
@@ -128,12 +129,41 @@ function stepCycle(direction: 1 | -1) {
     const targetId = cycleSnapshot[cycleIndex];
     if (!targetId || !ChannelStore.getChannel(targetId)) return;
 
-    if (settings.store.visualStyle === "toast") showCycleToast();
+    if (settings.store.visualStyle === "toast") showToast?.(`Switching to: ${getDisplayName(targetId)}`);
+    if (settings.store.visualStyle !== "overlay") return;
+    const view = viewport();
+    if (!view) return;
+    const length = settings.store.overlayMode === "current" ? 1 : Math.max(3, Math.min(7, settings.store.overlayRowLength));
+    const start = Math.floor(cycleIndex / length) * length;
+    const page = cycleSnapshot.slice(start, start + length);
+    const size = Math.min(116, Math.floor(view.width / page.length) - 8);
+    if (size < 20) return;
+    const items: Equicord.OverlayItem[] = [];
+    const y = (view.height - size) / 2;
+    for (const [i, id] of page.entries()) {
+        const x = (view.width - page.length * (size + 8)) / 2 + i * (size + 8);
+        if (targetId === id) items.push({ x: x - 2, y: y - 2, size: size + 4, color: "#5865f2" });
+        items.push({ x, y, size, color: "#202225" });
+        const channel = ChannelStore.getChannel(id);
+        const recipient = channel?.recipients?.[0] ?? channel?.recipient_ids?.[0];
+        const user = typeof recipient === "string" ? UserStore.getUser(recipient) : recipient;
+        const url = channel?.type === 3
+            ? channel.icon && `https://cdn.discordapp.com/channel-icons/${id}/${channel.icon}.png?size=128`
+            : user?.avatar && `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128`;
+        const avatar = settings.store.overlayShowAvatars && url;
+        if (avatar) items.push({
+            x: x + size / 4, y: y + size / 8, size: size / 2,
+            sprite: { url, columns: 1, rows: 1, column: 0, row: 0 },
+        });
+        items.push({ x: x + 5, y: y + size * (avatar ? 0.72 : 0.4), size: 12, text: getDisplayName(id).slice(0, Math.floor((size - 10) / 8)) });
+    }
+    draw(items);
 }
 
 function endCycleSession() {
     if (!isCyclingSessionActive) return;
     isCyclingSessionActive = false;
+    draw([]);
 
     if (cycleIndex >= 0 && cycleIndex < cycleSnapshot.length) {
         const selected = cycleSnapshot[cycleIndex];
@@ -178,12 +208,6 @@ function getDisplayName(id: string): string {
     return ch.name ?? "Channel";
 }
 
-function showCycleToast() {
-    const id = cycleSnapshot[cycleIndex];
-    if (!id) return;
-    showToast?.(`Switching to: ${getDisplayName(id)}`);
-}
-
 definePlugin({
     name: "RecentDMSwitcher",
     description: "Ctrl+Tab between most recently used DMs (Ctrl+Shift+Tab reverse)",
@@ -207,6 +231,7 @@ definePlugin({
     },
 
     stop() {
+        draw([]);
         removeKeyListener("keydown", onKeyDown);
         removeKeyListener("keyup", onKeyUp);
         running = false;
@@ -216,15 +241,9 @@ definePlugin({
         cycleIndex = -1;
     },
 
-    onBeforeMessageSend(channelId: string) {
-        if (channelId) touchDm(channelId);
-    },
-
     gateway: {
-        MESSAGE_CREATE(data: Record<string, any>) {
-            if (typeof data?.channel_id === "string" && !data.guild_id) {
-                touchDm(data.channel_id);
-            }
+        "equicord:channel-select"({ channelId }: { channelId: string; }) {
+            if (!isCyclingSessionActive) touchDm(channelId);
         },
         CHANNEL_DELETE(data: Record<string, any>) {
             const id = typeof data?.id === "string" ? data.id : "";

@@ -143,7 +143,7 @@ pub fn is_loopback_http_url(url: &str) -> bool {
     parse_loopback_url(url, LoopbackScheme::Http).is_ok()
 }
 
-fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
+pub(crate) fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
     let (authority, rest) = parse_loopback_url(url.trim(), LoopbackScheme::Ws).map_err(|error| match error {
         LoopbackError::Scheme => {
             "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs".to_owned()
@@ -337,9 +337,15 @@ pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String
     let id = NEXT_WS_ID.fetch_add(1, Ordering::Relaxed);
     let owner_owned = owner.to_owned();
     let generation = with_registry(|r| {
+        if r.pending.values().filter(|name| name.as_str() == owner).count()
+            + r.sockets.values().filter(|conn| conn.owner == owner).count()
+            >= 8
+        {
+            return Err("too many local WebSockets");
+        }
         r.pending.insert(id, owner_owned.clone());
-        r.owner_gens.get(owner).copied().unwrap_or(0)
-    });
+        Ok(r.owner_gens.get(owner).copied().unwrap_or(0))
+    })?;
 
     std::thread::spawn(move || {
         struct PendingGuard(u64);

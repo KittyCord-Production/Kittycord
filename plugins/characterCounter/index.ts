@@ -1,24 +1,10 @@
+import { addChatBarButton, removeChatBarButton } from "@api/ChatButtons";
 import { definePluginSettings } from "@api/Settings";
-import { registerStyle, unregisterStyle } from "@api/Styles";
+import { DraftStore, DraftType, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
-const STYLE_ID = "character-counter";
-const CHAR_COUNTER_CSS = `
-.vc-charCounter-counter {
-    font-size: 12px;
-    color: var(--text-muted);
-    position: absolute;
-    bottom: 4px;
-    right: 11px;
-    pointer-events: none;
-    z-index: 2;
-    background: transparent;
-    transition: color 0.3s ease;
-}
-.vc-charCounter-count { transition: color 0.3s ease; }
-.vc-charCounter-selected { color: var(--brand-500); }
-`.trim();
+const BUTTON_ID = "vc-charCounter-counter";
 
 const settings = definePluginSettings({
     colorEffects: {
@@ -27,6 +13,21 @@ const settings = definePluginSettings({
         default: true,
     },
 });
+
+function syncCounter(channelId = SelectedChannelStore.getChannelId()) {
+    const text = channelId ? DraftStore.getDraft(channelId, DraftType.ChannelMessage) : "";
+    if (!text) {
+        removeChatBarButton(BUTTON_ID);
+        return;
+    }
+    const charMax = UserStore.getCurrentUser()?.premium_type === 2 ? 4000 : 2000;
+    const percentage = text.length / charMax * 100;
+    const color = !settings.store.colorEffects || percentage < 50 ? "muted" : percentage < 75 ? "warn" : percentage < 90 ? "#f57731" : "danger";
+    addChatBarButton(BUTTON_ID, {
+        chat: "main",
+        node: { type: "text", text: `${text.length}/${charMax}`, size: 12, color },
+    });
+}
 
 definePlugin({
     name: "CharacterCounter",
@@ -37,10 +38,19 @@ definePlugin({
     settings,
 
     start() {
-        registerStyle(STYLE_ID, CHAR_COUNTER_CSS);
+        syncCounter();
     },
 
     stop() {
-        unregisterStyle(STYLE_ID);
+        removeChatBarButton(BUTTON_ID);
+    },
+
+    gateway: {
+        "equicord:draft-change"({ channelId }: { channelId: string; }) {
+            if (channelId === SelectedChannelStore.getChannelId()) syncCounter(channelId);
+        },
+        "equicord:channel-select"({ channelId }: { channelId: string; }) {
+            syncCounter(channelId);
+        },
     },
 });

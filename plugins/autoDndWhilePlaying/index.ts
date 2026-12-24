@@ -1,8 +1,10 @@
 import { definePluginSettings } from "@api/Settings";
 import { PresenceStore, UserStore } from "@api/Stores";
-import { getUserSetting, onUserSettingsChange, updateUserSettings } from "@api/UserSettings";
+import { getUserSettingLazy, onUserSettingsChange } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
+
+const StatusSettings = getUserSettingLazy<string>("status", "status")!;
 
 const settings = definePluginSettings({
     statusToSet: {
@@ -14,11 +16,6 @@ const settings = definePluginSettings({
             { label: "Do Not Disturb", value: "dnd", default: true },
             { label: "Invisible", value: "invisible" },
         ],
-        onChange(next) {
-            if (playingGame && savedStatus && next && next !== lastStatus) {
-                setStatus(String(next));
-            }
-        },
     },
 });
 
@@ -45,7 +42,7 @@ function collectSessionActivities(sessions: unknown): unknown[] {
 }
 
 function getCurrentStatus(): string {
-    const fromSettings = getUserSetting<string>("status");
+    const fromSettings = StatusSettings.getSetting();
     if (typeof fromSettings === "string" && fromSettings) return fromSettings;
     const fromStore = PresenceStore.getStatus()?.status;
     if (typeof fromStore === "string" && fromStore) return fromStore;
@@ -62,7 +59,7 @@ function handleUserSettingsChange(nextStatus: string | undefined): void {
 
 function setStatus(next: string): void {
     lastStatus = next;
-    updateUserSettings({ status: next }).catch(() => {});
+    StatusSettings.updateSetting(next).catch(() => {});
 }
 
 function handleActivities(activities: unknown): void {
@@ -100,22 +97,12 @@ definePlugin({
         if (Array.isArray(initial?.activities)) {
             handleActivities(initial.activities);
         }
-        removeSettingsListener = onUserSettingsChange(data => {
-            if (typeof data?.status === "string") {
-                handleUserSettingsChange(data.status);
-            }
-        });
+        removeSettingsListener = onUserSettingsChange(() => handleUserSettingsChange(StatusSettings.getSetting()));
     },
 
     stop() {
         removeSettingsListener?.();
         removeSettingsListener = null;
-        if (savedStatus && playingGame) {
-            const toRestore = savedStatus;
-            const status = getCurrentStatus();
-            savedStatus = null;
-            if (status !== toRestore) setStatus(toRestore);
-        }
         selfId = null;
         lastStatus = null;
         savedStatus = null;

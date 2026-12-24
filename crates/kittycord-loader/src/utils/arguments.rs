@@ -197,6 +197,35 @@ pub fn stack_probe(image: &Image, abi: Abi) -> impl Fn(usize) -> bool + '_ {
         .then(|| image.macho_got_symbol(b"___chkstk_darwin"))
         .flatten();
     move |at| match abi {
+        Abi::Arm64 if image.read(image.base, 2) == Some(b"MZ") => {
+            let decode = |pc| {
+                let word = u32::from_le_bytes(image.read(pc, 4)?.try_into().ok()?);
+                Some(arm64::decode(word, pc))
+            };
+            let target = match (decode(at), decode(at + 4), decode(at + 8)) {
+                (Some(first), Some(second), Some(third)) => arm64::veneer(first, second, third).unwrap_or(at),
+                _ => at,
+            };
+            matches!(
+                decode(target),
+                Some(Ins::Load {
+                    rt: 17,
+                    rn: 18,
+                    offset: 16,
+                    ..
+                })
+            ) && matches!(
+                decode(target + 4),
+                Some(Ins::AddReg {
+                    rd: 16,
+                    rn: 31,
+                    rm: 15,
+                    sub: true,
+                    flags: true,
+                    extended: true
+                })
+            ) && matches!(decode(target + 20), Some(Ins::Ret))
+        }
         Abi::Arm64 => darwin_chkstk == Some(at),
         _ => abi
             .stack_probe()
@@ -862,8 +891,13 @@ impl Reader<'_> {
             Register::None => Values::one(0),
             index => match constants.get(index) {
                 Some(values) => values,
-                // An unknown index from rsp into the frame walks a local array.
-                None if ins.memory_base() == Register::RSP && (ins.memory_displacement64() as i64) < below => {
+                None if (ins.memory_displacement64() as i64) < below
+                    && (ins.memory_base() == Register::RSP
+                        || (ins.memory_displacement64() as i64 >= 0
+                            && ins.memory_size().size() == 1
+                            && ins.memory_index_scale() == 1
+                            && below <= self.frame.depth)) =>
+                {
                     return Ok(());
                 }
                 None => return Err(Refusal::IndexedStackRead(at)),
@@ -1057,6 +1091,7 @@ struct Arm64Reader<'a, 'b> {
     targets: HashSet<usize>,
     probe: &'a dyn Fn(usize) -> bool,
     outlined: &'a dyn Fn(usize) -> Option<&'b [u8]>,
+    tail: &'a dyn Fn(usize) -> Option<usize>,
     phase: Phase,
     frame: Frame,
     highest: usize,
@@ -1414,6 +1449,14 @@ impl Arm64Reader<'_, '_> {
                     self.back_to_body(entry);
                     return Ok(1);
                 }
+                if let Phase::Body { entry } = self.phase
+                    && self.frame.depth == 0
+                    && let Some(slots) = (self.tail)(target)
+                {
+                    self.highest = self.highest.max(slots);
+                    self.back_to_body(entry);
+                    return Ok(1);
+                }
                 return Err(Refusal::TailJump { at, target });
             }
             Ins::BCond { target, .. } | Ins::Cbz { target, .. } | Ins::Tbz { target, .. }
@@ -1428,6 +1471,32 @@ impl Arm64Reader<'_, '_> {
             if let Some(reserved) = self.outlined_prologue(next) {
                 self.frame.depth += reserved.size;
                 return Ok(reserved.instructions);
+            }
+            if let [
+                (_, _, Ins::Mov { rd: 15, imm }),
+                (call, _, Ins::Bl(target)),
+                (
+                    sub,
+                    word,
+                    Ins::AddReg {
+                        rd: 31,
+                        rn: 31,
+                        rm: 15,
+                        sub: true,
+                        flags: false,
+                        extended: true,
+                    },
+                ),
+                ..,
+            ] = next
+                && (word >> 10) & 63 == 0b011100
+                && *imm <= u16::MAX as u64
+                && !self.targets.contains(call)
+                && !self.targets.contains(sub)
+                && (self.probe)(*target)
+            {
+                self.frame.depth += (*imm as i64) << 4;
+                return Ok(3);
             }
             if let Some(reserved) = self.darwin_probe(next)? {
                 self.frame.depth += reserved.size;
@@ -1484,6 +1553,17 @@ impl Arm64Reader<'_, '_> {
                         flags: false,
                     } => {
                         self.frame.base = FramePointer::At(self.frame.depth - imm);
+                        return Ok(1);
+                    }
+                    Ins::Load {
+                        rt: 31,
+                        rn: 31,
+                        offset,
+                        mode: Addressing::PostIndex,
+                        simd: false,
+                        ..
+                    } if offset < 0 && self.frame.depth >= 8 => {
+                        self.frame.depth -= offset;
                         return Ok(1);
                     }
                     Ins::Load {
@@ -1638,6 +1718,7 @@ fn read_arm64<'a>(
     start: usize,
     probe: impl Fn(usize) -> bool,
     outlined: impl Fn(usize) -> Option<&'a [u8]>,
+    tail: &dyn Fn(usize) -> Option<usize>,
 ) -> Result<usize, Refusal> {
     if !code.len().is_multiple_of(4) {
         return Err(Refusal::Undecodable(start + (code.len() & !3)));
@@ -1670,6 +1751,7 @@ fn read_arm64<'a>(
         targets,
         probe: &probe,
         outlined: &outlined,
+        tail,
         phase: Phase::Prologue,
         frame: Frame {
             depth: 0,
@@ -1687,7 +1769,7 @@ fn read_arm64<'a>(
 #[cfg(test)]
 pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) -> Result<usize, Refusal> {
     if abi == Abi::Arm64 {
-        return read_arm64(code, start, probe, |_| None);
+        return read_arm64(code, start, probe, |_| None, &|_| None);
     }
     read_x86(code, start, &[], abi, &probe, &|_| None, &|_| None)
 }
@@ -1925,6 +2007,12 @@ pub fn forwards_leaf(image: &Image, target: usize, forwarded: usize) -> Result<(
         return forwards(image, target, forwarded);
     }
     let abi = abi(image)?;
+    if abi == Abi::Arm64
+        && let Some(word) = image.read(target, 4).and_then(|bytes| bytes.try_into().ok())
+        && let Ins::B(entry) = arm64::decode(u32::from_le_bytes(word), target)
+    {
+        return forwards(image, entry, forwarded);
+    }
     let end = (abi != Abi::Arm64)
         .then(|| x86_leaf_end(image, target))
         .flatten()
@@ -1985,7 +2073,10 @@ fn slots<'a>(
             let max = (range.end - at).min(64);
             image.read(at, max)
         };
-        return read_arm64(code, start, probe, outlined);
+        return read_arm64(code, start, probe, outlined, &|to| {
+            let (_, end) = image.function_bounds(to).filter(|&(from, _)| from == to)?;
+            slots(image, abi, to, end, hops.checked_sub(1)?, &[]).ok()
+        });
     }
     match read_x86(
         code,
@@ -2022,7 +2113,7 @@ fn slots<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Abi, Refusal, check, read, read_x86};
+    use super::{Abi, Refusal, check, read, read_arm64, read_x86};
 
     fn no_probe(_: usize) -> bool {
         false
@@ -2674,6 +2765,19 @@ mod tests {
     }
 
     #[test]
+    fn an_indexed_byte_read_must_start_inside_the_rbp_frame() {
+        let mut code = [
+            0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xe5, 0x8a, 0x44, 0x0d, 0x10, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3,
+        ];
+        assert_eq!(read(&code, 0x1000, Abi::Win64, no_probe), Ok(4));
+        code[11] = 0x30;
+        assert_eq!(
+            read(&code, 0x1000, Abi::Win64, no_probe),
+            Err(Refusal::IndexedStackRead(0x1008))
+        );
+    }
+
+    #[test]
     fn a_home_space_spill_or_endbr64_before_the_pushes_stays_in_the_prologue() {
         let spilled = |body: &[u8]| {
             [
@@ -3191,6 +3295,12 @@ mod tests {
     }
 
     #[test]
+    fn a_post_indexed_stack_probe_reserves_the_last_part_of_the_frame() {
+        let probed = arm64_bytes(&[0xD140_07FF, 0xF859_07FF, 0xF948_3BE9, 0xD65F_03C0]);
+        assert_eq!(read(&probed, 0x1000, Abi::Arm64, no_probe), Ok(9));
+    }
+
+    #[test]
     fn arm64_handles_darwin_chkstk_and_refusals() {
         // stp x29, x30, [sp, #-0x10]!; mov x29, sp; mov w9, #0x1000; bl +0x1000; sub sp, sp, #0x1000; ldr x0, [sp, #0x1010]; add sp, sp, #0x1000; ldp x29, x30, [sp], #0x10; ret
         let probed = arm64_bytes(&[
@@ -3228,6 +3338,28 @@ mod tests {
         assert_eq!(
             read(&udf, 0x1000, Abi::Arm64, no_probe),
             Err(Refusal::Undecodable(0x1000))
+        );
+    }
+
+    #[test]
+    fn arm64_follows_a_tail_jump_only_after_the_frame_is_restored() {
+        // stp x29, x30, [sp, #-0x20]!; mov x29, sp; ldr x0, [x29, #0x20]; ldp x29, x30, [sp], #0x20; b +0x1000
+        let restored = arm64_bytes(&[0xA9BE_7BFD, 0x9100_03FD, 0xF940_13A0, 0xA8C2_7BFD, 0x1400_0400]);
+        for (target_reads, expected) in [(8, 9), (10, 10)] {
+            assert_eq!(
+                read_arm64(&restored, 0x1000, no_probe, |_| None, &|to| (to == 0x2010)
+                    .then_some(target_reads)),
+                Ok(expected)
+            );
+        }
+        // The same without the ldp, so the frame is still up.
+        let framed = arm64_bytes(&[0xA9BE_7BFD, 0x9100_03FD, 0x1400_0400]);
+        assert_eq!(
+            read_arm64(&framed, 0x1000, no_probe, |_| None, &|_| Some(8)),
+            Err(Refusal::TailJump {
+                at: 0x1008,
+                target: 0x2008
+            })
         );
     }
 

@@ -1,26 +1,10 @@
-import { addMessagePopoverButton, updateMessagePopoverButton } from "@api/MessagePopover";
 import { definePluginSettings } from "@api/Settings";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
+import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
-
-const POPOVER_ID = "decode-base64";
-
-function getTooltip(): string {
-    return settings.store.clickMethod === "Right"
-        ? "Copy Decoded (Left Click) / Decode Base64 (Right Click)"
-        : "Decode Base64 (Left Click) / Copy Decoded (Right Click)";
-}
-
-function syncUi(): void {
-    updateMessagePopoverButton(POPOVER_ID, {
-        tooltip: getTooltip(),
-        clickMethod: settings.store.clickMethod,
-    });
-}
 
 const settings = definePluginSettings({
     clickMethod: {
@@ -30,7 +14,6 @@ const settings = definePluginSettings({
             { label: "Left Click to decode the base64 content.", value: "Left", default: true },
             { label: "Right click to decode the base64 content.", value: "Right" },
         ],
-        onChange: syncUi,
     },
 });
 
@@ -46,39 +29,48 @@ function decodeBase64Matches(text: string): string[] {
             if (decoded && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)) {
                 out.push(decoded);
             }
-        } catch {
-            // Not valid base64
-        }
+        } catch { }
     }
     return out;
 }
 
-let removePopover: (() => void) | null = null;
+function copyWithToast(text: string, toastMessage = "Copied to clipboard!"): void {
+    if (copyToClipboard?.(text)) showToast?.(toastMessage, "success");
+}
 
-async function runDecodeAction(event: Equicord.UiClickEvent, mode: "modal" | "copy"): Promise<void> {
-    const msg = await getContextMessage(event);
-    const content = msg?.message_snapshots?.[0]?.message?.content ?? msg?.content;
-    const decoded = typeof content === "string" ? decodeBase64Matches(content) : [];
-    if (decoded.length === 0) {
-        showToast?.("DecodeBase64: no base64 text found in message", "info");
-        return;
-    }
-    const joined = decoded.join("\n");
-    if (mode === "copy") {
-        copyToClipboard?.(joined);
-        showToast?.("Decoded content copied to clipboard!", "success");
-        return;
-    }
-    confirmAction({
+function openDecodedBase64Modal(decodedContent: string[]): void {
+    openModal({
         title: "Decoded Base64 Content",
-        body: joined,
-        confirmText: "Copy Decoded Content",
-        onConfirm: () => {
-            if (copyToClipboard?.(joined)) {
-                showToast?.("Decoded content copied to clipboard!", "success");
-            }
+        size: "lg",
+        body: {
+            type: "stack",
+            gap: 8,
+            children: [
+                { type: "heading", title: "Decoded Content" },
+                ...decodedContent.map((content): Equicord.UiNode => ({
+                    type: "card",
+                    padding: 10,
+                    children: [{ type: "text", text: content, size: 13 }],
+                })),
+            ],
+        },
+        footer: decodedContent.map((_, index) => ({
+            label: `Copy Decoded Content ${index + 1}`,
+            variant: "primary",
+            action: String(index),
+        })),
+        onAction(action) {
+            const content = decodedContent[Number(action)];
+            if (content !== undefined) copyWithToast(content, "Decoded content copied to clipboard!");
         },
     });
+}
+
+async function runDecodeAction(event: Equicord.UiClickEvent, copy: boolean): Promise<void> {
+    const msg = await getContextMessage(event);
+    const decoded = typeof msg?.content === "string" ? decodeBase64Matches(msg.content) : [];
+    if (copy) decoded.forEach(content => copyWithToast(content));
+    else openDecodedBase64Modal(decoded);
 }
 
 definePlugin({
@@ -88,24 +80,18 @@ definePlugin({
     authors: [EquicordDevs.ThePirateStoner],
     settings,
 
-    start() {
-        removePopover = addMessagePopoverButton(POPOVER_ID, {
-            icon: "icons/AngleBrackets.svg",
-            tooltip: getTooltip(),
-            label: "Decode B64",
-            color: "default",
-            clickMethod: settings.store.clickMethod,
-            onClick(event) {
-                void runDecodeAction(event, settings.store.clickMethod === "Right" ? "copy" : "modal");
-            },
-            onContextMenu(event) {
-                void runDecodeAction(event, settings.store.clickMethod === "Right" ? "modal" : "copy");
-            },
-        });
-    },
-
-    stop() {
-        removePopover?.();
-        removePopover = null;
+    messagePopoverButton: {
+        icon: "icons/AngleBrackets.svg",
+        render() {
+            const right = settings.store.clickMethod === "Right";
+            return {
+                label: right
+                    ? "Copy Decoded (Left Click) / Decode Base64 (Right Click)"
+                    : "Decode Base64 (Left Click) / Copy Decoded (Right Click)",
+                icon: "icons/AngleBrackets.svg",
+                onClick: event => void runDecodeAction(event, right),
+                onContextMenu: event => void runDecodeAction(event, !right),
+            };
+        },
     },
 });

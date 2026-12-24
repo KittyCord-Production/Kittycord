@@ -1,69 +1,14 @@
 import { ApplicationCommandInputType } from "@api/Commands";
-import { saveJson } from "@api/Files";
+import { saveBytes } from "@api/Files";
 import { showNotification } from "@api/Notifications";
 import { definePluginSettings, Settings } from "@api/Settings";
-import * as Storage from "@api/Storage";
-import { getUserSettings, getUserSettingsProto, onUserSettingsChange } from "@api/UserSettings";
+import { FrecencyStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
-const STORAGE_KEY = "favoriteGifs";
-const MEDIA_URL_RE = /https?:\/\/[^\s"'<>\\)\x00-\x1f]+/gi;
-const GIF_LIKE_RE = /\.(?:gif|gifv|mp4|webm|webp)(?:\?|$)|tenor\.com|giphy\.com|discordapp\.(?:com|net)\/attachments|media\.tenor\.com/i;
-
-function extractGifUrlsFromText(text: string): string[] {
-    const found: string[] = [];
-    const matches = text.match(MEDIA_URL_RE) ?? [];
-    for (const raw of matches) {
-        const cleaned = raw.replace(/[\x00-\x1f]+$/g, "");
-        if (GIF_LIKE_RE.test(cleaned)) found.push(cleaned);
-    }
-    return found;
-}
-
-function extractGifUrlsFromProto(base64: unknown): string[] {
-    if (typeof base64 !== "string" || !base64.trim()) return [];
-    try {
-        const decoded = atob(base64);
-        return extractGifUrlsFromText(decoded);
-    } catch {
-        return [];
-    }
-}
-
-function loadGifs(): string[] {
-    const raw = Storage.get<unknown>(STORAGE_KEY, []);
-    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : [];
-}
-
-function addGifs(urls: string[]): number {
-    const set = new Set(loadGifs());
-    let added = 0;
-    for (const u of urls) {
-        if (!set.has(u)) {
-            set.add(u);
-            added++;
-        }
-    }
-    if (added > 0) Storage.set(STORAGE_KEY, [...set]);
-    return added;
-}
-
-function harvestCurrentUserSettings(): void {
-    const proto = getUserSettingsProto();
-    if (proto) addGifs(extractGifUrlsFromProto(proto));
-    const all = getUserSettings();
-    if (all) addGifs(extractGifUrlsFromText(JSON.stringify(all)));
-}
-
-function getAllGifUrls(): string[] {
-    harvestCurrentUserSettings();
-    return loadGifs();
-}
-
 async function saveContentToFile(content: string, filename: string): Promise<void> {
     try {
-        if (!await saveJson(filename, content)) return;
+        if (!await saveBytes(filename, new TextEncoder().encode(content))) return;
         showNotification({
             title: "Save Favorite GIFs",
             body: `Saved GIFs successfully as ${filename}`,
@@ -78,9 +23,13 @@ async function saveContentToFile(content: string, filename: string): Promise<voi
     }
 }
 
+async function getGifUrls(): Promise<string[]> {
+    return Object.keys((await FrecencyStore.load()).favoriteGifs.gifs);
+}
+
 async function saveAllGifs(): Promise<void> {
     const filename = `favorite-gifs-${new Date().toISOString().split("T")[0]}.txt`;
-    const gifUrls = getAllGifUrls();
+    const gifUrls = await getGifUrls();
 
     if (gifUrls.length === 0) {
         showNotification({ title: "Save Favorite GIFs", body: "No favorite GIFs found..?" });
@@ -91,7 +40,7 @@ async function saveAllGifs(): Promise<void> {
 }
 
 async function saveWorkingGifs(): Promise<void> {
-    const gifUrls = getAllGifUrls();
+    const gifUrls = await getGifUrls();
     if (gifUrls.length === 0) {
         showNotification({ title: "Save Favorite GIFs", body: "No favorite GIFs found?" });
         return;
@@ -140,8 +89,6 @@ async function saveWorkingGifs(): Promise<void> {
     });
 }
 
-let removeSettingsWatch: (() => void) | null = null;
-
 const settings = definePluginSettings({
     showToolboxButton: {
         description: "Show 'Save Favorite GIFs' button in Kittycord Toolbox (Requires Reload)",
@@ -166,37 +113,6 @@ definePlugin({
             },
         }
         : undefined,
-
-    start() {
-        harvestCurrentUserSettings();
-        removeSettingsWatch = onUserSettingsChange(data => {
-            if (typeof data?.settings === "string") {
-                addGifs(extractGifUrlsFromProto(data.settings));
-            }
-        });
-    },
-
-    stop() {
-        removeSettingsWatch?.();
-        removeSettingsWatch = null;
-    },
-
-    gateway: {
-        USER_SETTINGS_PROTO_UPDATE(data: Record<string, any>) {
-            const proto = data?.settings?.proto ?? data?.proto;
-            if (typeof proto === "string") addGifs(extractGifUrlsFromProto(proto));
-        },
-    },
-
-    onBeforeRestRequest(req) {
-        if (req.method === "PATCH" && req.url.includes("/users/@me/settings-proto") && req.body) {
-            if (typeof req.body.settings === "string") {
-                addGifs(extractGifUrlsFromProto(req.body.settings));
-            }
-            const raw = JSON.stringify(req.body);
-            addGifs(extractGifUrlsFromText(raw));
-        }
-    },
 
     commands: [
         {

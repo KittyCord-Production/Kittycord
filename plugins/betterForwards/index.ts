@@ -1,5 +1,5 @@
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -106,6 +106,7 @@ function resolveOriginalMessage(channelId: string | undefined, messageId: string
     return cachedMessages.get(messageId) ?? null;
 }
 
+migratePluginSettings("BetterForwards", "ForwardAnywhere");
 definePlugin({
     name: "BetterForwards",
     description: "Message forward utilities including NSFW bypass and UI improvements.",
@@ -140,11 +141,9 @@ definePlugin({
         if (!urlMatch) return;
         const destChannelId = urlMatch[1];
 
-        // Discord message forwards set message_reference.type === 1 (FORWARD).
         const ref = req.body.message_reference;
         if (!ref || ref.type !== 1 || typeof ref.message_id !== "string") return;
 
-        // Only rewrite forwards that would fail due to NSFW -> non-NSFW restrictions.
         const sourceChannelId = typeof ref.channel_id === "string" ? ref.channel_id : undefined;
         const sourceChannel = sourceChannelId ? ChannelStore.getChannel(sourceChannelId) : undefined;
         const destChannel = ChannelStore.getChannel(destChannelId);
@@ -157,7 +156,7 @@ definePlugin({
         const newLine = `\n${preface} `;
         const trimmedContent = orig.content.trim();
         const originRef = sourceChannelId || orig.channelId || destChannelId;
-        const prefix = `${newLine}*Forwarded from <#${originRef}>*${trimmedContent ? `${newLine}${trimmedContent.replaceAll("\n", newLine)}` : ""}`;
+        const prefix = `${newLine}*Forwarded from <#${originRef}>*${newLine}${trimmedContent.replaceAll("\n", newLine)}`;
         const additionalMessage = typeof req.body.content === "string" ? req.body.content.trim() : "";
         const suffix = additionalMessage ? `\n${additionalMessage}` : "";
 

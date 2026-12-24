@@ -1,11 +1,8 @@
-import { addMessagePopoverButton, updateMessagePopoverButton } from "@api/MessagePopover";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore } from "@api/Stores";
-import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
-import { confirmAction, showAlert } from "@utils/modal";
-import { showToast } from "@utils/native";
+import { openChannel, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
 
@@ -27,9 +24,6 @@ const settings = definePluginSettings({
         description: "Hides the button if there are no replies to the message",
         default: true,
         restartNeeded: true,
-        onChange(value) {
-            updateMessagePopoverButton("find-reply", { hideButtonIfNoReply: value });
-        },
     },
 });
 
@@ -87,8 +81,6 @@ function findReplies(channelId: string, targetId: string, target = MessageStore.
     return findRepliesInList(MessageStore.getMessages(channelId, 200), targetId, target);
 }
 
-let removePopover: (() => void) | null = null;
-
 definePlugin({
     name: "FindReply",
     description: "Jumps to the earliest reply to a message in a channel (lets you follow past conversations more easily).",
@@ -96,68 +88,39 @@ definePlugin({
     authors: [Devs.newwares],
     settings,
 
-    start() {
-        removePopover = addMessagePopoverButton("find-reply", {
-            icon: "icons/ChatArrowRight.svg",
-            tooltip: "Jump to Reply",
-            label: "Jump to Reply",
-            hideButtonIfNoReply: settings.store.hideButtonIfNoReply,
-            async onClick(event) {
-                if (!event.channelId || !event.messageId) {
-                    showToast?.("FindReply: hover a message first", "info");
-                    return;
-                }
-                const target = await getContextMessage(event);
-                let replies = findReplies(event.channelId, event.messageId, target);
-                if (!replies.length) {
-                    try {
-                        const res = await RestAPI.get<Record<string, any>[]>({
-                            url: `/channels/${event.channelId}/messages`,
-                            query: { after: event.messageId, limit: 100 },
-                        });
-                        if (Array.isArray(res.body) && res.body.length > 0) {
-                            replies = findRepliesInList(res.body, event.messageId, target);
+    messagePopoverButton: {
+        icon: "icons/ChatArrowRight.svg",
+        render(message) {
+            if (!message.id) return null;
+            if (settings.store.hideButtonIfNoReply && message.author && !findReplies(message.channel_id, message.id, message).length) return null;
+            return {
+                label: "Jump to Reply",
+                icon: "icons/ChatArrowRight.svg",
+                async onClick(event) {
+                    if (!event.channelId || !event.messageId) return;
+                    const target = await getContextMessage(event);
+                    let replies = findReplies(event.channelId, event.messageId, target);
+                    if (!replies.length) {
+                        try {
+                            const res = await RestAPI.get<Record<string, any>[]>({
+                                url: `/channels/${event.channelId}/messages`,
+                                query: { after: event.messageId, limit: 100 },
+                            });
+                            if (Array.isArray(res.body) && res.body.length > 0) {
+                                replies = findRepliesInList(res.body, event.messageId, target);
+                            }
+                        } catch {
+                            // Fall through to "Couldn't find a reply."
                         }
-                    } catch {
-                        // Fall through to "Couldn't find a reply."
                     }
-                }
-                if (!replies.length) {
-                    showToast?.("Couldn't find a reply.", "critical");
-                    return;
-                }
-                const guildId = event.guildId || ChannelStore.getChannel(event.channelId)?.guild_id || "@me";
-                const urls = replies.map(r => `https://discord.com/channels/${r.guild_id || guildId}/${r.channel_id || event.channelId}/${r.id}`);
-                copyToClipboard?.(urls[0]);
-
-                const bodyLines = replies.slice(0, 8).map((reply, idx) => {
-                    const author = reply.author?.global_name || reply.author?.username || "User";
-                    const snippet = (reply.content || "(attachment)").slice(0, 120);
-                    return `${idx + 1}. ${author}: ${snippet}\n   ${urls[idx]}`;
-                });
-
-                if (replies.length > 1) {
-                    confirmAction({
-                        title: `Replies Found (${replies.length})`,
-                        body: `${bodyLines.join("\n\n")}\n\nEarliest reply link copied to clipboard.`,
-                        confirmText: "Copy All Links",
-                        onConfirm() {
-                            copyToClipboard?.(urls.join("\n"));
-                            showToast?.(`Copied ${urls.length} reply links to clipboard.`, "success");
-                        },
-                    });
-                } else {
-                    showAlert(
-                        "Earliest Reply",
-                        `${bodyLines[0]}\n\nEarliest reply link copied to clipboard.`,
-                    );
-                }
-            },
-        });
-    },
-
-    stop() {
-        removePopover?.();
-        removePopover = null;
+                    if (!replies.length) {
+                        showToast?.("Couldn't find a reply.", "critical");
+                        return;
+                    }
+                    const guildId = event.guildId || ChannelStore.getChannel(event.channelId)?.guild_id || "@me";
+                    openChannel?.(replies[0].channel_id || event.channelId, guildId === "@me" ? null : guildId, replies[0].id);
+                },
+            };
+        },
     },
 });

@@ -2,6 +2,7 @@ import { definePluginSettings } from "@api/Settings";
 import { GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { log } from "@utils/Logger";
+import { openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const VIEW_CHANNEL = 1n << 10n;
@@ -53,6 +54,26 @@ const settings = definePluginSettings({
             { label: "Lock icon on the right", value: ShowMode.LockIconRight },
         ],
         restartNeeded: true,
+    },
+    limitedFunctionality: {
+        type: OptionType.COMPONENT,
+        render(): Equicord.UiNode {
+            return {
+                type: "card",
+                gap: 8,
+                padding: 12,
+                bordered: true,
+                children: [
+                    { type: "heading", title: "Limited Functionality" },
+                    { type: "text", text: "Discord patched most of this plugin's functionality. Hidden channels now show up as \"No Access\" instead, and seeing things like the name, topic, or people with access is no longer possible." },
+                    { type: "text", text: "There is nothing we can do to fix this. However, you can still know that channels exist and see who's connected to private voice channels." },
+                    { type: "row", children: [{ type: "button", id: "shc-announcement", label: "read their announcement", variant: "secondary", size: "small", action: "announcement" }] },
+                ],
+            };
+        },
+        onAction(action: string) {
+            if (action === "announcement") openExternal?.("https://docs.discord.com/developers/change-log#channel-obfuscation-for-users-and-bots");
+        },
     },
 });
 

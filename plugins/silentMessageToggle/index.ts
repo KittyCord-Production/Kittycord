@@ -1,5 +1,5 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, Settings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -37,7 +37,6 @@ const settings = definePluginSettings({
 });
 
 let removeBtn: (() => void) | null = null;
-let armedChannel: string | undefined;
 
 function buttonState(silentOverride?: boolean) {
     const active = silentOverride ?? settings.store.silent;
@@ -50,7 +49,6 @@ function buttonState(silentOverride?: boolean) {
 }
 
 function reset() {
-    armedChannel = undefined;
     settings.store.silent = false;
     refreshButton(false);
 }
@@ -59,12 +57,8 @@ function refreshButton(silentOverride?: boolean) {
     if (removeBtn) updateChatBarButton("silent-message", buttonState(silentOverride));
 }
 
-function consumeSilentFlag(channelId: string): number {
-    if (!settings.store.silent) return 0;
-    if (settings.store.persistState === "none" && armedChannel && channelId !== armedChannel) {
-        reset();
-        return 0;
-    }
+function consumeSilentFlag(): number {
+    if (!settings.store.silent || Settings.uiElements.chatBarButtons.SilentMessageToggle?.enabled === false) return 0;
     if (settings.store.autoDisable) reset();
     return SUPPRESS_NOTIFICATIONS;
 }
@@ -82,11 +76,8 @@ definePlugin({
         removeBtn = addChatBarButton("silent-message", {
             chat: "main",
             ...buttonState(),
-            onClick({ channelId }) {
-                const sameChannel = !armedChannel || armedChannel === channelId;
-                const activeHere = settings.store.silent && (settings.store.persistState !== "none" || sameChannel);
-                armedChannel = channelId;
-                const next = !activeHere;
+            onClick() {
+                const next = !settings.store.silent;
                 settings.store.silent = next;
                 refreshButton(next);
             },
@@ -95,19 +86,22 @@ definePlugin({
     stop() {
         removeBtn?.();
         removeBtn = null;
-        armedChannel = undefined;
     },
-    onBeforeMessageSend(channelId, msg) {
-        const flag = consumeSilentFlag(channelId);
+    gateway: {
+        "equicord:channel-select"() {
+            if (settings.store.persistState === "none" && settings.store.silent) reset();
+        },
+    },
+    onBeforeMessageSend(_channelId, msg) {
+        const flag = consumeSilentFlag();
         if (flag) msg.flags |= flag;
     },
     onBeforeRestRequest(req) {
         if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        const match = SEND_MESSAGE_URL_RE.exec(req.url);
-        if (!match) return;
+        if (!SEND_MESSAGE_URL_RE.test(req.url)) return;
         const flags = Number(req.body.flags ?? 0);
         if ((flags & IS_VOICE_MESSAGE) === 0 || (flags & SUPPRESS_NOTIFICATIONS) !== 0) return;
-        const flag = consumeSilentFlag(match[1]);
+        const flag = consumeSilentFlag();
         if (flag) req.body.flags = flags | flag;
     },
 });

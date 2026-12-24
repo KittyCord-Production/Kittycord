@@ -1,7 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
 import { registerStyle, unregisterStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STYLE_ID = "font-loader-google";
@@ -14,7 +13,6 @@ interface GoogleFontResult {
 
 let searchQuery = "";
 let searchResults: GoogleFontResult[] = [];
-let searching = false;
 let active = false;
 let searchSeq = 0;
 
@@ -87,7 +85,7 @@ const settings = definePluginSettings({
         render(): Equicord.UiNode {
             const current = settings.store.selectedFont;
             const children: Equicord.UiNode[] = [
-                { type: "heading", title: "Search Google Fonts", description: "Enter a Google Font family or search the Google Fonts catalog." },
+                { type: "heading", title: "Search Google Fonts", description: "Click on any font to apply it." },
             ];
             if (current) {
                 children.push({
@@ -108,52 +106,13 @@ const settings = definePluginSettings({
                     ],
                 });
             }
-            children.push(
-                {
-                    type: "row",
-                    gap: 8,
-                    children: [
-                        {
-                            type: "input",
-                            id: "font-loader-input",
-                            value: searchQuery,
-                            placeholder: "Search fonts (e.g. Inter, JetBrains Mono)",
-                            action: "set-query",
-                        },
-                        {
-                            type: "button",
-                            id: "font-loader-apply-draft",
-                            label: "Apply",
-                            icon: "icons/Letters.svg",
-                            variant: "secondary",
-                            size: "small",
-                            disabled: !sanitizeFamily(searchQuery),
-                            action: "apply-draft",
-                        },
-                        {
-                            type: "button",
-                            id: "font-loader-search",
-                            label: searching ? "Searching..." : "Search",
-                            icon: "icons/MagnifyingGlass.svg",
-                            variant: "primary",
-                            size: "small",
-                            disabled: searching,
-                            action: "search-google",
-                        },
-                    ],
-                },
-            );
-            if (!current) {
-                children.push({
-                    type: "button",
-                    id: "font-loader-clear",
-                    label: "Reset Font",
-                    icon: "icons/Refresh.svg",
-                    variant: "secondary",
-                    size: "small",
-                    action: "clear-font",
-                });
-            }
+            children.push({
+                type: "input",
+                id: "font-loader-input",
+                value: searchQuery,
+                placeholder: "Search fonts...",
+                action: "set-query",
+            });
             if (searchResults.length > 0) {
                 children.push({ type: "divider" });
                 for (const font of searchResults) {
@@ -198,35 +157,19 @@ const settings = definePluginSettings({
         onAction(action: string, value?: string) {
             if (action === "set-query" && typeof value === "string") {
                 searchQuery = value;
-            } else if (action === "apply-draft") {
-                const clean = sanitizeFamily(searchQuery);
-                if (!clean) return;
-                searchQuery = clean;
-                settings.store.selectedFont = clean;
-                applyFont(clean);
-                showToast?.(`FontLoader: applied "${clean}"`, "success");
-            } else if (action === "search-google") {
-                const q = (value ?? searchQuery).trim();
-                searchQuery = q;
-                if (!q) {
-                    searchResults = [];
-                    return;
-                }
-                searching = true;
                 const seq = ++searchSeq;
-                void searchGoogleFonts(q).then(results => {
+                setTimeout(() => {
                     if (!active || seq !== searchSeq) return;
-                    searchResults = results;
-                    searching = false;
-                    if (!results.length) showToast?.(`FontLoader: no Google Fonts found for "${q}"`, "info");
-                });
+                    void searchGoogleFonts(value).then(results => {
+                        if (active && seq === searchSeq) searchResults = results;
+                    });
+                }, 300);
             } else if (action.startsWith("select-font:")) {
                 const family = sanitizeFamily(action.slice("select-font:".length));
                 if (!family) return;
                 searchQuery = family;
                 settings.store.selectedFont = family;
                 applyFont(family);
-                showToast?.(`FontLoader: applied "${family}"`, "success");
             } else if (action === "clear-font") {
                 searchQuery = "";
                 searchResults = [];
@@ -263,6 +206,5 @@ definePlugin({
         unregisterStyle(STYLE_ID);
         searchQuery = "";
         searchResults = [];
-        searching = false;
     },
 });

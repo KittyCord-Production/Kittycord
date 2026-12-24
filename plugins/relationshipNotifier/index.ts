@@ -1,8 +1,10 @@
+import * as DataStore from "@api/DataStore";
 import { showNotice } from "@api/Notices";
 import { showNotification } from "@api/Notifications";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
+import { GuildStore } from "@api/Stores";
 import { getCachedUser } from "@api/Users";
 import { Devs } from "@utils/constants";
 import { log } from "@utils/Logger";
@@ -39,6 +41,11 @@ const settings = definePluginSettings({
         description: "Notify when removed from a group chat",
         default: true,
     },
+    roles: {
+        type: OptionType.BOOLEAN,
+        description: "Notify when a role is removed from you",
+        default: true,
+    },
 });
 
 type Lists = {
@@ -71,6 +78,8 @@ let active = false;
 let initialCheck: number | undefined;
 const selfRemoved = new Set<string>();
 const selfRemovedTimers = new Map<string, number>();
+const guildRoles = new Map<string, string[]>();
+const selfRemovedRoles = new Set<string>();
 
 function notify(text: string, userId?: string, iconUrl?: string) {
     const user = userId && getCachedUser(userId);
@@ -80,7 +89,14 @@ function notify(text: string, userId?: string, iconUrl?: string) {
 }
 
 function save() {
-    if (me) Storage.set(me, lists);
+    if (!me) return;
+    void DataStore.setMany([
+        [`relationship-notifier-guilds-${me}`, new Map(Object.entries(lists.guilds).map(([id, name]) =>
+            [id, { id, name, iconURL: guildIcons.get(id), roles: guildRoles.get(id) }]))],
+        [`relationship-notifier-groups-${me}`, new Map(Object.entries(lists.groups).map(([id, name]) =>
+            [id, { id, name, iconURL: groupIcons.get(id) }]))],
+        [`relationship-notifier-friends-${me}`, { friends: Object.keys(lists.friends), requests: Object.keys(lists.requests) }],
+    ]).catch(error => log.warn("Could not save relationships", error));
 }
 
 function groupName(group: Group) {
@@ -122,8 +138,15 @@ async function syncAndRunChecks() {
             ["/users/@me", "/users/@me/guilds", "/users/@me/channels", "/users/@me/relationships"].map(url => RestAPI.get(url)),
         );
         if (!active) return;
-        me = user.body.id as string;
-        const old = Storage.get<Lists | undefined>(me);
+        const userId = user.body.id as string;
+        const [oldGuilds, oldGroups, oldFriends] = await DataStore.getMany([
+            `relationship-notifier-guilds-${userId}`,
+            `relationship-notifier-groups-${userId}`,
+            `relationship-notifier-friends-${userId}`,
+        ]);
+        if (!active) return;
+        me = userId;
+        const legacy = oldGuilds && oldGroups && oldFriends ? undefined : Storage.get<Lists | undefined>(me);
         guildIcons.clear();
         groupIcons.clear();
         for (const g of guilds.body as Array<{ id: string; icon?: string | null; }>) {
@@ -140,26 +163,30 @@ async function syncAndRunChecks() {
         };
         relationships.body.forEach(track);
         save();
-        if (!old || !settings.store.offlineRemovals) return;
+        if (!settings.store.offlineRemovals) return;
 
         if (settings.store.groups) {
-            for (const [id, name] of Object.entries(old.groups)) {
-                if (!(id in lists.groups)) notify(`You are no longer in the group ${name}.`);
+            const previous = oldGroups ?? Object.entries(legacy?.groups ?? {}).map(([id, name]) => [id, { name }]);
+            for (const [id, group] of previous) {
+                if (!(id in lists.groups)) notify(`You are no longer in the group ${group.name}.`, undefined, group.iconURL);
             }
         }
         if (settings.store.servers) {
-            for (const [id, name] of Object.entries(old.guilds)) {
-                if (!(id in lists.guilds)) notify(`You are no longer in the server ${name}.`);
+            const previous = oldGuilds ?? Object.entries(legacy?.guilds ?? {}).map(([id, name]) => [id, { name }]);
+            for (const [id, guild] of previous) {
+                if (!(id in lists.guilds)) notify(`You are no longer in the server ${guild.name}.`, undefined, guild.iconURL);
             }
         }
         if (settings.store.friends) {
-            for (const [id, name] of Object.entries(old.friends)) {
+            for (const id of oldFriends?.friends ?? Object.keys(legacy?.friends ?? {})) {
+                const name = getCachedUser(id)?.username ?? legacy?.friends[id] ?? id;
                 if (!(id in lists.friends)) notify(`You are no longer friends with ${name}.`, id);
             }
         }
         if (settings.store.friendRequestCancels) {
             const kept = new Set(relationships.body.filter((r: Relationship) => [1, 2, 3, 4].includes(r.type)).map((r: Relationship) => r.id));
-            for (const [id, name] of Object.entries(old.requests)) {
+            for (const id of oldFriends?.requests ?? Object.keys(legacy?.requests ?? {})) {
+                const name = getCachedUser(id)?.username ?? legacy?.requests[id] ?? id;
                 if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`, id);
             }
         }
@@ -189,12 +216,25 @@ definePlugin({
         for (const timer of selfRemovedTimers.values()) clearTimeout(timer);
         selfRemovedTimers.clear();
         selfRemoved.clear();
+        guildRoles.clear();
+        selfRemovedRoles.clear();
         guildIcons.clear();
         groupIcons.clear();
         me = undefined;
         lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
     },
     onBeforeRestRequest(request) {
+        const member = /\/guilds\/(\d+)\/members\/(\d+|@me)(?:\/roles\/(\d+))?(?:\?|$)/.exec(request.url);
+        if (member && (member[2] === "@me" || member[2] === me)) {
+            const [, guildId, , roleId] = member;
+            const removed = request.method === "DELETE" && roleId
+                ? [roleId]
+                : request.method === "PATCH" && Array.isArray(request.body?.roles)
+                    ? (guildRoles.get(guildId) ?? []).filter(id => !request.body.roles.includes(id))
+                    : [];
+            for (const id of removed) selfRemovedRoles.add(`${guildId}:${id}`);
+            return;
+        }
         if (request.method !== "DELETE") return;
         const match = /(?:^|\/api\/v\d+)\/(?:users\/@me\/(?:relationships|guilds)|channels)\/(\d+)(?:\?|$)/.exec(request.url);
         const id = match?.[1];
@@ -208,7 +248,26 @@ definePlugin({
         }, 10000));
     },
     gateway: {
-        READY: syncAndRunChecks,
+        READY(data: { user?: { id: string; }; guilds?: { id: string; }[]; merged_members?: { user_id: string; roles?: string[]; }[][]; }) {
+            data?.guilds?.forEach((guild, i) => {
+                const self = data.merged_members?.[i]?.find(m => m.user_id === data.user?.id);
+                if (self?.roles) guildRoles.set(guild.id, self.roles.map(String));
+            });
+            void syncAndRunChecks();
+        },
+        GUILD_MEMBER_UPDATE({ guild_id, user, roles }: { guild_id: string; user: { id: string; }; roles: string[]; }) {
+            if (user?.id !== me || !Array.isArray(roles)) return;
+            const previous = guildRoles.get(guild_id);
+            guildRoles.set(guild_id, roles.map(String));
+            save();
+            const name = lists.guilds[guild_id];
+            if (!settings.store.roles || !previous || name == null) return;
+            const removed = previous.filter(id => !roles.includes(id) && !selfRemovedRoles.delete(`${guild_id}:${id}`));
+            if (!removed.length) return;
+            const guildRolesList: { id: string; name: string; }[] = GuildStore.getGuild(guild_id)?.roles ?? [];
+            const names = removed.map(id => `"${guildRolesList.find(r => r.id === id)?.name ?? id}"`);
+            notify(`You lost the role(s) ${names.join(", ")} in ${name}`, undefined, guildIcons.get(guild_id));
+        },
         GUILD_CREATE(guild: { id: string; name?: string; icon?: string | null; properties?: { name: string; icon?: string | null; }; unavailable?: boolean; }) {
             const name = guild.properties?.name ?? guild.name;
             if (guild.unavailable || !name) return;
@@ -268,7 +327,7 @@ definePlugin({
             save();
             if (consumeSelfRemoved(id) || name == null) return;
             if ((type === 1 || wasFriend) && settings.store.friends) notify(`${name} removed you as a friend.`, id);
-            else if ((type === 3 || wasIncoming) && settings.store.friendRequestCancels) notify(`Friend request from ${name} has been revoked.`, id);
+            else if ((type === 3 || wasIncoming) && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`, id);
         },
     },
 });

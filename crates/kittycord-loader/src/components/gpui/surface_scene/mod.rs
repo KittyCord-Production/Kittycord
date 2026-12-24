@@ -5,6 +5,15 @@ mod raw_mask;
 mod retention;
 mod runtime;
 mod sprite;
+
+static REM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(super) unsafe fn css_zoom(window: usize) -> Option<f32> {
+    let entry = *REM.get()?;
+    // SAFETY: the locator checked the Window rem-size getter and draw holds the Window.
+    let rem = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> f32>(entry)(window) };
+    (rem.is_finite() && rem > 0.).then_some(rem / 16.)
+}
 pub(super) use runtime::{
     begin_frame, enter_paint, install_scaling, observe_style, remember_placement, scaling_ready, use_viewport,
     viewport_size, with_native_draw,
@@ -16,7 +25,10 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use super::{locate, surface_resolver::x64_function};
-use crate::utils::{arm64::Ins, image::Image};
+use crate::utils::{
+    arm64::Ins,
+    image::{Callees, Image},
+};
 
 struct Replay {
     entry: usize,
@@ -29,24 +41,54 @@ struct Replay {
 
 impl Replay {
     fn locate(image: &Image) -> Option<Self> {
-        // GPUI uses this location to check the cached paint-operation range.
-        let [(entry, end)] = locate::gpui_functions_at_column(image, "scene.rs", 54)[..] else {
-            return None;
-        };
-        let (operations, operation_size) = if image.arm64 {
-            arm64_operations(image, entry, end)?
-        } else {
-            x64_operations(image, entry)?
-        };
-        let ((next_scene, rendered_scene), window_reuse) = next_window_scene(image, entry)?;
-        Some(Self {
-            entry,
-            operations,
-            operation_size,
-            rendered_scene,
-            next_scene,
-            window_reuse,
-        })
+        let scenes = locate::gpui_functions_at_column(image, "scene.rs", 54);
+        let bounds = locate::gpui_functions_at_column(image, "window.rs", 56);
+        let mut found = None;
+        for (window_reuse, end) in locate::gpui_functions_at_column(image, "window.rs", 17) {
+            if bounds.binary_search(&(window_reuse, end)).is_err() {
+                continue;
+            }
+            let candidates = match scenes.as_slice() {
+                [] => image
+                    .callees(window_reuse, Callees::CALLS)
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                &[(entry, _)] => BTreeSet::from([entry]),
+                _ => return None,
+            };
+            for entry in candidates {
+                let offsets = if image.arm64 {
+                    arm64_window_scene(image, window_reuse, end, entry)
+                } else {
+                    x64_window_scene(image, window_reuse, entry)
+                };
+                let Some((next_scene, rendered_scene)) = offsets else {
+                    continue;
+                };
+                let layout = if scenes.is_empty() {
+                    compact_operations(image, entry)
+                } else if image.arm64 {
+                    arm64_operations(image, entry, scenes[0].1)
+                } else {
+                    x64_operations(image, entry)
+                };
+                let Some((operations, operation_size)) = layout else {
+                    continue;
+                };
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(Self {
+                    entry,
+                    operations,
+                    operation_size,
+                    rendered_scene,
+                    next_scene,
+                    window_reuse,
+                });
+            }
+        }
+        found
     }
 
     /// Reads the next frame's paint cursor. A nested Drawable can bracket its
@@ -71,24 +113,6 @@ impl Replay {
         let end = unsafe { self.paint_cursor(window)? };
         (start <= end).then_some(start..end)
     }
-}
-
-fn next_window_scene(image: &Image, replay: usize) -> Option<((usize, usize), usize)> {
-    // Window::reuse_paint checks the cached range before forwarding it to
-    // Scene::replay. Its previous and next Scene are distinct fields.
-    let bounds = locate::gpui_functions_at_column(image, "window.rs", 56);
-    let mut scenes = locate::gpui_functions_at_column(image, "window.rs", 17)
-        .into_iter()
-        .filter(|candidate| bounds.binary_search(candidate).is_ok())
-        .filter_map(|(start, end)| {
-            if image.arm64 {
-                arm64_window_scene(image, start, end, replay)
-            } else {
-                x64_window_scene(image, start, replay)
-            }
-            .map(|next| (next, start))
-        });
-    scenes.next().filter(|_| scenes.next().is_none())
 }
 
 fn x64_window_scene(image: &Image, start: usize, replay: usize) -> Option<(usize, usize)> {
@@ -135,17 +159,9 @@ fn x64_window_scene(image: &Image, start: usize, replay: usize) -> Option<(usize
 
 fn arm64_window_scene(image: &Image, start: usize, end: usize, replay: usize) -> Option<(usize, usize)> {
     let code = locate::decode_arm64(image, start, end.checked_sub(start)?).ok()?;
-    let mut scenes = code.windows(3).filter_map(|pair| match pair {
-        [
-            (
-                _,
-                Ins::Add {
-                    rd: 0,
-                    rn: source,
-                    imm: next,
-                    flags: false,
-                },
-            ),
+    let mut scenes = code.windows(3).enumerate().filter_map(|(index, pair)| {
+        let [
+            (_, add),
             (
                 _,
                 Ins::Add {
@@ -156,15 +172,140 @@ fn arm64_window_scene(image: &Image, start: usize, end: usize, replay: usize) ->
                 },
             ),
             (pc, Ins::Bl(target)),
-        ] if source == previous
-            && next > rendered
-            && locate::unwrap_arm64_call(image, *pc, *target) == Some(replay) =>
-        {
-            Some((usize::try_from(*next).ok()?, usize::try_from(*rendered).ok()?))
+        ] = *pair
+        else {
+            return None;
+        };
+        if locate::unwrap_arm64_call(image, pc, target) != Some(replay) {
+            return None;
         }
-        _ => None,
+        let next = match add {
+            Ins::Add {
+                rd: 0,
+                rn,
+                imm,
+                flags: false,
+            } if rn == previous => usize::try_from(imm).ok()?,
+            Ins::AddReg {
+                rd: 0,
+                rn,
+                rm,
+                sub: false,
+                flags: false,
+                extended: false,
+            } if rn == previous => code[..index].iter().rev().take(24).find_map(|&(_, ins)| match ins {
+                Ins::Mov { rd, imm } if rd == rm => usize::try_from(imm).ok(),
+                _ => None,
+            })?,
+            _ => return None,
+        };
+        let rendered = usize::try_from(rendered).ok()?;
+        (next > rendered).then_some((next, rendered))
     });
     scenes.next().filter(|_| scenes.next().is_none())
+}
+
+fn compact_operations(image: &Image, entry: usize) -> Option<(usize, usize)> {
+    let mut layouts = BTreeSet::new();
+    if image.arm64 {
+        let (_, end) = image.function_bounds(entry)?;
+        let body = locate::decode_arm64(image, entry, end - entry).ok()?;
+        for (i, tail) in body.windows(4).enumerate() {
+            let [
+                (
+                    _,
+                    Ins::Add {
+                        rd,
+                        rn,
+                        imm: 1,
+                        flags: false,
+                    },
+                ),
+                (
+                    _,
+                    Ins::Store {
+                        rt,
+                        rn: scene,
+                        offset: length,
+                        size: 8,
+                        simd: false,
+                        ..
+                    },
+                ),
+                (_, Ins::Add { imm: decrement, .. }),
+                (_, Ins::Add { imm: stride, .. }),
+            ] = *tail
+            else {
+                continue;
+            };
+            if rd != rn || rt != rd || stride < 16 || stride % 16 != 0 || decrement != -stride {
+                continue;
+            }
+            let prefix = &body[i.saturating_sub(32)..i];
+            let Some((at, data)) = prefix.iter().enumerate().rev().find_map(|(at, &(_, ins))| match ins {
+                Ins::Load {
+                    rt,
+                    rn,
+                    offset,
+                    size: 8,
+                    simd: false,
+                    ..
+                } if rn == scene && offset + 8 == length => Some((at, rt)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let stores: BTreeSet<_> = prefix[at + 1..]
+                .iter()
+                .filter_map(|&(_, ins)| match ins {
+                    Ins::Store {
+                        rn,
+                        offset,
+                        size: 16,
+                        simd: true,
+                        ..
+                    } if rn == data => Some(offset),
+                    _ => None,
+                })
+                .collect();
+            if stores.iter().copied().eq((0..stride).step_by(16)) {
+                layouts.insert((usize::try_from(length - 16).ok()?, stride as usize));
+            }
+        }
+    } else {
+        let body = x64_function(image, entry)?;
+        let ([out, _, size, ..], _) = locate::abi(image);
+        for window in body.windows(7) {
+            let [pointer, copy_size, _, call, increment, length, step] = window else {
+                continue;
+            };
+            if pointer.mnemonic() != Mnemonic::Add
+                || pointer.op0_register() != out
+                || pointer.op1_kind() != OpKind::Memory
+                || copy_size.mnemonic() != Mnemonic::Mov
+                || copy_size.op0_register().full_register() != size
+                || copy_size.op1_kind() != OpKind::Immediate32
+                || call.mnemonic() != Mnemonic::Call
+                || increment.mnemonic() != Mnemonic::Inc
+                || length.mnemonic() != Mnemonic::Mov
+                || length.op0_kind() != OpKind::Memory
+                || length.memory_base() != pointer.memory_base()
+                || length.memory_displacement64() != pointer.memory_displacement64().checked_add(8)?
+                || length.op1_register() != increment.op0_register()
+                || step.mnemonic() != Mnemonic::Add
+                || step.op1_kind() != OpKind::Immediate32to64
+                || step.immediate32to64() != -i64::from(copy_size.immediate32())
+            {
+                continue;
+            }
+            layouts.insert((
+                (pointer.memory_displacement64() as usize).checked_sub(8)?,
+                copy_size.immediate32() as usize,
+            ));
+        }
+    }
+    let layout = layouts.pop_first()?;
+    (layouts.is_empty() && layout.1 == 160).then_some(layout)
 }
 
 fn x64_operations(image: &Image, entry: usize) -> Option<(usize, usize)> {

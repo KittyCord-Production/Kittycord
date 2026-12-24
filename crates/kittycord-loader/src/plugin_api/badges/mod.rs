@@ -1,3 +1,43 @@
+// Phoenix passes indirect results in x8 on arm64. The badge detours take the output pointer first.
+macro_rules! sret_entry {
+    ($detour:ident) => {{
+        #[cfg(target_arch = "aarch64")]
+        #[unsafe(naked)]
+        extern "C-unwind" fn entry() {
+            core::arch::naked_asm!(
+                "mov x6, x5", "mov x5, x4", "mov x4, x3", "mov x3, x2",
+                "mov x2, x1", "mov x1, x0", "mov x0, x8", "b {detour}",
+                detour = sym $detour,
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        let entry = $detour;
+        entry as *const () as usize
+    }};
+}
+
+macro_rules! sret_target {
+    ($slot:ident) => {{
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[unsafe(naked)]
+            extern "C-unwind" fn call() {
+                core::arch::naked_asm!(
+                    "mov x8, x0", "mov x0, x1", "mov x1, x2", "mov x2, x3",
+                    "mov x3, x4", "mov x4, x5", "mov x5, x6",
+                    crate::utils::arm64::load_trampoline!("{slot}"),
+                    "br x16", slot = sym $slot,
+                );
+            }
+            call as *const () as usize
+        }
+        #[cfg(target_arch = "x86_64")]
+        $slot.load(Ordering::Acquire)
+    }};
+}
+
+pub mod directory;
+pub mod full_profile;
 pub mod plugin;
 pub mod recognition;
 pub mod row;
@@ -29,6 +69,8 @@ const FIELDS: &[&str] = &[
     "largeIconSrc",
     "obtainedAt",
     "rarity",
+    "style",
+    "contextMenu",
 ];
 
 #[cfg_attr(not(test), allow(dead_code))]

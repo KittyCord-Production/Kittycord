@@ -7,6 +7,7 @@ use crate::utils::{hook::Hook, image::Image};
 
 type Templates = [Option<Arc<Template>>; 2];
 
+static NODE_FIELDS: OnceLock<std::collections::BTreeMap<&'static str, usize>> = OnceLock::new();
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATOR: OnceLock<storage::HostAllocator> = OnceLock::new();
 static NATIVE: OnceLock<Native> = OnceLock::new();
@@ -171,8 +172,39 @@ unsafe fn restore(input: *mut u8) -> Option<(Templates, Marked)> {
     })
 }
 
-pub(in crate::components::gpui) fn install(image: &Image) -> Result<(), String> {
+pub(in crate::components::gpui) fn install(
+    image: &Image,
+    fields: &super::super::surface_style_layout::ComputedFields,
+) -> Result<(), String> {
     let conversion = GridConversion::locate(image)?;
+    let mut offsets = std::collections::BTreeMap::new();
+    use super::super::surface_style as style;
+    for name in style::SIZES
+        .iter()
+        .chain(&style::INSET)
+        .chain(&style::PADDING)
+        .chain(&style::MARGIN)
+        .chain(&style::GAPS)
+        .chain(&style::BORDERS)
+    {
+        let Some(source) = style::field(name, fields) else {
+            continue;
+        };
+        let Some(&offset) = conversion.copied.get(&source) else {
+            continue;
+        };
+        if (1..8).all(|i| conversion.copied.get(&(source + i)) == Some(&(offset + i))) {
+            offsets.insert(*name, offset);
+        }
+    }
+    for name in ["position", "display"] {
+        if let Some(source) = style::field(name, fields)
+            && let Some(&offset) = conversion.copied.get(&source)
+        {
+            offsets.insert(name, offset);
+        }
+    }
+    let _ = NODE_FIELDS.set(offsets);
     // SAFETY: the constructor allocates and frees these exact vector layouts.
     let allocator = unsafe {
         storage::HostAllocator {
@@ -207,6 +239,23 @@ pub(in crate::components::gpui) fn install(image: &Image) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(Default)]
+struct NodeFields(Vec<(*mut LengthBytes, LengthBytes)>, Vec<(*mut u8, u8)>);
+
+type LengthBytes = [std::mem::MaybeUninit<u8>; 8];
+
+impl Drop for NodeFields {
+    fn drop(&mut self) {
+        // SAFETY: the converter still borrows the caller's temporary layout input.
+        for (slot, value) in self.1.drain(..).rev() {
+            unsafe { slot.write(value) };
+        }
+        for (slot, value) in self.0.drain(..).rev() {
+            unsafe { slot.write_unaligned(value) };
+        }
+    }
+}
+
 unsafe fn convert_with<R>(out: *mut u8, input: *const u8, arguments: [f32; 2], original: impl FnOnce() -> R) -> R {
     let restored = unsafe { restore(input.cast_mut()) };
     let [rem_size, scale] = match NATIVE.get().map(|native| native.scale) {
@@ -216,7 +265,43 @@ unsafe fn convert_with<R>(out: *mut u8, input: *const u8, arguments: [f32; 2], o
         }
         _ => arguments,
     };
+    let mut saved = NodeFields::default();
+    if restored.is_none()
+        && super::super::surface_css::has_nodes()
+        && let Some(offsets) = NODE_FIELDS.get()
+        && let Some(identity) = LAYOUT.with_borrow(|scope| scope.as_ref().map(|layout| layout.identity))
+        && let Some(styles) = super::super::surface_css::child_style(identity, super::super::surface_css::Part::Node)
+    {
+        for (name, value) in styles {
+            let Some(&offset) = offsets.get(name.as_str()) else {
+                continue;
+            };
+            if matches!(name.as_str(), "position" | "display") {
+                if let super::super::surface_style::Value::Enum(byte) = value
+                    && (name == "position" || byte == 3)
+                {
+                    // SAFETY: the mapped enum byte belongs to the same temporary input as the lengths.
+                    unsafe {
+                        let slot = input.cast_mut().add(offset);
+                        saved.1.push((slot, slot.read()));
+                        slot.write(byte);
+                    }
+                }
+                continue;
+            }
+            let super::super::surface_style::Value::Scalar(tag, length) = value else {
+                continue;
+            };
+            // SAFETY: all eight bytes were traced from this length to the temporary converter input.
+            unsafe {
+                let slot = input.cast_mut().add(offset).cast::<LengthBytes>();
+                saved.0.push((slot, slot.read_unaligned()));
+                slot.cast::<[u32; 2]>().write_unaligned([tag, length.to_bits()]);
+            }
+        }
+    }
     let result = original();
+    drop(saved);
     let Some((templates, marked)) = restored else {
         return result;
     };

@@ -1,5 +1,12 @@
+#[cfg(feature = "quickjs")]
 mod engine;
+#[cfg(not(feature = "quickjs"))]
+#[path = "stardust.rs"]
+mod engine;
+#[cfg(feature = "quickjs")]
 mod prelude_bytecode;
+#[cfg(not(feature = "quickjs"))]
+pub(crate) use engine::fetch_public;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-pub(crate) use engine::{b64_decode, b64_encode, fits_pending};
+pub(crate) use engine::fits_pending;
 
 use crate::api::gateway::Verdict;
 use crate::api::settings_model;
@@ -30,6 +37,30 @@ include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
 const BEFORE_LIMIT: Duration = Duration::from_millis(100);
 const READY_BEFORE_LIMIT: Duration = Duration::from_millis(1500);
 
+pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() / 4) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
 fn before_limit(event: &str) -> Duration {
     match event {
         "READY" | "READY_SUPPLEMENTAL" => READY_BEFORE_LIMIT,
@@ -43,6 +74,8 @@ pub enum Task {
         owner: &'static plugins::Plugin,
         label: &'static str,
     },
+    #[cfg(windows)]
+    ToolboxRefresh,
     Before {
         event: String,
         data: String,
@@ -101,6 +134,14 @@ pub enum Task {
         related: Option<crate::plugin_api::surface_classes::FocusTarget>,
     },
     Setting(String),
+    #[cfg(feature = "quickjs")]
+    Image {
+        plugin: String,
+        id: u32,
+        result: Result<crate::plugin_api::images::Output, String>,
+        slot: crate::plugin_api::images::Slot,
+    },
+    #[cfg(feature = "quickjs")]
     Settled {
         plugin: String,
         id: u32,
@@ -214,6 +255,11 @@ pub(crate) fn toolbox_click(owner: &'static plugins::Plugin, label: &'static str
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn refresh_toolbox() {
+    send(Task::ToolboxRefresh);
+}
+
 #[cfg(any(
     all(any(windows, target_os = "linux"), target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
@@ -294,6 +340,20 @@ pub(crate) fn surface_focus(
             related,
         });
     }
+}
+
+fn update_message(channel_id: &str, message_id: &str, patch: Value) -> bool {
+    if !crate::api::state::patch_message(channel_id, message_id, &patch) {
+        return false;
+    }
+    if let Value::Object(mut fields) = patch
+        && !fields.is_empty()
+    {
+        fields.insert("id".to_owned(), Value::from(message_id));
+        fields.insert("channel_id".to_owned(), Value::from(channel_id));
+        send_after("MESSAGE_UPDATE", &Value::Object(fields).to_string());
+    }
+    true
 }
 
 fn send_priority(task: Task) -> bool {
@@ -434,7 +494,7 @@ fn ask_settings(plugin: &str, check: Option<(String, String)>) -> Option<String>
     answer.recv_timeout(BEFORE_LIMIT).ok()?
 }
 
-// { key: { hidden, disabled, placeholder, multiline } } for a plugin with a setting that has one of those or a check.
+// { key: { hidden, disabled, placeholder, multiline, password } } for a plugin with a setting that has one of those or a check.
 pub fn setting_states(plugin: &str) -> Value {
     ask_settings(plugin, None)
         .and_then(|json| serde_json::from_str(&json).ok())
@@ -817,22 +877,33 @@ pub fn start() {
             let list = sources();
             let has_userplugins = list.iter().any(|s| s.userplugin && !s.patches.is_empty());
             let host = has_userplugins.then(Image::host).flatten();
+            #[cfg(feature = "quickjs")]
             let cache_path = meta_cache_path();
+            #[cfg(feature = "quickjs")]
             let mut meta_cache = load_meta_cache(&cache_path);
+            #[cfg(feature = "quickjs")]
             let mut cache_dirty = prune_meta_cache(&mut meta_cache, &list);
-            for source in list {
+            let apply_patches = |source: &Source| {
                 if let (true, Some(host)) = (source.userplugin, &host)
                     && let Some(status) = declared::load(host, &source.name, &source.patches, source.enabled())
                 {
                     log(&status);
                 }
+            };
+            #[cfg(not(feature = "quickjs"))]
+            engine.load_all(list, apply_patches);
+            #[cfg(feature = "quickjs")]
+            for source in list {
+                apply_patches(&source);
                 engine.load_with_cache(source, &mut meta_cache, &mut cache_dirty);
             }
             crate::import_previous::finish_pending();
             drop(host);
+            #[cfg(feature = "quickjs")]
             if cache_dirty {
                 save_meta_cache(&cache_path, &meta_cache);
             }
+            #[cfg(feature = "quickjs")]
             engine.trim_memory();
             log(&format!(
                 "plugins: {} loaded ({} active)",
@@ -849,7 +920,7 @@ pub fn start() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "quickjs"))]
 mod simulator;
-#[cfg(test)]
+#[cfg(all(test, feature = "quickjs"))]
 mod tests;

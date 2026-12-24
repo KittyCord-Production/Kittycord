@@ -64,8 +64,8 @@ async function openStreamPreview(userId: string): Promise<void> {
         const previewUrl = res.body?.url;
         if (!previewUrl) return;
         openModal({
-            size: "lg",
-            body: { type: "image", src: previewUrl, size: 640, radius: 0 },
+            size: "xl",
+            body: { type: "image", src: previewUrl, width: 720, height: 405 },
         });
     } catch { }
 }

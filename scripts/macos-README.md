@@ -17,6 +17,12 @@ Discord Phoenix somewhere else:
 ./kittycord-inject "/path/to/Discord Phoenix.app"
 ```
 
+Your own name and icon:
+
+```sh
+./kittycord-inject --name "My Chat" --icon /path/to/icon.png
+```
+
 Closing Terminal closes Discord. After the first run you can also open Kittycord Phoenix from `~/Applications` instead.
 
 macOS may ask again for keychain, camera or microphone access for the copy. Allow it.

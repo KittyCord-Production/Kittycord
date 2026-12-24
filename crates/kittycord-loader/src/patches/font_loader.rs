@@ -1,16 +1,20 @@
+use cssparser::{
+    AtRuleParser, Delimiter, ParseError, Parser, ParserInput, ParserState, QualifiedRuleParser, StyleSheetParser,
+};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::c_void;
+use std::io::Read;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, Register};
-
 use super::locate::{functions_referencing, unique_caller_of};
 use crate::api::{settings_model, styles};
-use crate::components::gpui;
+use crate::utils::flow::{self, Test, Value};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{Image, Slots};
 use crate::utils::intern::{Interner, PoolFull};
+use crate::utils::ops::{Op, Target};
 
 const MOST_FONT_FAMILIES: usize = 32;
 const MOST_FONT_FAMILY_BYTES: usize = 128;
@@ -18,6 +22,7 @@ const MOST_FONT_FAMILY_BYTES: usize = 128;
 static RESOLVE_FONT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_FAMILY: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static FONT_LOADER_HEADING_FAMILY: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
 static FONT_LOADER_CODE_FAMILY: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
 static FAMILY_NAMES: Interner = Interner::new(
     "font families",
@@ -51,6 +56,22 @@ pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
         .min_by_key(|&(sz, _)| sz)
         .map(|(_, f)| f)
         .ok_or_else(|| "gpui::text_system missing bounds".to_owned())?;
+    if image.arm64 {
+        let mut seen = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        for caller in image
+            .call_refs(slow)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+        {
+            if !seen.insert(caller) {
+                repeated.insert(caller);
+            }
+        }
+        if let [caller] = repeated.into_iter().collect::<Vec<_>>()[..] {
+            return Ok(caller);
+        }
+    }
     match unique_caller_of(image, slow, "TextSystem::resolve_font") {
         Err(_)
             if ts_fns.iter().filter(|&&f| f != slow).any(|&f| {
@@ -60,6 +81,28 @@ pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
             }) =>
         {
             Ok(slow)
+        }
+        // `font_id` calls it too, but has it write the Result straight to its own caller.
+        Err(error) => {
+            let resolvers: BTreeSet<usize> = image
+                .call_refs(slow)
+                .into_iter()
+                .filter_map(|site| image.function_start(site))
+                .filter(|&f| {
+                    image.function_bounds(f).is_some_and(|(start, end)| {
+                        flow::walk(image, start, end, |insn, state| match insn.op {
+                            Op::Call(Target::Direct(at)) if at == slow => {
+                                ControlFlow::Break(matches!(state.argument(0), Value::Stack(_)))
+                            }
+                            _ => ControlFlow::Continue(()),
+                        }) == Some(true)
+                    })
+                })
+                .collect();
+            match resolvers.into_iter().collect::<Vec<_>>()[..] {
+                [only] => Ok(only),
+                _ => Err(error),
+            }
         }
         found => found,
     }
@@ -88,47 +131,35 @@ pub fn locate_font_registration(image: &Image) -> Result<FontRegistration, Strin
     let (&[register], Some(&message)) = (&functions[..], sites.iter().min()) else {
         return Err(format!("font registration not unique ({} matches)", functions.len()));
     };
-    let code = image
-        .read(register, message - register)
-        .ok_or("font registration outside image")?;
-    let code: Vec<Instruction> = Decoder::with_ip(64, code, register as u64, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
-    let checked: Vec<(usize, usize)> = code
-        .windows(4)
-        .enumerate()
-        .filter_map(|(at, next)| {
-            let target = gpui::call_target(image, &next[0])?;
-            let tests = |ins: &Instruction, register: Register| {
-                ins.mnemonic() == Mnemonic::Test && ins.op0_register() == register && ins.op1_register() == register
+    let mut call = None;
+    let mut checked = Vec::new();
+    flow::walk::<()>(image, register, message, |insn, state| {
+        if let Op::Call(target) = insn.op {
+            let target = match target {
+                Target::Direct(at) => Some(at),
+                Target::Slot(slot) => image.slot(slot, Slots::InCode),
+                Target::Register(_) | Target::Memory(_) => None,
             };
-            let after: Vec<&Instruction> = next[1..].iter().filter(|ins| ins.mnemonic() != Mnemonic::Nop).collect();
-            let first = *after.first()?;
-            let kept = (first.mnemonic() == Mnemonic::Mov && first.op1_register() == Register::RAX)
-                .then(|| first.op0_register());
-            let tested = tests(first, Register::RAX)
-                || kept.is_some_and(|kept| {
-                    after
-                        .get(1)
-                        .is_some_and(|ins| tests(ins, kept) || tests(ins, Register::RAX))
-                });
-            tested.then_some((at, target))
-        })
-        .collect();
-    let [.., (alloc_at, alloc), (_, add_fonts)] = checked[..] else {
+            let sized = state.argument(0) == Value::Constant(0x18) && state.argument(1) == Value::Constant(8);
+            call = target.map(|target| (insn.at, target, sized));
+        } else if let Some(Test {
+            lhs: Value::Returned(Some(callee)),
+            rhs: Value::Constant(0),
+            and: false,
+            size: 8,
+            ..
+        }) = state.test(insn)
+            && let Some(found) = call.take_if(|&mut (_, target, _)| target == callee)
+        {
+            checked.push(found);
+        }
+        ControlFlow::Continue(())
+    });
+    let [.., (alloc_at, alloc, sized), (_, add_fonts, _)] = checked[..] else {
         return Err("TextSystem::add_fonts call not found".to_owned());
     };
-    let args = match crate::utils::arguments::abi(image) {
-        Ok(crate::utils::arguments::Abi::Win64) => [Register::ECX, Register::EDX],
-        _ => [Register::EDI, Register::ESI],
-    };
-    let sets = |value: u64, register: Register| {
-        code[alloc_at.saturating_sub(2)..alloc_at].iter().any(|ins| {
-            ins.code() == Code::Mov_r32_imm32 && ins.op0_register() == register && u64::from(ins.immediate32()) == value
-        })
-    };
-    if !sets(0x18, args[0]) || !sets(8, args[1]) {
-        return Err(format!("font list allocation at {:#x} changed", code[alloc_at].ip()));
+    if !sized {
+        return Err(format!("font list allocation at {alloc_at:#x} changed"));
     }
     Ok(FontRegistration { add_fonts, alloc })
 }
@@ -313,9 +344,188 @@ fn ensure_google_font_registered(family: String) {
     });
 }
 
+enum Source {
+    Local(String),
+    File(String),
+}
+
+struct FontFaces;
+
+impl<'i> QualifiedRuleParser<'i> for FontFaces {
+    type Prelude = ();
+    type QualifiedRule = (String, Source);
+    type Error = ();
+}
+
+impl<'i> AtRuleParser<'i> for FontFaces {
+    type Prelude = ();
+    type AtRule = (String, Source);
+    type Error = ();
+
+    fn parse_prelude<'t>(
+        &mut self,
+        name: cssparser::CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<(), ParseError<'i, ()>> {
+        if !name.eq_ignore_ascii_case("font-face") {
+            return Err(input.new_custom_error(()));
+        }
+        input.expect_exhausted()?;
+        Ok(())
+    }
+
+    fn parse_block<'t>(
+        &mut self,
+        _: (),
+        _: &ParserState,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::AtRule, ParseError<'i, ()>> {
+        let mut family = None;
+        let mut src = None;
+        while !input.is_exhausted() {
+            let name = input.expect_ident_cloned()?;
+            input.expect_colon()?;
+            input.parse_until_before(Delimiter::Semicolon, |value| {
+                if name.eq_ignore_ascii_case("font-family") {
+                    family = Some(value.expect_ident_or_string()?.to_string());
+                } else if name.eq_ignore_ascii_case("src") {
+                    src = Some(if let Ok(url) = value.try_parse(|p| p.expect_url()) {
+                        Source::File(url.to_string())
+                    } else {
+                        value.expect_function_matching("local")?;
+                        Source::Local(value.parse_nested_block(|p| Ok(p.expect_ident_or_string()?.to_string()))?)
+                    });
+                } else {
+                    while value.next().is_ok() {}
+                }
+                Ok(())
+            })?;
+            if !input.is_exhausted() {
+                input.expect_semicolon()?;
+            }
+        }
+        family.zip(src).ok_or_else(|| input.new_custom_error(()))
+    }
+}
+
+fn theme_font_file(root: &std::path::Path, file: &str, family: &str) -> Option<String> {
+    use std::path::{Component, Path};
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    static LOADED: Mutex<Vec<(std::path::PathBuf, String)>> = Mutex::new(Vec::new());
+    let relative = Path::new(file);
+    if file.contains(':')
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let path = root.join(relative).canonicalize().ok()?;
+    if !path.starts_with(root)
+        || !matches!(
+            path.extension()?.to_str()?.to_ascii_lowercase().as_str(),
+            "ttf" | "otf" | "ttc"
+        )
+    {
+        return None;
+    }
+    let alias = family.eq_ignore_ascii_case("gg sans")
+        || family.eq_ignore_ascii_case("gg sans mono")
+        || family.starts_with("ABC Ginto");
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, actual)) = loaded.iter().find(|(known, _)| *known == path) {
+        return (alias || actual.eq_ignore_ascii_case(family)).then(|| actual.clone());
+    }
+    if loaded.len() >= MOST_FONT_FAMILIES {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    use read_fonts::{FileRef, TableProvider, types::NameId};
+    let mut names = BTreeSet::new();
+    for (index, font) in FileRef::new(&bytes).ok()?.fonts().enumerate() {
+        if index >= 32 {
+            return None;
+        }
+        let table = font.ok()?.name().ok()?;
+        let record = table
+            .name_record()
+            .iter()
+            .find(|record| record.name_id() == NameId::FAMILY_NAME && record.is_unicode())?;
+        let name = record.string(table.string_data()).ok()?.to_string();
+        if name.is_empty() || name.len() > MOST_FONT_FAMILY_BYTES {
+            return None;
+        }
+        names.insert(name);
+    }
+    let actual = names
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(family))
+        .cloned()
+        .or_else(|| {
+            if alias && names.len() == 1 {
+                names.pop_first()
+            } else {
+                None
+            }
+        })?;
+    #[cfg(target_os = "macos")]
+    if !coretext_fonts::register_font_file(&path) {
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if FONT_ADD_FONTS.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        FONT_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+        FONT_PENDING_READY.store(true, Ordering::Release);
+    }
+    loaded.push((path, actual.clone()));
+    Some(actual)
+}
+
 // The FontLoader plugin is the user's own choice, so it wins over a theme's fonts.
 fn sync_font_loader_state() {
-    let theme = styles::active_palette_for_mode(styles::host_light_mode());
+    let light = styles::host_light_mode();
+    let css = styles::active_css(light);
+    let mut theme = styles::palette_from_vars(styles::parse_css_variables_for_mode(&css, light));
+    let mut input = ParserInput::new(&css);
+    let mut parser = Parser::new(&mut input);
+    let mut local = HashSet::new();
+    let mut heading = None;
+    for (name, source) in StyleSheetParser::new(&mut parser, &mut FontFaces)
+        .filter_map(Result::ok)
+        .take(MOST_FONT_FAMILIES)
+    {
+        let family = match source {
+            Source::Local(name) => name,
+            Source::File(file) => {
+                let Some(actual) = theme_font_file(&styles::themes_dir_path(), &file, &name) else {
+                    crate::log(&format!("font_loader: could not load theme font {name}"));
+                    continue;
+                };
+                actual
+            }
+        };
+        local.insert(family.clone());
+        if name.eq_ignore_ascii_case("gg sans") {
+            theme.font_ui = Some(family);
+        } else if name.eq_ignore_ascii_case("gg sans mono") {
+            theme.font_code = Some(family);
+        } else if name.starts_with("ABC Ginto") {
+            heading = Some(family);
+        }
+    }
     let plugin = settings_model::get_or("plugins.FontLoader.enabled", false)
         .then(|| settings_model::value("plugins.FontLoader.selectedFont"))
         .flatten()
@@ -323,14 +533,26 @@ fn sync_font_loader_state() {
         .filter(|family| !family.is_empty());
     let on_code = settings_model::get_or("plugins.FontLoader.applyOnCodeBlocks", false);
     let code = plugin.clone().filter(|_| on_code).or(theme.font_code);
-    let slots = [&FONT_LOADER_FAMILY, &FONT_LOADER_CODE_FAMILY];
+    let slots = [
+        &FONT_LOADER_FAMILY,
+        &FONT_LOADER_CODE_FAMILY,
+        &FONT_LOADER_HEADING_FAMILY,
+    ];
     let before = slots.map(|slot| slot.load(Ordering::Acquire));
     for (slot, family) in [
+        (
+            &FONT_LOADER_HEADING_FAMILY,
+            heading.map(|name| plugin.clone().unwrap_or(name)),
+        ),
         (&FONT_LOADER_FAMILY, plugin.or(theme.font_ui)),
         (&FONT_LOADER_CODE_FAMILY, code),
     ] {
         match family {
-            Some(family) if publish_font_family(slot, &family).is_ok() => ensure_google_font_registered(family),
+            Some(family) if publish_font_family(slot, &family).is_ok() => {
+                if !local.contains(&family) {
+                    ensure_google_font_registered(family);
+                }
+            }
             _ => slot.store(std::ptr::null_mut(), Ordering::Release),
         }
     }
@@ -423,7 +645,12 @@ extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 
             }
         }
     }
-    let overridden = [&FONT_LOADER_FAMILY, &FONT_LOADER_CODE_FAMILY]
+    let overridden = !crate::components::theme_engine::stock_overlay()
+        && [
+            &FONT_LOADER_FAMILY,
+            &FONT_LOADER_CODE_FAMILY,
+            &FONT_LOADER_HEADING_FAMILY,
+        ]
         .iter()
         .any(|slot| !slot.load(Ordering::Acquire).is_null());
     if overridden && !font.is_null() {
@@ -433,6 +660,8 @@ extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 
         let slot = read_gpui_shared_str(&family_bytes).and_then(|fam| {
             if fam.eq_ignore_ascii_case("gg sans") {
                 Some(&FONT_LOADER_FAMILY)
+            } else if fam.starts_with("ABC Ginto") {
+                Some(&FONT_LOADER_HEADING_FAMILY)
             } else if fam.eq_ignore_ascii_case("gg sans mono") || fam.eq_ignore_ascii_case("monospace") {
                 Some(&FONT_LOADER_CODE_FAMILY)
             } else {
@@ -518,6 +747,34 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_faces_read_local_and_file_sources_without_following_imports() {
+        let mut input = ParserInput::new(
+            r#"@import "other.css";
+            @font-face { font-family: 'gg sans'; src: local("Example Font"); font-weight: 600 }
+            @font-face { font-family: Example; src: url("fonts/example.ttf") }
+            #x { font-family: Another }
+        "#,
+        );
+        let mut parser = Parser::new(&mut input);
+        let faces: Vec<_> = StyleSheetParser::new(&mut parser, &mut FontFaces)
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(faces.len(), 2);
+        assert!(matches!(&faces[0], (name, Source::Local(source)) if name == "gg sans" && source == "Example Font"));
+        assert!(
+            matches!(&faces[1], (name, Source::File(source)) if name == "Example" && source == "fonts/example.ttf")
+        );
+        for file in [
+            "../font.ttf",
+            "https://example.com/font.ttf",
+            "/font.ttf",
+            "C:/font.ttf",
+        ] {
+            assert!(theme_font_file(std::path::Path::new("."), file, "gg sans").is_none());
+        }
+    }
 
     #[test]
     fn changing_the_font_reuses_one_cell_per_family_up_to_the_cap() {

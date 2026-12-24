@@ -178,34 +178,16 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" |
             ? (data.message_snapshots?.[0]?.message?.content ?? data.content)
             : undefined;
         const typeLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
-        const jsonLines = formatted.split("\n").slice(0, 300).map(line => ({
-            type: "text" as const,
-            text: line || " ",
-            size: 12,
-            color: "text",
-        }));
 
         const children: Equicord.UiNode[] = [];
         if (typeof rawContent === "string" && rawContent) {
             children.push(
                 { type: "text", text: "Message Content", size: 12, weight: 600, color: "muted" },
-                {
-                    type: "card",
-                    padding: 10,
-                    gap: 4,
-                    children: [{ type: "text", text: rawContent, size: 13, color: "text" }],
-                },
+                { type: "code", text: rawContent },
                 { type: "text", text: `${typeLabel} Data`, size: 12, weight: 600, color: "muted" },
             );
         }
-        children.push({
-            type: "scroll",
-            id: "viewraw-json",
-            height: typeof rawContent === "string" && rawContent ? 300 : 400,
-            gap: 2,
-            padding: 10,
-            children: jsonLines,
-        });
+        children.push({ type: "code", text: formatted, language: "json" });
 
         const footer: Equicord.CustomModalFooterButton[] = [{
             id: "viewraw-copy-json",
@@ -225,7 +207,7 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" |
         openModal({
             title: `Raw ${typeLabel} Data`,
             size: "xl",
-            body: { type: "stack", gap: 8, children },
+            body: { type: "scroll", id: "viewraw-body", maxHeight: 520, gap: 8, children },
             footer,
             onAction(action) {
                 if (action === "copy-content" && typeof rawContent === "string") {

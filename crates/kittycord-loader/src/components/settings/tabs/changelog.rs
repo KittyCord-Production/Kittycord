@@ -191,7 +191,7 @@ fn compare(from: &str, to: &str, done: impl FnOnce(Result<Value, String>) + Send
             "Cache-Control": "no-cache",
         },
     });
-    rest::external(&request, |result| {
+    rest::public_get(request, |result| {
         done(match result {
             Ok(response) if response.status == 200 => {
                 let json: Value = serde_json::from_str(&response.text).unwrap_or_default();

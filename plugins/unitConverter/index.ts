@@ -1,14 +1,10 @@
 import { addMessageAccessoryButton } from "@api/MessageAccessories";
-import { addMessagePopoverButton, updateMessagePopoverButton } from "@api/MessagePopover";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
-import { getContextMessage } from "../viewRaw/messageContext";
 
-const POPOVER_ID = "unit-converter";
 const MAX_ACCESSORIES = 100;
 const accessoryDisposers = new Map<string, () => void>();
-let running = false;
 
 const settings = definePluginSettings({
     myUnits: {
@@ -18,9 +14,6 @@ const settings = definePluginSettings({
             { default: true, label: "Imperial", value: "imperial" },
             { label: "Metric", value: "metric" },
         ],
-        onChange(value) {
-            updateMessagePopoverButton(POPOVER_ID, { myUnits: value });
-        },
     },
 });
 
@@ -29,121 +22,142 @@ interface ConversionRule {
     convert: (...groups: string[]) => string;
 }
 
-const fmt = (n: number) => Number(n.toFixed(2)).toString();
-
-// Matches metric units -> converts to imperial
-const METRIC_TO_IMPERIAL: ConversionRule[] = [
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(km\/h|kmph|kph|kilometers?\/h)\b/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 0.621371)} mph`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*°?c(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 9 / 5 + 32)} °F`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:km|kms|kilometers?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 0.621371)} mi`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:cm|centimeters?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) / 2.54)} in`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:m|meters?)(?!\w|\/)/gi,
-        convert: (_, v) => {
-            const totalFeet = parseFloat(v) * 3.28084;
-            const wholeFeet = Math.trunc(totalFeet);
-            const remInches = Math.abs(totalFeet - wholeFeet) * 12;
-            if (remInches < 0.01) return `${wholeFeet} ft`;
-            return `${fmt(totalFeet)} ft (${wholeFeet}'${fmt(remInches)}")`;
+const regexes: Record<"imperial" | "metric", Record<string, ConversionRule>> = {
+    imperial: {
+        farenheight: {
+            regex: /(-?\d+(?:\.\d+)?)°?(f)(?!\w)/ig,
+            convert(...groups) {
+                const c = ((parseFloat(groups[1]) - 32) * (5 / 9)).toFixed(2);
+                return `${c}°C`;
+            },
+        },
+        feetInchesMark: {
+            regex: /(\d+)(') ?(\d+(?:\.\d+)?)("|'')?/g,
+            convert(...groups) {
+                let ftin = parseFloat(groups[1]) / 3.281;
+                ftin += parseFloat(groups[3]) / 39.37;
+                return `${ftin.toFixed(2)}m`;
+            },
+        },
+        feetWord: {
+            regex: /(\d+(?:\.\d+)?) *(f(ee)?t)(?! *\d)/ig,
+            convert(...groups) {
+                const ft = (parseFloat(groups[1]) / 3.281).toFixed(2);
+                return `${ft}m`;
+            },
+        },
+        inchesWord: {
+            regex: /(?<!\d+ *(?:f(?:ee|oo)?t) *)(\d+(?:\.\d+)?) *(in(?:ches?)?)/ig,
+            convert(...groups) {
+                const inches = (parseFloat(groups[1]) / 2.54).toFixed(2);
+                return `${inches}cm`;
+            },
+        },
+        feetInchesWord: {
+            regex: /(\d+) *(f(?:ee|oo)?t) *(\d+(?:\.\d+)?) *(in(?:ches?)?)/ig,
+            convert(...groups) {
+                let ftin = parseFloat(groups[1]) / 3.281;
+                ftin += parseFloat(groups[3]) / 39.37;
+                return `${ftin.toFixed(2)}m`;
+            },
+        },
+        poundWord: {
+            regex: /(\d+(?:\.\d+)?) *(lbs?|pounds?)(?! ?\d)/ig,
+            convert(...groups) {
+                const lbs = (parseFloat(groups[1]) / 2.205).toFixed(2);
+                return `${lbs}kg`;
+            },
+        },
+        poundOunceWord: {
+            regex: /(\d+(?:\.\d+)?) *(lbs?|pounds?) *(\d+(?:\.\d+)?) *(ozs?|ounces?)/ig,
+            convert(...groups) {
+                let lbs = (parseInt(groups[1]) / 2.205);
+                lbs += (parseFloat(groups[2]) / 35.274);
+                return `${lbs.toFixed(2)}kg`;
+            },
+        },
+        ounceWord: {
+            regex: /(\d+(?:\.\d+)?) ?(ounces?|oz)/gi,
+            convert(...groups) {
+                const ozs = (parseFloat(groups[1]) * 28.35).toFixed(2);
+                return `${ozs}g`;
+            },
+        },
+        milesPerHour: {
+            regex: /(\d+(?:\.\d+)?) ?(m(?:p|\/)h)/gi,
+            convert(...groups) {
+                const mph = (parseFloat(groups[1]) * 1.609).toFixed(2);
+                return `${mph}km/h`;
+            },
         },
     },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:kg|kilo(?:gram)?s?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 2.20462)} lb`,
+    metric: {
+        celcius: {
+            regex: /(-?\d+(?:\.\d+)?)\s?°?c(?!\w)/ig,
+            convert(...groups) {
+                const f = ((parseFloat(groups[1]) * (9 / 5)) + 32).toFixed(2);
+                return `${f}°F`;
+            },
+        },
+        centimeters: {
+            regex: /(\d+(?:\.\d+)?) ?(cm|centimeters?)(?!\w)/gi,
+            convert(...groups) {
+                const cm = (parseFloat(groups[1]) / 2.54).toFixed(2);
+                return `${cm}in`;
+            },
+        },
+        meters: {
+            regex: /(\d+(?:\.\d+)?) ?(m|meters?)(?!\w)/gi,
+            convert(...groups) {
+                const totalFeet = parseFloat(groups[1]) * 3.28084;
+                const feet = Math.floor(totalFeet);
+                const inches = parseFloat(((totalFeet - feet) * 12).toFixed(2));
+                if (inches >= 12) return `${feet + 1}ft`;
+                if (inches === 0) return `${feet}ft`;
+                return `${feet}ft${inches.toFixed(2)}in`;
+            },
+        },
+        kilometers: {
+            regex: /(\d+(?:\.\d+)?) ?(km|kilometers?|kms?)(?!\w)/gi,
+            convert(...groups) {
+                const m = (parseFloat(groups[1]) / 1.609).toFixed(2);
+                return `${m}mi`;
+            },
+        },
+        grams: {
+            regex: /(\d+(?:\.\d+)?) ?(grams?|g)/gi,
+            convert(...groups) {
+                const g = (parseFloat(groups[1]) / 28.35).toFixed(2);
+                return `${g}oz(s)`;
+            },
+        },
+        kilograms: {
+            regex: /(\d+(?:\.\d+)?) ?(kg|kilo(?:gram)?s?)/gi,
+            convert(...groups) {
+                const kg = (parseFloat(groups[1]) * 2.205).toFixed(2);
+                return `${kg}lb(s)`;
+            },
+        },
+        kilometersPerHour: {
+            regex: /(\d+(?:\.\d+)?) ?(km\/h|kmph|kph|kilometers?\/?h)/gi,
+            convert(...groups) {
+                const kph = (parseFloat(groups[1]) / 1.609).toFixed(2);
+                return `${kph}mph`;
+            },
+        },
     },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:grams?|g)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 0.035274)} oz`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:liters?|litres?|l)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 0.264172)} gal`,
-    },
-];
+};
 
-// Matches imperial units -> converts to metric
-const IMPERIAL_TO_METRIC: ConversionRule[] = [
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:mph|m\/h)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 1.60934)} km/h`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*°?f(?!\w)/gi,
-        convert: (_, v) => `${fmt((parseFloat(v) - 32) * 5 / 9)} °C`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(\d+)'\s*(\d+(?:\.\d+)?)(?:"|'')?/g,
-        convert: (_, ft, inch) => `${fmt(parseFloat(ft) * 0.3048 + parseFloat(inch) * 0.0254)} m`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(\d+)\s*(?:f(?:ee|oo)?t)\s*(\d+(?:\.\d+)?)\s*(?:in(?:ches?)?)(?!\w)/gi,
-        convert: (_, ft, inch) => `${fmt(parseFloat(ft) * 0.3048 + parseFloat(inch) * 0.0254)} m`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)\s*(\d+(?:\.\d+)?)\s*(?:ozs?|ounces?)(?!\w)/gi,
-        convert: (_, lb, oz) => `${fmt(parseFloat(lb) * 0.453592 + parseFloat(oz) * 0.0283495)} kg`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:mi|miles?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 1.60934)} km`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:f(?:ee|oo)?t)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 0.3048)} m`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:in(?:ches?)?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 2.54)} cm`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 0.453592)} kg`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:ozs?|ounces?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 28.3495)} g`,
-    },
-    {
-        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:gal|gallons?)(?!\w)/gi,
-        convert: (_, v) => `${fmt(parseFloat(v) * 3.78541)} L`,
-    },
-];
-
-function convertText(text: string, overrideTarget?: "imperial" | "metric"): string[] {
-    const target = overrideTarget ?? (settings.store.myUnits === "metric" ? "metric" : "imperial");
-    const rules = target === "imperial" ? METRIC_TO_IMPERIAL : IMPERIAL_TO_METRIC;
-    const occupied: Array<[number, number]> = [];
-    const hits: Array<{ index: number; entry: string; }> = [];
-
-    for (const rule of rules) {
-        const re = new RegExp(rule.regex.source, rule.regex.flags);
-        for (const match of text.matchAll(re)) {
-            const start = match.index ?? 0;
-            const end = start + match[0].length;
-            if (occupied.some(([s, e]) => start < e && end > s)) continue;
-            occupied.push([start, end]);
-            const converted = rule.convert(...match);
-            hits.push({ index: start, entry: `${match[0].trim()} = ${converted}` });
-        }
+function convert(message: string): string {
+    const rules = settings.store.myUnits === "imperial" ? regexes.metric : regexes.imperial;
+    let newMessage = message;
+    for (const unit in rules) {
+        newMessage = newMessage.replaceAll(rules[unit].regex, rules[unit].convert);
     }
-
-    hits.sort((a, b) => a.index - b.index);
-    return hits.map(h => h.entry);
+    return newMessage;
 }
 
-function attachConversionAccessory(messageId: string, targetUsed: string, inline: string): void {
+function attachConversionAccessory(messageId: string, conversion: string): void {
     const existing = accessoryDisposers.get(messageId);
     if (existing) {
         existing();
@@ -160,10 +174,18 @@ function attachConversionAccessory(messageId: string, targetUsed: string, inline
         `unit-converter-${messageId}`,
         {
             icon: "icons/ArrowsLeftRight.svg",
-            label: `Converted (→ ${targetUsed})`,
-            text: inline,
-            tooltip: "Click to dismiss conversion",
-            onClick() {
+            node: {
+                type: "row",
+                gap: 4,
+                align: "center",
+                children: [
+                    { type: "icon", icon: "icons/ArrowsLeftRight.svg", size: 16 },
+                    { type: "text", text: `${conversion} - ` },
+                    { type: "button", id: "unit-converter-dismiss", label: "Dismiss", variant: "secondary", size: "small", action: "dismiss" },
+                ],
+            },
+            onClick(event) {
+                if (event.action !== "dismiss") return;
                 dispose();
                 accessoryDisposers.delete(messageId);
             },
@@ -173,8 +195,6 @@ function attachConversionAccessory(messageId: string, targetUsed: string, inline
     accessoryDisposers.set(messageId, dispose);
 }
 
-let removePopover: (() => void) | null = null;
-
 definePlugin({
     name: "UnitConverter",
     description: "Converts metric units to Imperial units and vice versa",
@@ -182,38 +202,21 @@ definePlugin({
     authors: [Devs.sadan],
     settings,
 
-    start() {
-        running = true;
-        removePopover = addMessagePopoverButton(POPOVER_ID, {
-            icon: "icons/ArrowsLeftRight.svg",
-            tooltip: "Convert Units",
-            label: "Convert Units",
-            myUnits: settings.store.myUnits,
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                if (!running) return;
-                const text = String(msg?.content || "").trim();
-                if (!text) return;
-                const preferred = settings.store.myUnits === "metric" ? "metric" : "imperial";
-                const fallback = preferred === "metric" ? "imperial" : "metric";
-                let conversions = convertText(text, preferred);
-                let targetUsed: "imperial" | "metric" = preferred;
-                if (conversions.length === 0) {
-                    conversions = convertText(text, fallback);
-                    targetUsed = fallback;
-                }
-                if (conversions.length === 0) return;
-                if (event.messageId) {
-                    attachConversionAccessory(event.messageId, targetUsed, conversions.join(" | "));
-                }
-            },
-        });
+    messagePopoverButton: {
+        icon: "icons/ArrowsLeftRight.svg",
+        render(message) {
+            if (!message.content) return null;
+            return {
+                label: "Convert Units",
+                icon: "icons/ArrowsLeftRight.svg",
+                onClick(event) {
+                    if (event.messageId) attachConversionAccessory(event.messageId, convert(String(message.content)));
+                },
+            };
+        },
     },
 
     stop() {
-        running = false;
-        removePopover?.();
-        removePopover = null;
         for (const dispose of accessoryDisposers.values()) {
             dispose();
         }

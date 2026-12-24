@@ -196,7 +196,8 @@ pub(crate) fn install_surface_styles(image: &Image) -> Result<(), String> {
         crate::log(&format!("CollapsibleUI: {error}"));
     }
     if layout.is_some()
-        && let Err(error) = super::surface_grid::install(image)
+        && let Some(sites) = SURFACE_STYLE.get()
+        && let Err(error) = super::surface_grid::install(image, &sites.style)
     {
         crate::log(&format!("surface classes: grid templates unavailable, {error}"));
     }
@@ -328,25 +329,47 @@ unsafe extern "C-unwind" fn request_layout(drawable: *mut u8, window: usize, app
             return None;
         }
         // SAFETY: the layout locator verified this Drawable's live Div Interactivity field.
-        unsafe { css_ancestor(drawable, offset, sites.id_field) }
+        unsafe { css_ancestor(drawable, offset, sites, window) }
     });
     unsafe { original(drawable, window, app) }
 }
 
 unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *const *mut u8) -> usize {
-    if surface_css::has_pictures()
-        && !captures.is_null()
+    if !captures.is_null()
         && let Some(sites) = SURFACE_STYLE.get()
     {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: the closure captures the live Div first and the App fifth, as the locator checked.
             unsafe {
                 let div = captures.read();
+                if div.is_null() {
+                    return;
+                }
                 let inter = div.add(sites.div_field).cast::<*const u8>().read_unaligned();
-                if !div.is_null() && !inter.is_null() {
+                if !inter.is_null()
+                    && (surface_css::has_child_rules()
+                        || surface_css::has_pictures()
+                        || matches!(*inter.add(sites.id_field), 2 | 5))
+                {
                     let app = captures.add(4).read() as usize;
-                    with_id(inter.add(sites.id_field), |name, _| {
-                        super::surface_picture::add(div.cast(), sites.div_field, name, app);
+                    with_id(inter.add(sites.id_field), |name, key| {
+                        if matches!(name, "badge-directory-content" | "badge-detail-scroller") && super::is_ready() {
+                            crate::plugin_api::badges::row::append_directory(div.cast(), app, name, key);
+                        }
+                        if surface_css::has_child_rules()
+                            && let Some(field) = super::surface_layers::prepared_children()
+                        {
+                            super::surface_layers::style_children(
+                                div.cast(),
+                                sites.div_field,
+                                field,
+                                inter as usize,
+                                app,
+                            );
+                        }
+                        if surface_css::has_pictures() {
+                            super::surface_picture::add(div.cast(), sites.div_field, name, app);
+                        }
                     });
                 }
             }
@@ -430,7 +453,7 @@ unsafe extern "C-unwind" fn paint_drawable(drawable: *mut u8, window: usize, app
             return None;
         }
         // SAFETY: paint and layout belong to the same validated Drawable<Div> vtable.
-        unsafe { css_ancestor(drawable, offset, sites.id_field) }
+        unsafe { css_ancestor(drawable, offset, sites, window) }
     }))
     .ok()
     .flatten();
@@ -444,7 +467,7 @@ unsafe extern "C-unwind" fn translate_prepaint(drawable: *mut u8, window: usize,
     let _scopes = SURFACE_STYLE.get().and_then(|sites| {
         let (_, field, stack) = sites.translation.as_ref().ok()?;
         let ancestry = (surface_css::needs_ancestry() && !drawable.is_null())
-            .then(|| unsafe { css_ancestor(drawable, *field, sites.id_field) })
+            .then(|| unsafe { css_ancestor(drawable, *field, sites, window) })
             .flatten();
         // SAFETY: the hook checked both live native objects and the vector layout.
         let offset = unsafe {
@@ -471,14 +494,68 @@ unsafe extern "C-unwind" fn translate_prepaint(drawable: *mut u8, window: usize,
     unsafe { original(drawable, window, app) };
 }
 
-unsafe fn css_ancestor(element: *const u8, div_field: usize, id_field: usize) -> Option<surface_css::ElementScope> {
+unsafe fn css_ancestor(
+    element: *const u8,
+    div_field: usize,
+    sites: &locate::StyleSites,
+    window: usize,
+) -> Option<surface_css::ElementScope> {
     // SAFETY: both offsets were located for the caller's live Drawable or Div.
     let inter = unsafe { element.add(div_field).cast::<*const u8>().read_unaligned() };
     if inter.is_null() {
         return None;
     }
-    // SAFETY: the parent layout or paint call keeps this Interactivity alive.
-    Some(unsafe { with_id(inter.add(id_field), |name, _| surface_css::enter(inter as usize, name)) })
+    let div = element.wrapping_add(div_field.checked_sub(sites.div_field)?);
+    let drawable = sites
+        .request_layout
+        .and_then(|(_, offset)| (element as usize + div_field).checked_sub(offset))
+        .unwrap_or_default();
+    let mut components = Vec::new();
+    if surface_css::needs_components()
+        && window != 0
+        && let Some(field) = sites.components
+        && let Some(image) = IMAGE.get()
+    {
+        // SAFETY: the window push and pop agree on a SmallVec of 32 inline 40-byte ElementIds.
+        unsafe {
+            let storage = (window as *const u8).add(field);
+            let capacity = storage.add(32 * 40).cast::<usize>().read_unaligned();
+            let (entries, count) = if capacity <= 32 {
+                (storage, capacity)
+            } else {
+                (
+                    storage.cast::<*const u8>().read_unaligned(),
+                    storage.add(8).cast::<usize>().read_unaligned(),
+                )
+            };
+            if !entries.is_null() && count <= capacity.min(256) {
+                for i in 0..count {
+                    let entry = entries.add(i * 40);
+                    let text = match entry.read() {
+                        2 => entry.add(8),
+                        5 => entry.add(16),
+                        _ => continue,
+                    };
+                    if text.read() == crate::api::STATIC_TAG
+                        && let Some(name) = super::surface_identity::read_shared_text(&*text.cast(), 512, Some(image))
+                        && name.contains("::")
+                    {
+                        components.push(name);
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: the parent layout or paint call keeps the Div and its Interactivity alive.
+    Some(unsafe {
+        with_id(inter.add(sites.id_field), |name, _| {
+            surface_css::enter(inter as usize, name, drawable, &components, || {
+                super::surface_layers::prepared_children()
+                    .map(|field| super::surface_layers::child_positions(div.cast_mut().cast(), field))
+                    .unwrap_or_default()
+            })
+        })
+    })
 }
 
 unsafe extern "C-unwind" fn prepaint(
@@ -498,7 +575,7 @@ unsafe extern "C-unwind" fn prepaint(
             return None;
         }
         // SAFETY: this call passes the live Div checked by the prepaint locator.
-        unsafe { css_ancestor(div, sites.div_field, sites.id_field) }
+        unsafe { css_ancestor(div, sites.div_field, sites, window) }
     });
     let mut mount_scope = None;
     let mut focus_scope = None;
@@ -589,7 +666,7 @@ unsafe extern "C-unwind" fn resolve_style(
                 });
                 if name == "user-panels" {
                     // The row's native fill is transparent. Its dock supplies the backing color.
-                    sidebar_width_probe::observe_account_dock_fill(window, solid_background(out, &sites.style));
+                    sidebar_width_probe::observe_account_dock_fill(window, style::solid_background(out, &sites.style));
                 }
                 let hovered = window != 0
                     && surface_css::needs_hover()
@@ -606,6 +683,7 @@ unsafe extern "C-unwind" fn resolve_style(
                 let state = surface_css::State {
                     hovered,
                     focus_within: surface_refs::focus_within(window, inter as usize, name, key),
+                    ..Default::default()
                 };
                 surface_refs::render_providers(name);
                 surface_css::apply_native(out, &sites.style, window, app, inter as usize, name, key, state);
@@ -674,19 +752,6 @@ unsafe extern "C-unwind" fn resolve_style(
     result
 }
 
-pub(super) unsafe fn solid_background(out: *const u8, fields: &ComputedFields) -> Option<[f32; 4]> {
-    // SAFETY: the caller supplies a computed Style initialized by the native resolver.
-    let background = unsafe { out.add(fields.background) };
-    if unsafe { background.cast::<[u32; 2]>().read_unaligned() } != [0, 0] {
-        return None;
-    }
-    let color = unsafe { background.add(8).cast::<[f32; 4]>().read_unaligned() };
-    color
-        .iter()
-        .all(|channel| (0.0..=1.0).contains(channel))
-        .then_some(color)
-}
-
 unsafe fn layout_constraints(out: *const u8, fields: &ComputedFields) -> ([Option<Length>; 7], [Option<f32>; 2]) {
     // SAFETY: the resolver initialized these verified fields in the native Style.
     let sizes = fields
@@ -721,6 +786,7 @@ fn locates_the_surface_style_hooks_on_phoenix() {
     let _targets = surface_targets::locate(&image).expect("native Div hitbox state");
     let _focus = surface_focus::locate(&image).expect("native focus registration and rendered focus");
     let sites = locate::surface_style(&image, &basics).expect("native surface style resolver");
+    assert!(sites.components.is_some(), "GPUI component stack unavailable");
     let paint = locate::prepaint(&image, basics.into_any).expect("native surface geometry");
     let (_, _, stack) = sites
         .translation

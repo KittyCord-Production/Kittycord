@@ -1,45 +1,34 @@
 import { addContextMenuItem } from "@api/ContextMenu";
-import { RestAPI } from "@api/RestAPI";
-import { ChannelStore } from "@api/Stores";
+import { ChannelStore, SelectedChannelStore, UserProfileStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
-interface ProfileResponse {
-    user_profile?: { theme_colors?: number[]; };
-    guild_member_profile?: { theme_colors?: number[]; };
-}
-
 function toHex(color: number): string {
     return (color & 0xffffff).toString(16).padStart(6, "0");
 }
 
-async function fetchColors(userId: string, guildId?: string): Promise<string | undefined> {
-    const { body } = await RestAPI.get<ProfileResponse>(
-        guildId
-            ? { url: `/users/${userId}/profile`, query: { guild_id: guildId } }
-            : { url: `/users/${userId}/profile` },
-    );
-    const colors = guildId ? body?.guild_member_profile?.theme_colors : body?.user_profile?.theme_colors;
-    if (!Array.isArray(colors) || colors.length < 2 || typeof colors[0] !== "number" || typeof colors[1] !== "number") {
-        return undefined;
-    }
-    return `Primary-color #${toHex(colors[0])}, Secondary-Color #${toHex(colors[1])}`;
+function profileColors(userId: string, guildId?: string) {
+    const profile = guildId
+        ? UserProfileStore.getGuildMemberProfile(userId, guildId)
+        : UserProfileStore.getUserProfile(userId);
+    if (!profile?.themeColors || profile.themeColors.length < 2) return undefined;
+    return `Primary-color #${toHex(profile.themeColors[0])}, Secondary-Color #${toHex(profile.themeColors[1])}`;
 }
 
-async function copyColors(userId?: string, guildId?: string): Promise<{ text: string; kind: "success" | "danger" | "warning"; }> {
+function copyColors(userId?: string, guildId?: string): { text: string; kind: "success" | "critical" | "warning"; } {
     if (!userId) return { text: "No user selected.", kind: "warning" };
-    try {
-        const formatted = await fetchColors(userId, guildId);
-        if (!formatted) return { text: "No profile colors found!", kind: "danger" };
-        if (copyToClipboard?.(formatted)) {
-            return { text: "Profile colors copied to clipboard!", kind: "success" };
-        }
-        return { text: "Error copying profile colors!", kind: "danger" };
-    } catch {
-        return { text: "Error copying profile colors!", kind: "danger" };
+    const formatted = profileColors(userId, guildId);
+    if (!formatted) return { text: "No profile colors found!", kind: "critical" };
+    if (copyToClipboard?.(formatted)) {
+        return { text: "Profile colors copied to clipboard!", kind: "success" };
     }
+    return { text: "Error copying profile colors!", kind: "critical" };
+}
+
+function effectiveGuildId(guildId?: string, channelId?: string): string | undefined {
+    return guildId || ChannelStore.getChannel(channelId ?? SelectedChannelStore.getChannelId() ?? "")?.guild_id;
 }
 
 const cleanups: (() => void)[] = [];
@@ -58,8 +47,8 @@ definePlugin({
                     id: "CopyProfileColors",
                     label: "Copy Profile Colors",
                     requires: "user",
-                    async onClick(event) {
-                        const result = await copyColors(event.userId);
+                    onClick(event) {
+                        const result = copyColors(event.userId);
                         showToast?.(result.text, result.kind);
                     },
                 }),
@@ -67,14 +56,14 @@ definePlugin({
                     icon: "icons/EyeDropper.svg",
                     id: "CopyServerProfileColors",
                     label: "Copy Server Profile Colors",
-                    render: ({ userId, guildId }) => userId && guildId ? {} : null,
-                    async onClick(event) {
-                        const guildId = event.guildId || (event.channelId && ChannelStore.getChannel(event.channelId)?.guild_id);
-                        if (!guildId) {
-                            showToast?.("No server selected.", "warning");
-                            return;
-                        }
-                        const result = await copyColors(event.userId, guildId);
+                    render: ({ userId, guildId, channelId }) => {
+                        const guild = effectiveGuildId(guildId, channelId);
+                        return userId && guild && profileColors(userId, guild) ? {} : null;
+                    },
+                    onClick(event) {
+                        const guild = effectiveGuildId(event.guildId, event.channelId);
+                        if (!guild) return;
+                        const result = copyColors(event.userId, guild);
                         showToast?.(result.text, result.kind);
                     },
                 }),

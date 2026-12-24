@@ -11,7 +11,7 @@ use crate::utils::ops::{Op, Target};
 use crate::utils::sys::is_plausible_ptr;
 
 use super::native_accessories::runtime::decorations_box;
-use super::{HEADER_DECORATIONS, RowKind, header_decorations, rendered_channel};
+use super::{HEADER_DECORATIONS, RENDERING_ROW, RowKind, header_decorations, rendered_channel};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderTarget {
@@ -25,10 +25,13 @@ pub struct HeaderTarget {
 }
 
 type Assemble = extern "C-unwind" fn(usize, *mut u8) -> usize;
+type Layout = extern "C-unwind" fn(usize, usize, usize, *mut usize) -> usize;
 type Append = extern "C-unwind" fn(usize, usize) -> usize;
 type Style = extern "C-unwind" fn(usize) -> usize;
 
 static ASSEMBLE: AtomicUsize = AtomicUsize::new(0);
+static COZY: AtomicUsize = AtomicUsize::new(0);
+static COMPACT: AtomicUsize = AtomicUsize::new(0);
 static TARGET: OnceLock<HeaderTarget> = OnceLock::new();
 
 fn called(image: &Image, target: Target) -> Option<usize> {
@@ -226,6 +229,92 @@ pub fn locate(image: &Image) -> Result<HeaderTarget, String> {
     })
 }
 
+pub fn locate_layouts(image: &Image) -> Result<[usize; 2], String> {
+    let referencing = |needle: &[u8]| crate::patches::locate::functions_referencing(image, needle);
+    let headers = referencing(b"message-time-text");
+    let mut layouts = Vec::new();
+    for &header in headers.intersection(&referencing(b"\x0fheader-app-tag-")) {
+        let (from, to) = image
+            .function_bounds(header)
+            .ok_or("message row header bounds missing")?;
+        flow::walk::<()>(image, from, to, |insn, state| {
+            if let Op::Call(target) = insn.op
+                && let Value::Stack(_) = state.argument(0)
+                && let Value::Returned(_) = state.argument(1)
+                && let Value::Returned(_) = state.argument(2)
+                && let Value::Stack(_) = state.argument(3)
+                && let Some(layout) = called(image, target)
+                && !layouts.contains(&layout)
+            {
+                layouts.push(layout);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    let taking = |count: u64| {
+        choose(
+            layouts.iter().copied().filter(|&layout| {
+                let Some((from, to)) = image.function_bounds(layout) else {
+                    return false;
+                };
+                let (mut body, mut name, mut nodes) = (None, None, None);
+                flow::walk::<()>(image, from, to, |insn, state| {
+                    let Op::Call(target) = insn.op else {
+                        return ControlFlow::Continue(());
+                    };
+                    match state.argument(1) {
+                        Value::Argument(1) => body = called(image, target),
+                        Value::Returned(_) if body.is_some() && called(image, target) == body => name = body,
+                        Value::Stack(array)
+                            if name.is_some() && state.pointee(Value::Stack(array)) == Value::Constant(1) =>
+                        {
+                            nodes = Some(state.pointee(Value::Stack(array + 16)));
+                        }
+                        _ => {}
+                    }
+                    ControlFlow::Continue(())
+                });
+                nodes == Some(Value::Constant(count))
+            }),
+            Survivors::One,
+            Ok,
+        )
+    };
+    Ok([
+        taking(4).named("cozy message header layout")?,
+        taking(3).named("compact message header layout")?,
+    ])
+}
+
+extern "C-unwind" fn cozy(style: usize, body: usize, name: usize, nodes: *mut usize) -> usize {
+    // SAFETY: the trampoline is stored before the entry is patched, and `nodes` is the array of the layout.
+    unsafe {
+        decorate_row(nodes, false);
+        std::mem::transmute::<usize, Layout>(COZY.load(Ordering::Acquire))(style, body, name, nodes)
+    }
+}
+
+extern "C-unwind" fn compact(style: usize, body: usize, name: usize, nodes: *mut usize) -> usize {
+    // SAFETY: the trampoline is stored before the entry is patched, and `nodes` is the array of the layout.
+    unsafe {
+        decorate_row(nodes, true);
+        std::mem::transmute::<usize, Layout>(COMPACT.load(Ordering::Acquire))(style, body, name, nodes)
+    }
+}
+
+unsafe fn decorate_row(nodes: *mut usize, compact: bool) {
+    let (channel, message) = RENDERING_ROW.take();
+    if channel != 0
+        && message != 0
+        && let Some(target) = TARGET.get()
+        && gpui::is_ready()
+        && extensions::has_visible_slot(RowKind::Decoration.slot())
+    {
+        // SAFETY: the first node of the array is the one after the name.
+        unsafe { place(target, nodes, channel, message, compact) };
+    }
+}
+
 extern "C-unwind" fn assemble(header: usize, parts: *mut u8) -> usize {
     // SAFETY: the trampoline is stored before the entry is patched.
     let original: Assemble = unsafe { std::mem::transmute(ASSEMBLE.load(Ordering::Acquire)) };
@@ -251,15 +340,20 @@ unsafe fn decorate(target: &HeaderTarget, parts: *mut u8) {
     let Some(channel) = rendered_channel(message) else {
         return;
     };
+    // SAFETY: the locator decoded this slot of the live parts.
+    unsafe {
+        let slot = parts.add(if compact { target.compact_slot } else { target.tag });
+        place(target, slot.cast(), channel, message, compact);
+    }
+}
+
+unsafe fn place(target: &HeaderTarget, slot: *mut usize, channel: u64, message: u64, compact: bool) {
     let Some(decorations) = header_decorations(channel, message, compact) else {
         return;
     };
-    // SAFETY: the slot is an `Option<Node>` the assembler consumes. Its old node moves into the box
-    // and the box takes its place, so the assembler still owns exactly one node there.
+    // SAFETY: the slot is an `Option<Node>` the native caller consumes. Its old node moves into the box
+    // and the box takes its place, so the native side still owns exactly one node there.
     unsafe {
-        let slot = parts
-            .add(if compact { target.compact_slot } else { target.tag })
-            .cast::<usize>();
         let append: Append = std::mem::transmute(target.append);
         let built = decorations_box(decorations, |node| {
             let node = target
@@ -277,9 +371,15 @@ unsafe fn decorate(target: &HeaderTarget, parts: *mut u8) {
 pub(super) fn install(image: &Image) -> Result<(), String> {
     use crate::utils::arguments::forwards;
     let target = locate(image)?;
-    for (function, count) in [(target.assembler, 2), (target.append, 2)]
-        .into_iter()
-        .chain(target.styles.iter().map(|&style| (style, 1)))
+    let [cozy_layout, compact_layout] = locate_layouts(image)?;
+    for (function, count) in [
+        (target.assembler, 2),
+        (target.append, 2),
+        (cozy_layout, 4),
+        (compact_layout, 4),
+    ]
+    .into_iter()
+    .chain(target.styles.iter().map(|&style| (style, 1)))
     {
         forwards(image, function, count).map_err(|refusal| refusal.describe("message header"))?;
     }
@@ -287,9 +387,16 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
     TARGET
         .set(target)
         .map_err(|_| "message header already prepared".to_owned())?;
-    // SAFETY: the assembler takes the header node and the parts pointer and returns the node, checked above.
-    let hook = unsafe { Hook::install(assembler, assemble as *const () as usize, &ASSEMBLE) }?;
-    std::mem::forget(hook);
+    // SAFETY: the assembler takes the header node and the parts pointer, the layouts a style, two nodes and
+    // the node array. All return the node, checked above.
+    let hooks = unsafe {
+        [
+            Hook::install(assembler, assemble as *const () as usize, &ASSEMBLE)?,
+            Hook::install(cozy_layout, cozy as *const () as usize, &COZY)?,
+            Hook::install(compact_layout, compact as *const () as usize, &COMPACT)?,
+        ]
+    };
+    std::mem::forget(hooks);
     HEADER_DECORATIONS.store(true, Ordering::Release);
     Ok(())
 }
@@ -303,7 +410,8 @@ fn locates_the_message_header_slots() {
             continue;
         };
         let found = locate(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
-        for (function, count) in [(found.assembler, 2), (found.append, 2)]
+        let [cozy, compact] = locate_layouts(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
+        for (function, count) in [(found.assembler, 2), (found.append, 2), (cozy, 4), (compact, 4)]
             .into_iter()
             .chain(found.styles.iter().map(|&style| (style, 1)))
         {
@@ -312,6 +420,8 @@ fn locates_the_message_header_slots() {
         }
         let mut pins = Pins::open(&image, "message_header");
         pins.pin("assembler", Address(found.assembler - image.base));
+        pins.pin("cozy_layout", Address(cozy - image.base));
+        pins.pin("compact_layout", Address(compact - image.base));
         pins.pin("append", Address(found.append - image.base));
         pins.list("styles", found.styles.iter().map(|style| Address(style - image.base)));
         pins.pin("compact_offset", Offset(found.compact));

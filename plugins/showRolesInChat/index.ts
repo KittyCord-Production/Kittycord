@@ -1,5 +1,4 @@
 import { addContextMenuItem } from "@api/ContextMenu";
-import { addMessageDecoration } from "@api/MessageDecorations";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore } from "@api/Stores";
@@ -7,25 +6,19 @@ import { EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 const HIDDEN_ROLES_KEY = "hidden-role-ids";
-const MAX_MESSAGE_DECOS = 200;
 
-let running = false;
 const cleanups: (() => void)[] = [];
-const messageDecoCleanups = new Map<string, () => void>();
-const trackedMessages = new Map<string, { guildId: string; authorId: string; isBot: boolean; memberRoles?: string[] }>();
 
 const settings = definePluginSettings({
     showBots: {
         type: OptionType.BOOLEAN,
         description: "Whether to show the highest role on bots.",
         default: false,
-        onChange: () => refreshTrackedDecorations(),
     },
     useRoleColor: {
         type: OptionType.BOOLEAN,
         description: "Use the role's color for the icon.",
         default: true,
-        onChange: () => refreshTrackedDecorations(),
     },
     excludedRoles: {
         type: OptionType.CUSTOM,
@@ -48,7 +41,6 @@ function getHiddenRoleIds(): string[] {
 
 function setHiddenRoleIds(ids: string[]): void {
     settings.store.excludedRoles = [...new Set(ids.map(String))];
-    refreshTrackedDecorations();
 }
 
 function roleColorHex(color: unknown): string | undefined {
@@ -57,84 +49,6 @@ function roleColorHex(color: unknown): string | undefined {
         return `#${Math.trunc(num).toString(16).padStart(6, "0")}`;
     }
     return undefined;
-}
-
-function removeMessageDeco(messageId: string, forget = true): void {
-    const dispose = messageDecoCleanups.get(messageId);
-    if (dispose) {
-        dispose();
-        messageDecoCleanups.delete(messageId);
-    }
-    if (forget) trackedMessages.delete(messageId);
-}
-
-function clearAllMessageDecos(): void {
-    for (const dispose of messageDecoCleanups.values()) dispose();
-    messageDecoCleanups.clear();
-    trackedMessages.clear();
-}
-
-function renderMessageRole(
-    messageId: string,
-    guildId: string,
-    authorId: string,
-    isBot: boolean,
-    fallbackMember?: Record<string, any>,
-): void {
-    if (!running || !messageId || !guildId || !authorId) return;
-
-    const memberRoles = Array.isArray(fallbackMember?.roles) ? fallbackMember.roles.map(String) : undefined;
-    if (trackedMessages.has(messageId)) {
-        trackedMessages.delete(messageId);
-    } else if (trackedMessages.size >= MAX_MESSAGE_DECOS) {
-        const oldest = trackedMessages.keys().next().value;
-        if (oldest !== undefined) removeMessageDeco(oldest, true);
-    }
-    trackedMessages.set(messageId, { guildId, authorId, isBot, memberRoles });
-
-    removeMessageDeco(messageId, false);
-    if (isBot && !settings.store.showBots) return;
-
-    const { roles } = getGuildMemberRoles(authorId, guildId, memberRoles ? { roles: memberRoles } : fallbackMember);
-    const hidden = new Set(getHiddenRoleIds());
-    const highest = roles.find(r => !hidden.has(String(r?.id)));
-    if (!highest) return;
-
-    while (messageDecoCleanups.size >= MAX_MESSAGE_DECOS) {
-        const oldest = messageDecoCleanups.keys().next().value;
-        if (oldest !== undefined) removeMessageDeco(oldest, true);
-        else break;
-    }
-
-    const roleName = String(highest.name || highest.id);
-    const color = settings.store.useRoleColor ? (roleColorHex(highest.color) ?? "default") : "default";
-    const remove = addMessageDecoration(
-        `show-roles-in-chat-${messageId}`,
-        {
-            icon: "icons/Shield.svg",
-            label: roleName,
-            text: roleName,
-            tooltip: `Role: ${roleName}`,
-            color,
-            messageId,
-            authorId,
-        },
-        messageId,
-    );
-    messageDecoCleanups.set(messageId, remove);
-}
-
-function refreshTrackedDecorations(): void {
-    if (!running) return;
-    for (const [messageId, info] of [...trackedMessages.entries()]) {
-        renderMessageRole(
-            messageId,
-            info.guildId,
-            info.authorId,
-            info.isBot,
-            info.memberRoles ? { roles: info.memberRoles } : undefined,
-        );
-    }
 }
 
 function toggleRole(roleId: string): boolean {
@@ -176,14 +90,6 @@ function getGuildMemberRoles(
     return { guild, roles };
 }
 
-function handleToggleRoleMenuClick(event: Equicord.UiClickEvent): void {
-    const guildId = event.guildId || (event.channelId ? ChannelStore.getChannel(event.channelId)?.guild_id : undefined);
-    const guild = guildId ? GuildStore.getGuild(String(guildId)) : undefined;
-    const roleId = event.target && /^\d{17,20}$/.test(event.target) ? event.target : "";
-    if (!roleId || !Array.isArray(guild?.roles) || !guild.roles.some((r: any) => String(r?.id) === roleId)) return;
-    toggleRole(roleId);
-}
-
 definePlugin({
     name: "ShowRolesInChat",
     description: "Shows a user's highest role next to their name in chat messages. Hide/show specific roles in their context menu (right-click).",
@@ -192,47 +98,42 @@ definePlugin({
     settings,
 
     start() {
-        running = true;
         cleanups.push(
             addContextMenuItem("dev-context", {
                 icon: "icons/EyeSlash.svg",
                 id: "vc-toggle-role-chat",
                 label: "Hide Role in Chat",
-                onClick: handleToggleRoleMenuClick,
-            }),
-            addContextMenuItem("guild-settings-role-context", {
-                icon: "icons/EyeSlash.svg",
-                id: "vc-toggle-role-chat-settings",
-                label: "Hide Role in Chat",
-                onClick: handleToggleRoleMenuClick,
+                render({ roleId }) {
+                    if (!roleId) return null;
+                    return {
+                        label: getHiddenRoleIds().includes(roleId) ? "Show Role in Chat" : "Hide Role in Chat",
+                        onClick: () => toggleRole(roleId),
+                    };
+                },
             }),
         );
     },
 
     stop() {
-        running = false;
-        clearAllMessageDecos();
         while (cleanups.length) cleanups.pop()?.();
     },
 
-    gateway: {
-        MESSAGE_CREATE(msg: Record<string, any>) {
-            const messageId = typeof msg?.id === "string" ? msg.id : "";
-            const authorId = typeof msg?.author?.id === "string" ? msg.author.id : "";
-            const guildId = typeof msg?.guild_id === "string"
-                ? msg.guild_id
-                : (typeof msg?.channel_id === "string" ? ChannelStore.getChannel(msg.channel_id)?.guild_id : undefined);
-            if (!messageId || !authorId || !guildId) return;
-            renderMessageRole(messageId, String(guildId), authorId, Boolean(msg?.author?.bot), msg?.member);
-        },
-        MESSAGE_DELETE(data: { id?: string }) {
-            if (typeof data?.id === "string") removeMessageDeco(data.id, true);
-        },
-        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
-            if (!Array.isArray(data?.ids)) return;
-            for (const id of data.ids) {
-                if (typeof id === "string") removeMessageDeco(id, true);
-            }
-        },
+    renderMessageDecoration({ message, channel }) {
+        const author = message.author;
+        if (!author?.id || (author.bot && !settings.store.showBots)) return null;
+        const guildId = channel?.guild_id ?? message.guild_id ?? ChannelStore.getChannel(message.channel_id)?.guild_id;
+        if (!guildId) return null;
+        const hidden = new Set(getHiddenRoleIds());
+        const highest = getGuildMemberRoles(String(author.id), String(guildId), message.member).roles.find(r => !hidden.has(String(r?.id)));
+        if (!highest) return null;
+        return {
+            type: "row",
+            gap: 4,
+            align: "center",
+            children: [
+                { type: "icon", icon: "icons/ShieldUser.svg", size: 14, color: settings.store.useRoleColor ? (roleColorHex(highest.color) ?? "default") : "default" },
+                { type: "text", text: String(highest.name || highest.id), size: 12, weight: 600 },
+            ],
+        };
     },
 });

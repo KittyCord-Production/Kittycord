@@ -33,7 +33,7 @@ const SQLITE_NULL: c_int = 5;
 const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION: c_int = 1005;
 const SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE: c_int = 1006;
 const SQLITE_DBCONFIG_DEFENSIVE: c_int = 1010;
-const SQLITE_TRANSIENT: isize = -1;
+const SQLITE_TRANSIENT: *const c_void = -1isize as *const c_void;
 const TIMEOUT_ERROR: &str = "the query took too long and was stopped";
 
 #[cfg_attr(windows, link(name = "winsqlite3"))]
@@ -60,14 +60,20 @@ unsafe extern "C" {
     fn sqlite3_bind_null(stmt: *mut c_void, index: c_int) -> c_int;
     fn sqlite3_bind_int64(stmt: *mut c_void, index: c_int, value: i64) -> c_int;
     fn sqlite3_bind_double(stmt: *mut c_void, index: c_int, value: f64) -> c_int;
-    fn sqlite3_bind_text(stmt: *mut c_void, index: c_int, text: *const c_char, len: c_int, destroy: isize) -> c_int;
+    fn sqlite3_bind_text(
+        stmt: *mut c_void,
+        index: c_int,
+        text: *const c_char,
+        len: c_int,
+        destroy: *const c_void,
+    ) -> c_int;
     fn sqlite3_column_count(stmt: *mut c_void) -> c_int;
     fn sqlite3_column_name(stmt: *mut c_void, index: c_int) -> *const c_char;
     fn sqlite3_column_type(stmt: *mut c_void, index: c_int) -> c_int;
     fn sqlite3_column_int64(stmt: *mut c_void, index: c_int) -> i64;
     fn sqlite3_column_double(stmt: *mut c_void, index: c_int) -> f64;
     fn sqlite3_column_text(stmt: *mut c_void, index: c_int) -> *const u8;
-    fn sqlite3_column_blob(stmt: *mut c_void, index: c_int) -> *const c_void;
+    fn sqlite3_column_blob(stmt: *mut c_void, index: c_int) -> *const u8;
     fn sqlite3_column_bytes(stmt: *mut c_void, index: c_int) -> c_int;
     fn sqlite3_set_authorizer(
         db: *mut c_void,
@@ -437,7 +443,7 @@ fn cell(stmt: &Stmt, index: c_int) -> Result<Value, String> {
             let ptr = unsafe { sqlite3_column_blob(stmt.0, index) };
             let len = unsafe { sqlite3_column_bytes(stmt.0, index) };
             let bytes = match (ptr.is_null(), len > 0) {
-                (false, true) => unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) },
+                (false, true) => unsafe { std::slice::from_raw_parts(ptr, len as usize) },
                 _ => &[][..],
             };
             Ok(json!({ "base64": crate::api::local_net::base64_encode(bytes) }))

@@ -39,7 +39,18 @@ async function load() {
         ariaLabel: "Kittycord QuickCSS editor",
     });
 
-    report(disabledMessage);
+    function diagnostics(issues) {
+        const model = editor.getModel();
+        monaco.editor.setModelMarkers(model, "equicord", issues.map(([line, message]) => ({
+            startLineNumber: line, endLineNumber: line,
+            startColumn: model.getLineFirstNonWhitespaceColumn(line) || 1,
+            endColumn: model.getLineMaxColumn(line),
+            severity: monaco.MarkerSeverity.Warning, message,
+        })));
+        const first = issues[0];
+        report(first ? "Line " + first[0] + ": " + first[1] + (issues.length > 1 ? " (+" + (issues.length - 1) + " more)" : "") : disabledMessage);
+    }
+    diagnostics(state.issues);
     editor.focus();
 
     function queue() {
@@ -64,9 +75,10 @@ async function load() {
                 return;
             }
             if (!response.ok) throw new Error(await response.text());
-            version = await response.text();
+            const result = await response.json();
+            version = result.version;
             saved = css;
-            report(disabledMessage);
+            if (editor.getValue() === saved) diagnostics(result.issues);
             if (editor.getValue() !== saved) queue();
         } catch (error) {
             report(error.message || "QuickCSS could not be saved.");
@@ -82,4 +94,72 @@ async function load() {
     });
 }
 
-load().catch(error => report(error.message));
+async function themes() {
+    document.title = "Kittycord themes";
+    const response = await fetch("options");
+    if (!response.ok) throw new Error("Reopen theme settings from Kittycord.");
+    const { groups, packs, active } = await response.json();
+    const main = document.querySelector("main");
+    main.id = "themes";
+    main.setAttribute("aria-label", "Theme settings");
+    function section(title) {
+        const heading = document.createElement("h2");
+        heading.textContent = title;
+        main.append(heading);
+    }
+    function control(item, file) {
+        const row = document.createElement("label");
+        const input = document.createElement(item.choices ? "select" : "input");
+        row.append(document.createTextNode(item.label), input);
+        if (item.choices) {
+            for (const option of item.choices) input.add(new Option(option.label ?? option, option.key ?? option));
+        } else {
+            input.type = item.kind === "switch" ? "checkbox" : item.kind;
+            if (item.range) {
+                [input.min, input.max] = item.range;
+                input.step = "any";
+            }
+        }
+        function display(value) {
+            if (item.kind === "switch") input.checked = value === "1";
+            else input.value = value;
+        }
+        display(item.value);
+        const reset = document.createElement("button");
+        reset.textContent = "Reset";
+        reset.type = "button";
+        reset.onclick = () => { display(item.default); input.dispatchEvent(new Event("change")); };
+        row.append(reset);
+        input.onchange = async () => {
+            const value = item.kind === "switch" ? String(Number(input.checked)) : input.value;
+            if (!input.reportValidity()) return;
+            input.disabled = reset.disabled = true;
+            try {
+                const result = await fetch("options", {
+                    method: "PUT", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ file, key: item.key, value }),
+                });
+                if (!result.ok) throw new Error(await result.text());
+                item.value = value;
+                report(file ? "" : "Restart Phoenix to refresh cached icons.");
+            } catch (error) {
+                display(item.value);
+                report(error.message);
+            } finally {
+                input.disabled = reset.disabled = false;
+            }
+        };
+        main.append(row);
+    }
+    section("Icon packs");
+    control({ label: "Pack", value: active || "", default: "", choices: [{ key: "", label: "Default" }, ...packs] });
+    const path = document.createElement("p");
+    path.textContent = "Install packs in themes/icons/<pack>/manifest.json.";
+    main.append(path);
+    for (const group of groups) {
+        section(group.name);
+        for (const item of group.controls) control({ ...item, choices: item.kind === "select" ? item.choices : null }, group.file);
+    }
+}
+
+(location.hash === "#themes" ? themes() : load()).catch(error => report(error.message));

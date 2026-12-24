@@ -93,14 +93,14 @@ fn crc32(data: &[u8]) -> u32 {
     })
 }
 
-fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn zip(files: &[(String, Vec<u8>)], level: u8) -> Vec<u8> {
     const UTF8_NAMES: u16 = 0x800;
     const DEFLATE: u16 = 8;
     const JANUARY_1980: u32 = 0x0021_0000;
     let (mut out, mut directory) = (Vec::new(), Vec::new());
     for (name, data) in files {
         let offset = out.len() as u32;
-        let packed = miniz_oxide::deflate::compress_to_vec(data, 6);
+        let packed = miniz_oxide::deflate::compress_to_vec(data, level);
         let mut header = Vec::new();
         for half in [20, UTF8_NAMES, DEFLATE] {
             header.extend(half.to_le_bytes());
@@ -155,7 +155,7 @@ fn zipped(path: &Path, extensions: &str, into: &Path) -> io::Result<Option<PathB
         .collect::<io::Result<Vec<_>>>()?;
     std::fs::create_dir_all(into)?;
     let target = into.join(format!("{base}.zip"));
-    std::fs::write(&target, zip(&files))?;
+    std::fs::write(&target, zip(&files, 6))?;
     Ok(Some(target))
 }
 

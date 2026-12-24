@@ -122,6 +122,17 @@ pub fn has_before(event: &str) -> bool {
     })
 }
 
+pub fn has_after(event: &str) -> bool {
+    if ENTRIES_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    ENTRIES.read().is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| matches!(entry.handler, Handler::After(_)) && entry.event == event)
+    })
+}
+
 #[cfg(test)]
 pub fn registered(event: &str) -> usize {
     ENTRIES
@@ -173,7 +184,7 @@ impl Dispatch {
     }
 }
 
-pub const LOCAL_EVENTS: [&str; 8] = [
+pub const LOCAL_EVENTS: [&str; 10] = [
     "MESSAGE_CREATE",
     "MESSAGE_UPDATE",
     "MESSAGE_DELETE",
@@ -182,6 +193,8 @@ pub const LOCAL_EVENTS: [&str; 8] = [
     "MESSAGE_REACTION_REMOVE",
     "TYPING_START",
     "PRESENCE_UPDATE",
+    "CHANNEL_UPDATE",
+    "THREAD_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
 

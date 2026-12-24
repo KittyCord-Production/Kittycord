@@ -1,82 +1,44 @@
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iced_x86::{Mnemonic, OpKind, Register};
-
-use super::locate::{functions_referencing, read_u32, x86_body, x86_entry, x86_has_immediate};
+use super::locate::{functions_referencing, x86_entry};
 use crate::api::settings_model;
-use crate::components::gpui;
-use crate::utils::arm64::{self, Ins};
+use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Callees, Image};
+use crate::utils::image::{Callees, Image, Slots};
+use crate::utils::ops::{Op, Target};
 
 static SCREENSHARE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 pub fn locate_limitless_screenshare(image: &Image) -> Result<usize, String> {
     let f1 = functions_referencing(image, b"2026-05-frontier-tuning");
     let f2 = functions_referencing(image, b"useStreamSettingsItems");
-    if !image.arm64 {
-        let mut hits = Vec::new();
-        for owner in f1.union(&f2) {
-            let Some(((os, oe), _)) = x86_body(image, *owner) else {
+    let mut hits = Vec::new();
+    for &owner in f1.union(&f2) {
+        for callee in image.callees(owner, Callees::DIRECT_AND_SLOT_CALLS) {
+            let Some((start, end)) = image.function_bounds(callee) else {
                 continue;
             };
-            for (_, callee) in image.branches(os, oe, Callees::DIRECT_AND_SLOT_CALLS) {
-                let Some((_, code)) = x86_body(image, callee) else {
-                    continue;
+            flow::walk::<()>(image, start, end, |insn, state| {
+                let target = match insn.op {
+                    Op::Call(Target::Direct(target)) | Op::Jump(Target::Direct(target)) => Some(target),
+                    Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+                    _ => None,
                 };
-                for (i, ins) in code
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call)
+                if let Some(target) = target
+                    && !(start..end).contains(&target)
+                    && state.argument(5) == Value::Constant(60)
                 {
-                    let sixth = code[i.saturating_sub(8)..i].iter().any(|prev| {
-                        prev.mnemonic() == Mnemonic::Mov
-                            && x86_has_immediate(prev, 60)
-                            && (matches!(prev.op0_register(), Register::R9 | Register::R9D)
-                                || prev.op0_kind() == OpKind::Memory
-                                    && prev.memory_base() == Register::RSP
-                                    && prev.memory_displacement64() == 0x28)
-                    });
-                    if let Some(target) = gpui::call_target(image, ins).filter(|_| sixth) {
-                        hits.push(target);
-                    }
+                    hits.push(target);
                 }
-            }
-        }
-        hits.sort_unstable();
-        hits.dedup();
-        return match hits[..] {
-            [pred] => x86_entry(image, pred, 6),
-            _ => Err(format!("can_use_stream_quality not unique ({})", hits.len())),
-        };
-    }
-    let owners: Vec<usize> = f1.intersection(&f2).copied().collect();
-    let [owner] = owners[..] else {
-        return Err(format!("stream settings owner not unique ({} matches)", owners.len()));
-    };
-    let (os, oe) = image
-        .function_bounds(owner)
-        .ok_or_else(|| "stream settings owner bounds missing".to_owned())?;
-
-    // Find callee that itself invokes `can_use_stream_quality` right after `mov w5, #60` (`0x3c`).
-    let mut hits = Vec::new();
-    for (_, callee) in image.calls_in(os, oe) {
-        let Some((cs, ce)) = image.function_bounds(callee) else {
-            continue;
-        };
-        for (call_pc, target) in image.calls_in(cs, ce) {
-            if call_pc >= cs + 4
-                && let Some(prev) = read_u32(image, call_pc - 4)
-                && matches!(arm64::decode(prev, call_pc - 4), Ins::Mov { rd: 5, imm: 60 })
-            {
-                hits.push(target);
-            }
+                ControlFlow::Continue(())
+            });
         }
     }
     hits.sort_unstable();
     hits.dedup();
     match hits[..] {
-        [pred] => Ok(pred),
+        [pred] => x86_entry(image, pred, 6),
         _ => Err(format!("can_use_stream_quality not unique ({})", hits.len())),
     }
 }

@@ -1,11 +1,14 @@
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use super::super::surface_resolver::{drawable_x64 as drawable, element_id as id_field};
 pub(super) use super::super::surface_style_layout::ComputedFields;
 use super::super::{Basics, surface_hover::PointerHits};
+use crate::utils::flow::{self, Holder, Root, Value};
 use crate::utils::image::Image;
+use crate::utils::ops::{Op, Operand, Reg, Target};
 
 pub(super) fn body(image: &Image, addr: usize) -> Option<Vec<iced_x86::Instruction>> {
     let (start, end) = image.function_bounds(addr)?;
@@ -55,29 +58,17 @@ fn is_window_draw(image: &Image, draw: usize) -> bool {
     let mut normal = false;
     let mut forced = false;
     for site in image.call_refs(draw) {
-        let Some(code) = image.function_start(site).and_then(|f| body(image, f)) else {
+        let Some((start, end)) = image.function_bounds(site) else {
             continue;
         };
-        let Some(i) = code.iter().position(|i| i.ip() as usize == site) else {
-            continue;
-        };
-        let Some([this, hwnd, flag]) = i.checked_sub(3).map(|n| &code[n..i]) else {
-            continue;
-        };
-        if this.mnemonic() != Mnemonic::Mov
-            || this.op0_register() != Register::RCX
-            || hwnd.mnemonic() != Mnemonic::Mov
-            || hwnd.op0_register() != Register::RDX
-        {
-            continue;
-        }
-        normal |= flag.mnemonic() == Mnemonic::Xor
-            && flag.op0_register() == Register::R8D
-            && flag.op1_register() == Register::R8D;
-        forced |= flag.mnemonic() == Mnemonic::Mov
-            && flag.op0_register() == Register::R8L
-            && flag.op1_kind() == OpKind::Immediate8
-            && flag.immediate8() == 1;
+        let flag = flow::walk(image, start, end, |insn, state| {
+            if insn.at == site {
+                return ControlFlow::Break(state.argument(2));
+            }
+            ControlFlow::Continue(())
+        });
+        normal |= flag == Some(Value::Constant(0));
+        forced |= flag == Some(Value::Constant(1));
     }
     let Some(code) = body(image, draw) else { return false };
     let ret = code.iter().enumerate().any(|(at, zero)| {
@@ -114,126 +105,182 @@ fn returns_one_in(ins: &iced_x86::Instruction, register: Register) -> bool {
 
 fn request_layout(image: &Image, into_any: usize, div_field: usize, id_field: usize) -> Option<(usize, usize)> {
     let layout = drawable(image, into_any)?.layout;
-    let code = body(image, layout)?;
-    let native_padding = code
-        .iter()
-        .take(24)
-        .find(|i| {
-            i.mnemonic() == Mnemonic::Mov
-                && i.op0_register() == Register::R8D
-                && i.op1_kind() == OpKind::Immediate32
-                && i.immediate32() as usize == size_of::<super::super::Div>()
-        })?
-        .immediate32() as usize;
+    let (start, end) = image.function_bounds(layout).filter(|&(start, _)| start == layout)?;
     // The Drawable owns the Div after its arena reference. Request layout loads
     // the Interactivity pointer from this Div before cloning its ElementId.
-    let mut loads = code.windows(2).filter_map(|pair| {
-        let [load, check] = pair else { return None };
-        let object = load.memory_base();
-        if load.mnemonic() != Mnemonic::Mov
-            || load.op0_register() != Register::RDX
-            || load.op1_kind() != OpKind::Memory
-            || check.mnemonic() != Mnemonic::Cmp
-            || check.memory_base() != Register::RDX
-            || check.memory_displacement64() as usize != id_field
-            || check.immediate8() != u8::MAX
-            || !code.iter().take(24).any(|ins| {
-                ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == object && ins.op1_register() == Register::RCX
-            })
-        {
-            return None;
+    let (mut padded, mut loads) = (false, Vec::new());
+    flow::walk::<()>(image, start, end, |insn, state| {
+        match insn.op {
+            Op::Call(_) => padded |= state.argument(2) == Value::Constant(size_of::<super::super::Div>() as u64),
+            Op::Compare {
+                lhs: Operand::Mem(mem),
+                rhs: Operand::Imm(0xff),
+            } => {
+                if let Value::Loaded {
+                    from:
+                        Holder::Loaded {
+                            from: Root::Argument(0),
+                            offset,
+                        },
+                    offset: field,
+                    size: 1,
+                } = state.load(mem, 0, 1)
+                    && field as usize == id_field
+                {
+                    loads.push(offset as usize);
+                }
+            }
+            _ => {}
         }
-        let offset = load.memory_displacement64() as usize;
-        (offset == native_padding + div_field).then_some(offset)
+        ControlFlow::Continue(())
     });
-    let offset = loads.next()?;
-    loads.next().is_none().then_some((layout, offset))
+    let [offset] = loads[..] else { return None };
+    (padded && offset == size_of::<super::super::Div>() + div_field).then_some((layout, offset))
 }
 
 // Plain and stateful Divs both pass this closure the Div, its children and, fifth, the App.
 pub(super) fn div_layout(image: &Image, layout: usize, div: usize, children: usize) -> Option<usize> {
-    let code = body(image, layout)?;
-    let app = code
-        .iter()
-        .take(16)
-        .find(|i| {
-            i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Register && i.op1_register() == Register::R8
-        })?
-        .op0_register();
-    let mut found = code.iter().enumerate().filter_map(|(at, call)| {
-        let f = target(call)?;
-        let before = &code[at.saturating_sub(24)..at];
-        let captures = before.iter().rev().find(|i| {
-            i.mnemonic() == Mnemonic::Lea && i.op0_register() == Register::R8 && i.memory_index() == Register::None
-        })?;
-        let (frame, slot) = (captures.memory_base(), captures.memory_displacement64());
-        let stored = |offset: u64| {
-            before.iter().rev().find_map(|i| {
-                (i.mnemonic() == Mnemonic::Mov
-                    && i.op0_kind() == OpKind::Memory
-                    && i.memory_base() == frame
-                    && i.memory_displacement64() == slot + offset
-                    && i.op1_kind() == OpKind::Register)
-                    .then(|| i.op1_register())
-            })
+    let (start, end) = image.function_bounds(layout).filter(|&(start, _)| start == layout)?;
+    let mut found = Vec::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        let address_of = |at, displacement: usize| match state.pointee(Value::Stack(at)) {
+            Value::Offset { offset, .. } => offset == displacement as i64,
+            _ => false,
         };
-        let address_of = |register: Register, displacement: usize| {
-            before.iter().any(|i| {
-                i.mnemonic() == Mnemonic::Lea
-                    && i.op0_register() == register
-                    && i.memory_base() != frame
-                    && i.memory_displacement64() == displacement as u64
-            })
-        };
-        (address_of(stored(0)?, div) && address_of(stored(8)?, div + children) && stored(0x20)? == app).then_some(f)
+        if let Op::Call(Target::Direct(f)) = insn.op
+            && let Value::Stack(captures) = state.argument(2)
+            && address_of(captures, div)
+            && address_of(captures + 8, div + children)
+            && state.pointee(Value::Stack(captures + 0x20)) == Value::Argument(2)
+        {
+            found.push(f);
+        }
+        ControlFlow::Continue(())
     });
-    let first = found.next()?;
-    found.all(|other| other == first).then_some(first)
+    let (&first, rest) = found.split_first()?;
+    rest.iter().all(|&other| other == first).then_some(first)
 }
 
 pub(super) fn prepaint(image: &Image, into_any: usize) -> Option<usize> {
     let prepaint = drawable(image, into_any)?.prepaint;
-    let paint = body(image, prepaint)?;
+    let (start, end) = image
+        .function_bounds(prepaint)
+        .filter(|&(start, _)| start == prepaint)?;
     // Element::prepaint receives final scroll-adjusted Bounds<Pixels> by
     // reference as its fifth Win64 argument. Check the vector spill and all
     // four stack arguments in the same call block in Drawable<Div>.
-    let mut candidates = paint.iter().enumerate().filter_map(|(at, ins)| {
-        let f = target(ins)?;
-        let args = &paint[at.saturating_sub(15)..at];
-        if ![0x20, 0x28, 0x30, 0x38].iter().all(|offset| {
-            args.iter().any(|i| {
-                i.mnemonic() == Mnemonic::Mov
-                    && i.op0_kind() == OpKind::Memory
-                    && i.memory_base() == Register::RSP
-                    && i.memory_displacement64() == *offset
-            })
-        }) {
-            return None;
+    let (mut stored, mut candidates) = (BTreeSet::new(), Vec::new());
+    flow::walk::<()>(image, start, end, |insn, state| {
+        match insn.op {
+            Op::Store { mem, size, .. } => {
+                if let Value::Stack(at) = state.address(mem, 0) {
+                    stored.insert((at, size));
+                }
+            }
+            Op::Call(target) => {
+                let Value::Stack(sp) = state.value(Reg::SP) else {
+                    stored.clear();
+                    return ControlFlow::Continue(());
+                };
+                if let Target::Direct(f) = target
+                    && [0x20, 0x28, 0x30, 0x38]
+                        .iter()
+                        .all(|offset| stored.iter().any(|&(at, _)| at == sp + offset))
+                    && let Value::Stack(bounds) = state.argument(4)
+                    && stored.contains(&(bounds, 16))
+                    && image
+                        .column_refs(b"elements\\div.rs", 33)
+                        .into_iter()
+                        .any(|site| image.function_start(site) == Some(f))
+                {
+                    candidates.push(f);
+                }
+                stored.clear();
+            }
+            _ => {}
         }
-        let fifth = args.windows(2).find(|p| {
-            p[0].mnemonic() == Mnemonic::Lea
-                && p[0].memory_base() == Register::RBP
-                && p[1].op1_register() == p[0].op0_register()
-                && p[1].memory_base() == Register::RSP
-                && p[1].memory_displacement64() == 0x20
-        })?;
-        let vector = args.iter().any(|i| {
-            matches!(i.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps)
-                && i.op0_kind() == OpKind::Memory
-                && i.memory_base() == Register::RBP
-                && i.memory_displacement64() == fifth[0].memory_displacement64()
-        });
-        (vector
-            && image
-                .column_refs(b"elements\\div.rs", 33)
-                .into_iter()
-                .any(|site| image.function_start(site) == Some(f)))
-        .then_some(f)
+        ControlFlow::Continue(())
     });
-    candidates.next().filter(|_| candidates.next().is_none())
+    candidates.pop().filter(|_| candidates.is_empty())
+}
+
+fn component_stack(image: &Image, layout: usize) -> Option<usize> {
+    let (start, end) = image.function_bounds(layout)?;
+    let mut candidates = BTreeSet::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Op::Call(_) = insn.op
+            && state.argument(2) == Value::Argument(1)
+            && let Some(wrapper) = super::super::locate::callee(image, insn)
+            && let Some((start, end)) = image.function_bounds(wrapper)
+        {
+            flow::walk::<()>(image, start, end.min(start + 128), |call, state| {
+                if let Op::Call(_) = call.op
+                    && let Value::Offset {
+                        from: Holder::Argument(2),
+                        offset,
+                    } = state.argument(0)
+                    && state.argument(1) == Value::Argument(1)
+                    && let Ok(field) = usize::try_from(offset)
+                    && let Some(push) = super::super::locate::callee(image, call)
+                    && let Some(code) = body(image, push)
+                {
+                    let mut reads = BTreeSet::new();
+                    flow::walk::<()>(
+                        image,
+                        push,
+                        code.last().map_or(push, |last| last.next_ip() as usize),
+                        |insn, state| {
+                            if let Op::Load { mem, size: 8, .. } = insn.op
+                                && let Value::Loaded {
+                                    from: Holder::Argument(0),
+                                    offset,
+                                    ..
+                                } = state.load(mem, 0, 8)
+                            {
+                                reads.insert(offset);
+                            }
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    let capacity = [0, 8, 32 * 40].iter().all(|at| reads.contains(at));
+                    let inline = code.iter().any(|i| {
+                        i.mnemonic() == Mnemonic::Cmp
+                            && i.op1_kind() == OpKind::Immediate8to64
+                            && i.immediate8to64() == 32
+                    });
+                    let stride = code.iter().any(|i| {
+                        i.mnemonic() == Mnemonic::Lea
+                            && i.memory_index_scale() == 4
+                            && i.memory_base() == i.memory_index()
+                    });
+                    let last = code.iter().any(|i| {
+                        i.mnemonic() == Mnemonic::Mov
+                            && i.op0_kind() == OpKind::Memory
+                            && i.memory_index_scale() == 8
+                            && i.memory_displacement64() == 32
+                    });
+                    if capacity
+                        && inline
+                        && stride
+                        && last
+                        && body(image, layout).is_some_and(|code| {
+                            code.iter()
+                                .any(|i| i.memory_displacement64() == (field + 32 * 40) as u64)
+                        })
+                    {
+                        candidates.insert(field);
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        }
+        ControlFlow::Continue(())
+    });
+    candidates.pop_first().filter(|_| candidates.is_empty())
 }
 
 pub(super) struct StyleSites {
+    pub(super) components: Option<usize>,
     pub(super) resolver: usize,
     pub(super) id_field: usize,
     pub(super) div_field: usize,
@@ -273,13 +320,14 @@ pub(super) fn surface_style(image: &Image, basics: &Basics) -> Result<StyleSites
         Ok((methods.prepaint, field, stack))
     })();
     Ok(StyleSites {
+        components: request_layout.and_then(|(layout, _)| component_stack(image, layout)),
         translation,
         resolver,
         id_field,
         div_field,
         request_layout,
         paint,
-        pointer_hits: body(image, resolver).and_then(|code| PointerHits::locate_win64(&code)),
+        pointer_hits: PointerHits::locate_native(image, resolver),
         style,
         style_refinement,
         refinement_background: layout.background,

@@ -88,6 +88,7 @@ const settings = definePluginSettings({
         type: OptionType.SLIDER,
         description: "Avatar size in preset list.",
         markers: [56, 64, 72, 80, 88, 96],
+        stickToMarkers: true,
         default: 56,
     },
 });

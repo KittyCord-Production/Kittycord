@@ -1,15 +1,31 @@
 import { addChatBarButton } from "@api/ChatButtons";
 import { sendBotMessage } from "@api/Commands";
-import { UserStore } from "@api/Stores";
-import { readClipboard } from "@utils/clipboard";
+import { DraftStore, DraftType, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
 let removeBtn: (() => void) | undefined;
 
-function preview(content?: string, channelId?: string) {
-    if (!content || !channelId) return;
+function preview(channelId?: string) {
+    const content = channelId && DraftStore.getDraft(channelId, DraftType.ChannelMessage);
+    if (!content) return;
     sendBotMessage(channelId, { content, author: UserStore.getCurrentUser() });
+}
+
+function setVisible(visible: boolean) {
+    if (visible === !!removeBtn) return;
+    if (!visible) {
+        removeBtn?.();
+        removeBtn = undefined;
+        return;
+    }
+    removeBtn = addChatBarButton("preview-message", {
+        chat: "any",
+        icon: "icons/Eye.svg",
+        tooltip: "Preview Message",
+        color: "default",
+        onClick: event => preview(event.channelId),
+    });
 }
 
 definePlugin({
@@ -20,17 +36,17 @@ definePlugin({
     isVencord: true,
 
     start() {
-        removeBtn = addChatBarButton("preview-message", {
-            chat: "any",
-            icon: "icons/Eye.svg",
-            tooltip: "Preview Message",
-            color: "default",
-            onClick: event => preview(readClipboard?.(), event.channelId),
-        });
+        const channelId = SelectedChannelStore.getChannelId();
+        setVisible(!!channelId && DraftStore.getDraft(channelId, DraftType.ChannelMessage).length > 0);
     },
 
     stop() {
-        removeBtn?.();
-        removeBtn = undefined;
+        setVisible(false);
+    },
+
+    gateway: {
+        "equicord:draft-change"({ draft }: { draft: string; }) {
+            setVisible(draft.length > 0);
+        },
     },
 });

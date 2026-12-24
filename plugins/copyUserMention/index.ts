@@ -3,7 +3,7 @@ import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-let removeMenu: (() => void) | null = null;
+let removeItem: (() => void) | undefined;
 
 definePlugin({
     name: "CopyUserMention",
@@ -12,19 +12,17 @@ definePlugin({
     authors: [EquicordDevs.Cortex, Devs.castdrian],
 
     start() {
-        removeMenu = addContextMenuItem("user-context", {
-            icon: "icons/At.svg",
+        removeItem = addContextMenuItem("user-context", {
             id: "vc-copy-user-mention",
             label: "Copy User Mention",
+            icon: "icons/At.svg",
             requires: "user",
-            onClick(event) {
-                if (event.userId) copyToClipboard?.(`<@${event.userId}>`);
-            },
+            onClick: ({ userId }) => userId && copyToClipboard?.(`<@${userId}>`),
         });
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        removeItem?.();
+        removeItem = undefined;
     },
 });

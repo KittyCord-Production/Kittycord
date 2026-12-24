@@ -6,9 +6,9 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
 
-use super::locate::{abi, call_target, decode_arm64, unwrap_arm64_call};
+use super::locate::{abi, callee, decode_arm64, unwrap_arm64_call};
 use super::{BASICS, Button, CONTROLS, Callback, CallbackVtable, Div, Gpui, SharedString, anchor, direct_calls};
 use crate::api::SharedStringRefusal;
 use crate::utils::arguments;
@@ -178,6 +178,17 @@ struct Inputs {
     input_child: usize,
 }
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
+struct PasswordInput {
+    editor_at: usize,
+    set_masked: usize,
+}
+static PASSWORD_INPUT: OnceLock<PasswordInput> = OnceLock::new();
+
+enum InputKind {
+    Text,
+    Area,
+    Password { masked: bool },
+}
 // TextArea::new and its Div child. The TextArea takes the same FieldState as TextInput.
 static AREAS: OnceLock<[usize; 2]> = OnceLock::new();
 static PLACEHOLDER: OnceLock<usize> = OnceLock::new();
@@ -759,6 +770,10 @@ core::arch::global_asm!(
 unsafe fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]) {
     let pair = crate::utils::arm64::call_sret(target, std::ptr::null_mut(), [arg as usize, 0, 0, 0, 0, 0, 0, 0]);
     *out = [pair.0 as u64, pair.1 as u64];
+}
+
+fn profile_action(user: u64) -> ([usize; 3], &'static CallbackVtable) {
+    ([user as usize, 0, 0], &PROFILE_CALLBACK)
 }
 
 unsafe extern "C-unwind" fn on_profile(
@@ -1375,11 +1390,13 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_render_view_entry",
+    ".globl {eq_render_view_entry}",
     ".p2align 2",
-    "_eq_render_view_entry:",
+    "{eq_render_view_entry}:",
     "    mov x3, x8",
-    "    b _eq_render_view_arm64",
+    "    b {eq_render_view_arm64}",
+    eq_render_view_entry = sym eq_render_view_entry,
+    eq_render_view_arm64 = sym eq_render_view_arm64,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -1818,190 +1835,64 @@ fn profile_at(image: &Image, api: usize, site: usize) -> Result<Profile, String>
 }
 
 fn profile_from_card(image: &Image, api: usize, card: usize) -> Result<Profile, String> {
-    if image.arm64 {
-        return profile_from_card_arm64(image, api, card);
-    }
-    let [context] = direct_calls(image, card, 0x80, true)?[..] else {
-        return Err("profile context missing".to_owned());
-    };
-    let (args, _) = abi(image);
-    let body = code(image, context, 0x300)?;
-    let store = |ins: &Instruction| {
-        ins.op0_kind() == OpKind::Memory && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
-    };
-    let clears = |ins: &Instruction| {
-        store(ins)
-            && match ins.mnemonic() {
-                Mnemonic::Mov => matches!(ins.op1_kind(), OpKind::Immediate8 | OpKind::Immediate16),
-                Mnemonic::And => ins.op1_kind() == OpKind::Immediate8to16 && ins.immediate8to16() == 0,
-                _ => false,
-            }
-    };
-    let flag = body
-        .windows(2)
-        .find(|pair| {
-            pair[0].mnemonic() == Mnemonic::Mov
-                && store(&pair[0])
-                && pair[0].op1_kind() == OpKind::Register
-                && pair[0].memory_size() == MemorySize::UInt8
-                && clears(&pair[1])
-                && pair[1].memory_base() == pair[0].memory_base()
-        })
-        .ok_or("profile context flag missing")?[1]
-        .memory_displacement64() as usize;
-    let tests_context = |wrapper: usize| {
-        code(image, wrapper, 0x40).is_ok_and(|head| {
-            head.iter()
-                .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-                .any(|ins| {
-                    ins.mnemonic() == Mnemonic::Cmp
-                        && ins.memory_base() == args[1]
-                        && ins.memory_size() == MemorySize::UInt8
-                        && ins.memory_displacement64() as usize == flag + 1
-                })
-        })
-    };
-    let mut wrappers: Vec<usize> = callers(image, context)
-        .into_iter()
-        .filter_map(|at| direct_calls(image, at, 0x40, true).ok()?.get(1).copied())
-        .chain(
-            callers(image, api)
-                .into_iter()
-                .filter_map(|at| image.function_start(at))
-                .filter(|&wrapper| tests_context(wrapper)),
-        )
-        .collect();
-    wrappers.sort_unstable();
-    wrappers.dedup();
-    let (wrapper, slot) = choose(wrappers, Survivors::One, |wrapper| {
-        profile_slot(image, api, wrapper, args)
-    })
-    .named("profile card wrapper")?;
-    if slot > 0x4000 || flag >= 0x58 {
-        return Err("profile layout changed".to_owned());
-    }
-    Ok(Profile {
-        slot,
-        context,
-        flag,
-        wrapper,
-        image: (image.base, image.size),
-    })
-}
-
-fn profile_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) -> Result<(usize, usize), String> {
-    let instructions = code(image, wrapper, 0x100)?;
-    let getter = instructions
-        .iter()
-        .position(|ins| direct_calls(image, ins.ip() as usize, ins.len(), false).is_ok_and(|calls| calls == [api]))
-        .ok_or("profile getter missing")?;
-    let slot = instructions[getter..]
-        .iter()
-        .find(|ins| {
-            (ins.mnemonic() == Mnemonic::Call || ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == Register::RAX)
-                && ins.memory_base() == Register::RAX
-        })
-        .ok_or("profile slot missing")?
-        .memory_displacement64() as usize;
-    let call = getter
-        + 1
-        + instructions[getter + 1..]
-            .iter()
-            .position(|ins| ins.mnemonic() == Mnemonic::Call)
-            .ok_or("profile slot call missing")?;
-    let sysv = args[0] == Register::RDI;
-    let (registers, stack) = if sysv { (6, 0) } else { (4, 0x20) };
-    let mut slots: Vec<u64> = instructions[getter..call]
-        .iter()
-        .filter(|ins| {
-            ins.mnemonic() != Mnemonic::Push
-                && ins.op0_kind() == OpKind::Memory
-                && ins.memory_base() == Register::RSP
-                && ins.memory_index() == Register::None
-                && (stack..stack + 0x40).contains(&ins.memory_displacement64())
-        })
-        .map(|ins| ins.memory_displacement64())
-        .collect();
-    slots.sort_unstable();
-    slots.dedup();
-    let pushed = if sysv {
-        instructions[getter..call]
-            .iter()
-            .fold(0usize, |depth, ins| match ins.mnemonic() {
-                Mnemonic::Push => depth + 1,
-                Mnemonic::Pop => depth.saturating_sub(1),
-                _ => depth,
-            })
-    } else {
-        0
-    };
-    if registers + slots.len() + pushed != 9 {
-        return Err(format!(
-            "profile slot takes {} arguments, expected 9",
-            registers + slots.len() + pushed
-        ));
-    }
-    Ok((wrapper, slot))
-}
-
-fn profile_from_card_arm64(image: &Image, api: usize, card: usize) -> Result<Profile, String> {
     let [context, ..] = direct_calls(image, card, 0x80, true)?[..] else {
         return Err("profile context missing".to_owned());
     };
-    let body = decode_arm64(image, context, 0x300)?;
-    let flag = body
-        .windows(2)
-        .find_map(|pair| {
-            let [
-                (
-                    _,
-                    Ins::Store {
-                        rt: r0,
-                        rn: b0,
-                        offset: o0,
-                        size: 1,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    },
-                ),
-                (
-                    _,
-                    Ins::Store {
-                        rt: 31,
-                        rn: b1,
-                        offset: o1,
-                        size: 1 | 2,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    },
-                ),
-            ] = pair
-            else {
-                return None;
-            };
-            (*r0 < 31 && *b0 < 29 && *b1 == *b0 && *o0 >= 0 && *o1 > *o0).then_some(*o1 as usize)
-        })
-        .ok_or("profile context flag missing")?;
+    // The context stores a byte from a register and then clears the flag after it through the same pointer.
+    let mut previous = None;
+    let flag = flow::walk(image, context, context + 0x300, |insn, state| {
+        let before = previous.take();
+        let Op::Store {
+            src,
+            pair: None,
+            mem:
+                ops::Mem {
+                    base: Some(base),
+                    offset,
+                    mode: Addressing::Offset,
+                },
+            size,
+        } = insn.op
+        else {
+            return ControlFlow::Continue(());
+        };
+        if matches!(state.value(base), Value::Stack(_)) {
+            return ControlFlow::Continue(());
+        }
+        match src {
+            Operand::Imm(0) | Operand::Reg(ops::Reg::ZERO)
+                if size <= 2 && before.is_some_and(|(stored, at)| stored == base && offset > at) =>
+            {
+                return ControlFlow::Break(offset as usize);
+            }
+            Operand::Reg(_) if size == 1 && offset >= 0 => previous = Some((base, offset)),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })
+    .ok_or("profile context flag missing")?;
+    // A wrapper that checks the context's flag first.
     let tests_context = |wrapper: usize| {
-        decode_arm64(image, wrapper, 0x30).is_ok_and(|head| {
-            head.windows(2).any(|w| {
-                matches!(
-                    w,
-                    [(_, Ins::Load {
-                        rt,
-                        rn: 0,
+        flow::walk_with_output(image, wrapper, wrapper + 0x40, |insn, state| match state.test(insn) {
+            Some(flow::Test {
+                lhs:
+                    Value::Loaded {
+                        from: Holder::Argument(0),
                         offset,
                         size: 1,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    }), (_, Ins::Cbz {
-                        rt: crt,
-                        nonzero: true,
-                        ..
-                    })] if *rt == *crt && *offset as usize == flag + 1
-                )
-            })
+                    },
+                rhs: Value::Constant(constant),
+                and: false,
+                cond,
+                ..
+            }) if offset as usize == flag + 1
+                && matches!((constant, cond), (0, ops::Cond::NotEqual) | (1, ops::Cond::Equal)) =>
+            {
+                ControlFlow::Break(true)
+            }
+            _ => ControlFlow::Continue(()),
         })
+        .unwrap_or(false)
     };
     let mut wrappers: Vec<usize> = callers(image, context)
         .into_iter()
@@ -2015,10 +1906,8 @@ fn profile_from_card_arm64(image: &Image, api: usize, card: usize) -> Result<Pro
         .collect();
     wrappers.sort_unstable();
     wrappers.dedup();
-    let (wrapper, slot) = choose(wrappers, Survivors::One, |wrapper| {
-        profile_slot_arm64(image, api, wrapper)
-    })
-    .named("profile card wrapper")?;
+    let (wrapper, slot) =
+        choose(wrappers, Survivors::One, |wrapper| profile_slot(image, api, wrapper)).named("profile card wrapper")?;
     if slot > 0x4000 || flag >= 0x58 {
         return Err("profile layout changed".to_owned());
     }
@@ -2031,56 +1920,68 @@ fn profile_from_card_arm64(image: &Image, api: usize, card: usize) -> Result<Pro
     })
 }
 
-fn profile_slot_arm64(image: &Image, api: usize, wrapper: usize) -> Result<(usize, usize), String> {
-    let insns = decode_arm64(image, wrapper, 0x100)?;
-    let getter = insns
-        .iter()
-        .position(|&(pc, ins)| matches!(ins, Ins::Bl(target) if unwrap_arm64_call(image, pc, target) == Some(api)))
-        .ok_or("profile getter missing")?;
-    let slot = insns[getter..]
-        .iter()
-        .find_map(|&(_, ins)| match ins {
-            Ins::Load {
-                rn: 0,
-                offset,
-                size: 8,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            } if offset > 0 => Some(offset as usize),
-            _ => None,
-        })
-        .ok_or("profile slot missing")?;
-    let call = getter
-        + 1
-        + insns[getter + 1..]
-            .iter()
-            .position(|&(_, ins)| matches!(ins, Ins::Br(_) | Ins::Blr(_)))
-            .ok_or("profile slot call missing")?;
-    // Verify the wrapper sets x8 (sret) and x3..x7 plus calls an outlined helper for x0..x2 (9 args total).
-    let mut regs = [false; 9];
-    for &(_, ins) in &insns[getter..call] {
-        match ins {
-            Ins::MovReg { rd, .. } | Ins::Mov { rd, .. } | Ins::Add { rd, .. } if rd <= 8 => {
-                regs[usize::from(rd)] = true;
+fn profile_slot(image: &Image, api: usize, wrapper: usize) -> Result<(usize, usize), String> {
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("profile wrapper"))?;
+    let (mut getter, mut slot, mut written, mut stored) = (false, None, 0, Vec::new());
+    let sp = flow::walk_outlined(
+        image,
+        flow::Returns::InRegister,
+        wrapper,
+        wrapper + 0x100,
+        |insn, state| {
+            if !getter {
+                getter = callee(image, insn) == Some(api);
+                return ControlFlow::Continue(());
             }
-            Ins::Bl(helper) => {
-                if let Ok(h) = decode_arm64(image, helper, 0x24) {
-                    for &(_, hi) in &h {
-                        match hi {
-                            Ins::MovReg { rd, .. } | Ins::Mov { rd, .. } | Ins::Add { rd, .. } if rd <= 8 => {
-                                regs[usize::from(rd)] = true;
-                            }
-                            Ins::Ret | Ins::B(_) => break,
-                            _ => {}
-                        }
+            if let Op::Load { mem, size: 8, .. } | Op::Call(ops::Target::Memory(mem)) = insn.op
+                && slot.is_none()
+                && let Value::Loaded {
+                    from: Holder::Returned(_),
+                    offset,
+                    size: 8,
+                } = state.load(mem, 0, 8)
+                && offset > 0
+            {
+                slot = Some(offset as usize);
+            }
+            written |= insn.writes;
+            match insn.op {
+                Op::Call(ops::Target::Direct(_)) if image.arm64 => {}
+                Op::Call(_) => return ControlFlow::Break(state.value(ops::Reg::SP)),
+                Op::Jump(ops::Target::Register(_)) if image.arm64 => {
+                    return ControlFlow::Break(state.value(ops::Reg::SP));
+                }
+                Op::Store { mem, .. } => {
+                    if let Value::Stack(at) = state.address(mem, 0) {
+                        stored.push(at);
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
+            ControlFlow::Continue(())
+        },
+    );
+    if !getter {
+        return Err("profile getter missing".to_owned());
     }
-    let count = regs.iter().filter(|&&set| set).count();
+    let slot = slot.ok_or("profile slot missing")?;
+    let Some(Value::Stack(sp)) = sp else {
+        return Err("profile slot call missing".to_owned());
+    };
+    let home = sp + if abi == arguments::Abi::Win64 { 0x20 } else { 0 };
+    stored.sort_unstable();
+    stored.dedup();
+    let count = match abi {
+        arguments::Abi::Arm64 => {
+            let arguments = flow::argument_registers(abi)
+                .iter()
+                .fold(flow::output_register(abi).bit(), |mask, reg| mask | reg.bit());
+            (written & arguments).count_ones() as usize
+        }
+        _ => {
+            flow::argument_registers(abi).len() + stored.iter().filter(|&&at| (home..home + 0x40).contains(&at)).count()
+        }
+    };
     if count != 9 {
         return Err(format!("profile slot takes {count} arguments, expected 9"));
     }
@@ -2144,14 +2045,28 @@ fn input_field_anchors(image: &Image) -> Result<(usize, usize, usize), String> {
     let [placeholder, drop, ..] = direct_calls(image, app_id, 0x40, false)?[..] else {
         return Err("app ID field setters missing".to_owned());
     };
-    // The perk ID field calls the constructor and value setter before setting that placeholder.
+    let size = |function: usize| image.function_bounds(function).map(|(start, end)| end - start);
     let mut fields: Vec<_> = image
         .find(b"Perk ID")
         .into_iter()
         .flat_map(|literal| image.lea_refs(literal))
         .filter_map(|site| {
-            if direct_calls(image, site, 0x28, false).ok()?.first() != Some(&placeholder) {
-                return None;
+            let setter = *direct_calls(image, site, 0x28, false).ok()?.first()?;
+            if setter != placeholder {
+                let len = size(placeholder)?;
+                if size(setter)? != len {
+                    return None;
+                }
+                if !image.arm64 {
+                    let instructions = |at| {
+                        code(image, at, len)
+                            .ok()
+                            .map(|body| body.into_iter().map(|ins| ins.code()))
+                    };
+                    if !instructions(setter)?.eq(instructions(placeholder)?) {
+                        return None;
+                    }
+                }
             }
             let start = image.function_start(site)?;
             let calls = direct_calls(image, start, site - start, false).ok()?;
@@ -2375,6 +2290,100 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
         true => Ok(setter),
         false => Err("FieldState placeholder setter not found".to_owned()),
     }
+}
+
+fn prepare_password_input(image: &Image, inputs: &Inputs) -> Result<PasswordInput, String> {
+    // The visibility action's callback table carries the same editor toggle in two forms.
+    let tables = image
+        .find(b"AUTH_PASSWORD_VISIBLE")
+        .into_iter()
+        .flat_map(|label| image.lea_refs(label))
+        .filter_map(|site| image.function_start(site).map(|start| (start, site)))
+        .flat_map(|(start, end)| flow::addresses(image, start, end))
+        .filter_map(|(_, table)| {
+            if image.read_uint(table + 16, 8) != Some(8) {
+                return None;
+            }
+            Some([
+                image.slot(table + 24, Slots::InImage)?,
+                image.slot(table + 32, Slots::InImage)?,
+            ])
+        });
+    let mut setters = Vec::new();
+    for [once, shared] in tables {
+        let calls = |target| {
+            let (start, end) = image.function_bounds(target)?;
+            (start == target && end - start < 0x300)
+                .then(|| direct_calls(image, start, end - start, false).ok())
+                .flatten()
+        };
+        let (Some(once), Some(shared)) = (calls(once), calls(shared)) else {
+            continue;
+        };
+        setters.extend(once.into_iter().filter(|&target| {
+            shared.contains(&target)
+                && flow::walk(image, target, target + 0x80, |insn, state| {
+                    if let Op::Store { src, mem, size: 1, .. } = insn.op
+                        && state.operand(src) == Value::Argument(1)
+                        && matches!(state.address(mem, 0), Value::Offset { from: Holder::Argument(0), offset } if offset > 0)
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_some()
+        }));
+    }
+    setters.sort_unstable();
+    setters.dedup();
+    let [set_masked] = setters.as_slice() else {
+        return Err(format!(
+            "editor visibility setter not unique ({} matches)",
+            setters.len()
+        ));
+    };
+
+    // FieldState::new initializes its text and moves the 32-byte editor entity in next to it.
+    let (state_new, _, _) = input_field_anchors(image)?;
+    let mut constructors = direct_calls(image, state_new, 0x40, false)?;
+    constructors.push(state_new);
+    let editor_at = inputs.value_at + size_of::<SharedString>();
+    if editor_at + 0x20 > inputs.field_size
+        || !constructors.into_iter().any(|target| {
+            let Some((start, end)) = image.function_bounds(target) else {
+                return false;
+            };
+            if target != start || end - start > 0x2000 {
+                return false;
+            }
+            let (mut text, mut editor) = (false, 0u32);
+            flow::walk_outlined(image, flow::Returns::ThroughOutput, start, end, |insn, state| {
+                if let Op::Store { mem, size, pair, .. } = insn.op
+                    && let Value::Offset {
+                        from: Holder::Output,
+                        offset,
+                    } = state.address(mem, 0)
+                {
+                    let offset = offset as usize;
+                    let bytes = usize::from(size) * if pair.is_some() { 2 } else { 1 };
+                    text |= offset == inputs.value_at;
+                    if let Some(offset) = offset.checked_sub(editor_at)
+                        && offset + bytes <= 32
+                    {
+                        editor |= (u32::MAX >> (32 - bytes)) << offset;
+                    }
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            text && editor == u32::MAX
+        })
+    {
+        return Err("FieldState editor entity missing".to_owned());
+    }
+    Ok(PasswordInput {
+        editor_at,
+        set_masked: *set_masked,
+    })
 }
 
 fn output_size(image: &Image, function: usize, len: usize) -> Option<usize> {
@@ -2780,10 +2789,9 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
         .ok_or("Modal child missing")?;
 
     // Every view modal wrapper loads the open slot from the app API table right after checking it, before the
-    // type name.
-    let find_open_slots = |type_name: &[u8]| -> Vec<usize> {
-        let mut opens: Vec<usize> = image
-            .find(type_name)
+    // type name. The crate name is not part of the anchor because Phoenix renamed the settings crate.
+    let find_open_slots = |suffix: &str| -> Vec<usize> {
+        let mut opens: Vec<usize> = crate_qualified(image, suffix)
             .into_iter()
             .flat_map(|string| image.lea_refs(string))
             .filter_map(|site| {
@@ -2813,13 +2821,9 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
         opens.dedup();
         opens
     };
-    let mut opens =
-        find_open_slots(b"discord_desktop_user_settings_view::nav::dm_settings_upsell::DmSettingsUpsellDialog");
+    let mut opens = find_open_slots("::nav::dm_settings_upsell::DmSettingsUpsellDialog");
     if opens.is_empty() {
-        opens = find_open_slots(b"discord_desktop_user_settings::nav::dm_settings_upsell::DmSettingsUpsellDialog");
-    }
-    if opens.is_empty() {
-        opens = find_open_slots(b"discord_desktop_user_settings::nav::download_apps::DownloadAppsModal");
+        opens = find_open_slots("::nav::download_apps::DownloadAppsModal");
     }
     let [open] = opens[..] else {
         return Err(format!("view slot not unique ({} matches)", opens.len()));
@@ -2865,48 +2869,30 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
 // (`ONE_READER | WRITERS_PARKED_BIT`), and branches on equal (`b.eq`) to `bl unlock_shared_slow`.
 fn locate_unlock_shared_slow_arm64(image: &Image, upgrade: usize) -> Option<usize> {
     let (start, end) = image.function_bounds(upgrade).unwrap_or((upgrade, upgrade + 0x300));
-    let len = end.saturating_sub(start).min(0x400);
-    let insns = decode_arm64(image, start, len).ok()?;
-    let first_bl = |addr: usize| -> Option<usize> {
-        let block = decode_arm64(image, addr, 0x24).ok()?;
-        for &(pc, ins) in &block {
-            match ins {
-                Ins::Bl(dest) => return unwrap_arm64_call(image, pc, dest),
-                Ins::Ret | Ins::B(_) | Ins::Br(_) | Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. } => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        None
+    let first_call = |at: usize| {
+        let call = ops::code(image, at, at + 0x24).into_iter().find(|insn| {
+            matches!(
+                insn.op,
+                Op::Call(ops::Target::Direct(_)) | Op::Return | Op::Jump(_) | Op::Branch(_)
+            )
+        })?;
+        callee(image, &call)
     };
     let mut hits = Vec::new();
-    for win in insns.windows(2) {
-        let [
-            (
-                _,
-                Ins::Add {
-                    rd: 31,
-                    imm: -0x12,
-                    flags: true,
-                    ..
-                },
-            ),
-            (br_pc, Ins::BCond { cond, target }),
-        ] = win
-        else {
-            continue;
-        };
-        if *cond == 0 {
-            if let Some(callee) = first_bl(*target) {
-                hits.push(callee);
-            }
-        } else if *cond == 1
-            && let Some(callee) = first_bl(br_pc + 4)
+    flow::walk::<()>(image, start, end.min(start + 0x400), |insn, state| {
+        if let Op::Branch(target) = insn.op
+            && let Some(test) = state.test(insn)
+            && test.rhs == Value::Constant(0x12)
+            && !test.and
         {
-            hits.push(callee);
+            hits.extend(match test.cond {
+                ops::Cond::Equal => first_call(target),
+                ops::Cond::NotEqual => first_call(insn.next()),
+                _ => None,
+            });
         }
-    }
+        ControlFlow::Continue(())
+    });
     hits.sort_unstable();
     hits.dedup();
     match hits[..] {
@@ -2963,13 +2949,12 @@ fn locate_modal_size_offset(image: &Image, modal_size: usize) -> Option<usize> {
     }
 }
 
-fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
+/// Candidate starts of the type names ending in `suffix` (which begins with `::`): every offset inside the
+/// identifier run before it, since the crate name is not delimited from the name packed in front of it.
+fn crate_qualified(image: &Image, suffix: &str) -> Vec<usize> {
     const CRATE_NAME: usize = 64;
-    let found = image.find(format!("::hosted::{path}").as_bytes());
-    if found.is_empty() {
-        return Err(format!("hosted type {path} not found"));
-    }
-    Ok(found
+    image
+        .find(suffix.as_bytes())
         .into_iter()
         .flat_map(|at| {
             let before = image.read(at - CRATE_NAME, CRATE_NAME).unwrap_or_default();
@@ -2980,7 +2965,15 @@ fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
                 .count();
             at - name..at
         })
-        .collect())
+        .collect()
+}
+
+fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
+    let found = crate_qualified(image, &format!("::hosted::{path}"));
+    if found.is_empty() {
+        return Err(format!("hosted type {path} not found"));
+    }
+    Ok(found)
 }
 
 fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, String> {
@@ -3041,13 +3034,6 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
                 .map(|offset| offset as usize)
         })
         .ok_or("settings user view field missing")?;
-    let lookup = |read: usize| {
-        if image.arm64 {
-            entity_lookup_arm64(image, read)
-        } else {
-            entity_lookup(image, read, super::locate::abi(image).0)
-        }
-    };
     // Either a thunk that offsets the view and jumps to WeakEntity::clone, or the clone inlined at that offset: it
     // reads the id words and the weak pointer, skips a dangling one and stores it in the handle it returns.
     let (read, workspace) = calls
@@ -3105,10 +3091,10 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
             })
             .flatten()?;
             let field = field? as usize;
-            (!thunk || lookup(pair[0]).is_ok()).then_some((pair[0], field))
+            (!thunk || entity_lookup(image, pair[0]).is_ok()).then_some((pair[0], field))
         })
         .ok_or("settings workspace handle missing")?;
-    let entity = lookup(read).map(|lookup| EntityRead {
+    let entity = entity_lookup(image, read).map(|lookup| EntityRead {
         read,
         workspace,
         lookup,
@@ -3298,241 +3284,76 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     })
 }
 
-fn entity_lookup_arm64(image: &Image, read: usize) -> Result<EntityLookup, String> {
+fn entity_lookup(image: &Image, read: usize) -> Result<EntityLookup, String> {
     let (_, end) = image
         .function_bounds(read)
         .ok_or_else(|| format!("entity read {read:#x} has no function bounds"))?;
-    let insns = decode_arm64(image, read, end - read)?;
-    let mut saw_id = false;
-    let mut entities = None;
-    for &(pc, ins) in &insns {
-        match ins {
-            Ins::LoadPair {
-                rn: 0,
-                offset: 0,
-                size: 4,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            } => saw_id = true,
-            Ins::Load {
-                rn: 0,
-                offset: 0 | 4,
-                size: 4,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            } => saw_id = true,
-            Ins::Add {
-                rn: 1,
-                imm,
-                flags: false,
-                ..
-            } if imm > 0 && (imm as usize) < ENTITY_MAP_MAX => entities = Some(imm as usize),
-            Ins::Bl(target) => {
-                // LLVM may outline the entity-id load, entities-map add, and tail branch into one helper
-                // (`ldp w8, w2, [x0]; add x0, x1, #entities; mov x1, x8; b lookup`).
-                if (!saw_id || entities.is_none())
-                    && let Ok(h) = decode_arm64(image, target, 0x24)
-                {
-                    for &(_, hi) in &h {
-                        match hi {
-                            Ins::LoadPair {
-                                rn: 0,
-                                offset: 0,
-                                size: 4,
-                                mode: Addressing::Offset,
-                                simd: false,
-                                ..
-                            }
-                            | Ins::Load {
-                                rn: 0,
-                                offset: 0 | 4,
-                                size: 4,
-                                mode: Addressing::Offset,
-                                simd: false,
-                                ..
-                            } => saw_id = true,
-                            Ins::Add {
-                                rd: 0,
-                                rn: 1,
-                                imm,
-                                flags: false,
-                            } if imm > 0 && (imm as usize) < ENTITY_MAP_MAX => {
-                                entities = Some(imm as usize);
-                            }
-                            Ins::B(dest) if saw_id => {
-                                let entities = entities
-                                    .ok_or_else(|| format!("entity read {read:#x}: entity map offset missing"))?;
-                                let function = unwrap_arm64_call(image, pc, dest)
-                                    .ok_or_else(|| format!("entity read {read:#x}: lookup call left code"))?;
-                                return Ok(EntityLookup { function, entities });
-                            }
-                            Ins::Ret => break,
-                            _ => {}
-                        }
-                    }
-                }
-                if !saw_id {
-                    return Err(format!("entity read {read:#x}: call before entity id load"));
-                }
-                let entities = entities.ok_or_else(|| format!("entity read {read:#x}: entity map offset missing"))?;
-                let function = unwrap_arm64_call(image, pc, target)
-                    .ok_or_else(|| format!("entity read {read:#x}: lookup call left code"))?;
-                return Ok(EntityLookup { function, entities });
-            }
-            _ => {}
-        }
-    }
-    Err(format!("entity read {read:#x}: no lookup call"))
-}
-
-fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<EntityLookup, String> {
-    let (_, end) = image
-        .function_bounds(read)
-        .ok_or_else(|| format!("entity read {read:#x} has no function bounds"))?;
-    let bytes = image.read(read, end - read).ok_or("modal code outside image")?;
-    let read_code = Decoder::with_ip(64, bytes, read as u64, DecoderOptions::NONE);
-    let (call, entities) = app_entities(read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
+    let (call, entities) = app_entities(image, read, end).map_err(|err| format!("entity read {read:#x}: {err}"))?;
     let function = lookup_function(image, read, &call)?;
     Ok(EntityLookup { function, entities })
 }
 
-fn lookup_function(image: &Image, read: usize, call: &Instruction) -> Result<usize, String> {
-    let function = call_target(image, call).ok_or_else(|| {
-        format!(
+fn lookup_function(image: &Image, read: usize, call: &ops::Insn) -> Result<usize, String> {
+    let function = callee(image, call).ok_or_else(|| match call.op {
+        Op::Call(ops::Target::Slot(_)) => format!(
             "entity read {read:#x}: the lookup call at {:#x} goes through an unresolved slot",
-            call.ip()
-        )
+            call.at
+        ),
+        _ => format!(
+            "entity read {read:#x}: the lookup call at {:#x} leaves the code",
+            call.at
+        ),
     })?;
     let code = image.code().ok_or("the image has no code section")?;
     if !(code.base..code.base + code.size).contains(&function) {
         return Err(format!(
             "entity read {read:#x}: the lookup call at {:#x} leaves the code",
-            call.ip()
+            call.at
         ));
     }
     Ok(function)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Held {
-    Entity,
-    App,
-    AppPlus(usize),
-    IdLow,
-    IdHigh,
-    Unknown,
-}
-
-fn app_entities(
-    read: impl IntoIterator<Item = Instruction>,
-    args: [Register; 4],
-) -> Result<(Instruction, usize), &'static str> {
-    let family = |register: Register| match register {
-        wide if wide.is_gpr64() => Some(wide as usize - Register::RAX as usize),
-        low if low.is_gpr32() => Some(low as usize - Register::EAX as usize),
-        _ => None,
+fn app_entities(image: &Image, start: usize, end: usize) -> Result<(ops::Insn, usize), &'static str> {
+    let mut call = None;
+    let first = flow::walk_outlined(image, flow::Returns::InRegister, start, end, |insn, state| {
+        if call.is_some() && (start..end).contains(&insn.at) || matches!(insn.op, Op::Return) {
+            return ControlFlow::Break(call.take());
+        }
+        call = matches!(insn.op, Op::Call(_)).then(|| (*insn, state.clone()));
+        ControlFlow::Continue(())
+    });
+    let Some((call, state)) = first.unwrap_or(call) else {
+        return Err("no call before the function ends");
     };
-    let mut held = [Held::Unknown; 16];
-    let at = |held: &[Held; 16], register: Register| family(register).map_or(Held::Unknown, |index| held[index]);
-    for (register, value) in [(args[0], Held::Entity), (args[1], Held::App)] {
-        if let Some(index) = family(register) {
-            held[index] = value;
-        }
+    if !matches!(
+        (call.op, arguments::abi(image)),
+        (Op::Call(ops::Target::Direct(_)), _) | (Op::Call(ops::Target::Slot(_)), Ok(arguments::Abi::SysV))
+    ) {
+        return Err("the first call is not a direct near call");
     }
-    for ins in read {
-        let to = ins.op0_register();
-        let value = match (ins.mnemonic(), ins.op0_kind(), ins.op1_kind()) {
-            (Mnemonic::Call, ..) => {
-                let got = args[0] == Register::RDI && ins.is_ip_rel_memory_operand();
-                if ins.op0_kind() != OpKind::NearBranch64 && !got {
-                    return Err("the first call is not a direct near call");
-                }
-                let Held::AppPlus(entities) = at(&held, args[0]) else {
-                    return Err("the first argument is not the app plus an offset");
-                };
-                if entities >= ENTITY_MAP_MAX {
-                    return Err("the entity map offset is not below the map limit");
-                }
-                if at(&held, args[1]) != Held::IdLow {
-                    return Err("the second argument is not the entity's low id word");
-                }
-                if at(&held, args[2]) != Held::IdHigh {
-                    return Err("the third argument is not the entity's high id word");
-                }
-                return Ok((ins, entities));
-            }
-            (Mnemonic::Endbr64, ..) => continue,
-            (Mnemonic::Push, OpKind::Register, _) if to.is_gpr64() => continue,
-            (Mnemonic::Sub, OpKind::Register, OpKind::Immediate8to64 | OpKind::Immediate32to64)
-                if to == Register::RSP =>
-            {
-                continue;
-            }
-            (Mnemonic::Mov, OpKind::Memory, OpKind::Register)
-                if ins.memory_base() == Register::RSP
-                    && ins.memory_index() == Register::None
-                    && ins.segment_prefix() == Register::None
-                    && ins.op1_register().is_gpr64() =>
-            {
-                continue;
-            }
-            (Mnemonic::Mov, OpKind::Register, OpKind::Register) => {
-                let source = ins.op1_register();
-                let from = at(&held, source);
-                if to.is_gpr64() && source.is_gpr64() {
-                    from
-                } else if !(to.is_gpr32() && source.is_gpr32()) {
-                    return Err("a register move before the call is narrower than 32 bits");
-                } else if matches!(from, Held::IdLow | Held::IdHigh) {
-                    from
-                } else {
-                    Held::Unknown
-                }
-            }
-            (Mnemonic::Mov, OpKind::Register, OpKind::Memory) => {
-                if !to.is_gpr32() {
-                    return Err("a load before the call is not a 32-bit read");
-                }
-                if ins.memory_index() != Register::None
-                    || ins.segment_prefix() != Register::None
-                    || !ins.memory_base().is_gpr64()
-                    || at(&held, ins.memory_base()) != Held::Entity
-                {
-                    return Err("a load before the call reads from somewhere other than the entity");
-                }
-                match ins.memory_displacement64() {
-                    0 => Held::IdLow,
-                    4 => Held::IdHigh,
-                    _ => return Err("a load before the call reads an entity field other than the id words"),
-                }
-            }
-            (Mnemonic::Lea, OpKind::Register, _) if to.is_gpr64() => match (ins.memory_index(), ins.memory_base()) {
-                (Register::None, Register::RSP) => Held::Unknown,
-                (Register::None, base) if base.is_gpr64() && at(&held, base) == Held::App => {
-                    Held::AppPlus(ins.memory_displacement64() as usize)
-                }
-                _ => return Err("a lea before the call reads from somewhere other than the app or the stack"),
-            },
-            _ => {
-                return Err(
-                    "an instruction other than a push, a stack reservation or spill, a register move, an id load or a lea from the app or the stack sits before the call",
-                );
-            }
-        };
-        match family(to) {
-            Some(index) if Some(index) == family(Register::RSP) => {
-                return Err("the stack pointer is written other than by a push or a stack reservation");
-            }
-            Some(index) if Some(index) == family(args[3]) => {
-                return Err("an argument register past the third is written before the call");
-            }
-            Some(index) => held[index] = value,
-            None => {}
-        }
+    let Value::Offset {
+        from: Holder::Argument(1),
+        offset: entities,
+    } = state.argument(0)
+    else {
+        return Err("the first argument is not the app plus an offset");
+    };
+    if !(0..ENTITY_MAP_MAX as i64).contains(&entities) {
+        return Err("the entity map offset is not below the map limit");
     }
-    Err("no call before the function ends")
+    let id = |offset| Value::Loaded {
+        from: Holder::Argument(0),
+        offset,
+        size: 4,
+    };
+    if state.argument(1) != id(0) {
+        return Err("the second argument is not the entity's low id word");
+    }
+    if state.argument(2) != id(4) {
+        return Err("the third argument is not the entity's high id word");
+    }
+    Ok((call, entities as usize))
 }
 
 fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
@@ -3831,6 +3652,12 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
             let _ = AREAS.set(area);
         }
         Err(err) => crate::log(&format!("settings: multiline inputs unavailable: {err}")),
+    }
+    match prepare_password_input(image, &inputs) {
+        Ok(password) => {
+            let _ = PASSWORD_INPUT.set(password);
+        }
+        Err(err) => crate::log(&format!("settings: masked text inputs unavailable: {err}")),
     }
     INPUTS
         .set(inputs)
@@ -4178,15 +4005,19 @@ impl Gpui {
         placeholder: &'static str,
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
-        let inputs = INPUTS.get()?;
-        self.field_input(
-            parent,
-            id,
-            value,
-            placeholder,
-            edited,
-            [inputs.input_new, inputs.input_child],
-        )
+        self.field_input(parent, id, value, placeholder, edited, InputKind::Text)
+    }
+
+    pub fn password_input(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        edited: fn(&'static str, &str),
+        masked: bool,
+    ) -> Option<Div> {
+        self.field_input(parent, id, value, placeholder, edited, InputKind::Password { masked })
     }
 
     pub fn text_area(
@@ -4197,7 +4028,7 @@ impl Gpui {
         placeholder: &'static str,
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
-        self.field_input(parent, id, value, placeholder, edited, *AREAS.get()?)
+        self.field_input(parent, id, value, placeholder, edited, InputKind::Area)
     }
 
     fn field_input(
@@ -4207,9 +4038,17 @@ impl Gpui {
         value: &str,
         placeholder: &'static str,
         edited: fn(&'static str, &str),
-        [element_new, element_child]: [usize; 2],
+        kind: InputKind,
     ) -> Option<Div> {
         let inputs = INPUTS.get()?;
+        let password = match kind {
+            InputKind::Password { masked } => Some((PASSWORD_INPUT.get()?, masked)),
+            InputKind::Text | InputKind::Area => None,
+        };
+        let [element_new, element_child] = match kind {
+            InputKind::Area => *AREAS.get()?,
+            InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
+        };
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
             RENDER_WINDOW.load(Ordering::Relaxed),
@@ -4266,6 +4105,27 @@ impl Gpui {
             if !fields.contains_key(id) {
                 fields.insert(id, create_field(inputs, app, window, value, placeholder)?);
             }
+            if let Some((password, masked)) = password {
+                let field_state = state(&fields[id].handle);
+                if field_state.is_null() {
+                    return None;
+                }
+                // SAFETY: FieldState::new put this strong editor handle at the located offset.
+                // The setter borrows the editor and a Context with its app and weak handle.
+                let handle = field_state
+                    .add(password.editor_at)
+                    .cast::<[u8; 0x20]>()
+                    .read_unaligned();
+                let editor = state(&handle);
+                if editor.is_null() {
+                    return None;
+                }
+                let mut context = [0usize; 5];
+                context[0] = app;
+                std::ptr::copy_nonoverlapping(handle.as_ptr(), context.as_mut_ptr().add(1).cast(), handle.len());
+                let set_masked: extern "C" fn(*mut u8, bool, *mut usize) = transmute(password.set_masked);
+                set_masked(editor, masked, context.as_mut_ptr());
+            }
             let mut input = InputBuffer([0; 0x400]);
             let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
@@ -4303,6 +4163,12 @@ impl Gpui {
             edited(id, &text);
         }
         Some(out)
+    }
+
+    pub fn user_mention(&self, id: &'static str, name: &str, user: u64) -> Option<Div> {
+        PROFILE.get()?;
+        let (action, callback) = profile_action(user);
+        Some(self.any_button(self.div(), id, &format!("@{name}"), 1, action, callback))
     }
 
     // Shows the user's name as a tooltip and opens their profile on click.
@@ -4349,11 +4215,8 @@ impl Gpui {
             button.0[position] = 0;
             button.0[builders.button_variant] = 3;
             button.0[controls.button_scale] = 1;
-            self.callback(
-                button.0.as_mut_ptr().add(builders.button_click),
-                [user as usize, 0, 0],
-                &PROFILE_CALLBACK,
-            );
+            let (action, callback) = profile_action(user);
+            self.callback(button.0.as_mut_ptr().add(builders.button_click), action, callback);
             let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -4717,20 +4580,24 @@ mod tests {
         assert_eq!(modals.entity, Err("no entity read".to_owned()));
     }
 
-    const WINDOWS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
-    const SYSV: [Register; 4] = [Register::RDI, Register::RSI, Register::RDX, Register::RCX];
-    const OTHER: &str = "an instruction other than a push, a stack reservation or spill, a register move, an id load or a lea from the app or the stack sits before the call";
+    const PE: &[u8] = b"MZ";
+    const ELF: &[u8] = b"\x7fELF";
 
-    fn entities(bytes: &[u8], args: [Register; 4]) -> Result<(u64, usize), &'static str> {
-        let read = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
-        app_entities(read, args).map(|(call, entities)| (call.ip(), entities))
+    fn entities(bytes: &[u8], header: &[u8]) -> Result<(usize, usize), &'static str> {
+        let mut memory = vec![0; 0x1000 + bytes.len()];
+        memory[..header.len()].copy_from_slice(header);
+        memory[0x1000..].copy_from_slice(bytes);
+        let image = Image::new(memory.as_ptr() as usize, memory.len());
+        app_entities(&image, image.base + 0x1000, image.base + memory.len())
+            .map(|(call, entities)| (call.at - image.base, entities))
     }
 
-    fn profile_wrapper(wrapper: &[u8], args: [Register; 4]) -> Result<usize, String> {
+    fn profile_wrapper(wrapper: &[u8], header: &[u8]) -> Result<usize, String> {
         let mut memory = vec![0xcc; 0x200];
-        memory[..wrapper.len()].copy_from_slice(wrapper);
+        memory[..header.len()].copy_from_slice(header);
+        memory[0x40..0x40 + wrapper.len()].copy_from_slice(wrapper);
         let image = Image::new(memory.as_ptr() as usize, memory.len());
-        profile_slot(&image, image.base + 0x180, image.base, args).map(|(_, slot)| slot)
+        profile_slot(&image, image.base + 0x1c0, image.base + 0x40).map(|(_, slot)| slot)
     }
 
     #[test]
@@ -4741,7 +4608,7 @@ mod tests {
             0x30, 0x4c, 0x89, 0x4c, 0x24, 0x38, 0x48, 0x89, 0x74, 0x24, 0x40, 0x6a, 0x03, 0x41, 0x59, 0x48, 0x8b, 0x40,
             0x58, 0xff, 0xd0,
         ];
-        assert_eq!(profile_wrapper(&wrapper, WINDOWS), Ok(0x58));
+        assert_eq!(profile_wrapper(&wrapper, PE), Ok(0x58));
     }
 
     #[test]
@@ -4751,7 +4618,7 @@ mod tests {
             0xe8, 0x7b, 0x01, 0, 0, 0x48, 0x89, 0x4c, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x28, 0x4c, 0x89, 0x44, 0x24,
             0x30, 0x4c, 0x89, 0x4c, 0x24, 0x38, 0x48, 0x89, 0x74, 0x24, 0x40, 0x53, 0x48, 0x8b, 0x40, 0x58, 0xff, 0xd0,
         ];
-        assert_eq!(profile_wrapper(&wrapper, WINDOWS), Ok(0x58));
+        assert_eq!(profile_wrapper(&wrapper, PE), Ok(0x58));
     }
 
     #[test]
@@ -4760,7 +4627,7 @@ mod tests {
         let wrapper = [
             0xe8, 0x7b, 0x01, 0, 0, 0x53, 0x41, 0x54, 0x6a, 0x05, 0x48, 0x8b, 0x40, 0x58, 0xff, 0xd0,
         ];
-        assert_eq!(profile_wrapper(&wrapper, SYSV), Ok(0x58));
+        assert_eq!(profile_wrapper(&wrapper, ELF), Ok(0x58));
     }
 
     #[test]
@@ -4769,7 +4636,7 @@ mod tests {
         let wrapper = [
             0xe8, 0x7b, 0x01, 0, 0, 0x53, 0x41, 0x54, 0x6a, 0x05, 0x6a, 0x01, 0x5a, 0x48, 0x8b, 0x40, 0x58, 0xff, 0xd0,
         ];
-        assert_eq!(profile_wrapper(&wrapper, SYSV), Ok(0x58));
+        assert_eq!(profile_wrapper(&wrapper, ELF), Ok(0x58));
     }
 
     #[test]
@@ -4779,7 +4646,7 @@ mod tests {
             0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
             0xc1, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Ok((0x1013, 0x28)));
+        assert_eq!(entities(&read, PE), Ok((0x1013, 0x28)));
     }
 
     #[test]
@@ -4789,63 +4656,62 @@ mod tests {
             0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x42, 0x30, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
             0xc1, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Ok((0x1013, 0x30)));
+        assert_eq!(entities(&read, PE), Ok((0x1013, 0x30)));
     }
 
     #[test]
     fn reads_the_ids_before_the_lea() {
-        // ASM: mov eax [rcx], mov r8d [rcx+4], lea rcx [rdx+0x28], mov edx eax, call.
+        // ASM: mov eax [rcx], mov r8d [rcx+4], lea rcx [rdx+0x28], mov rdx rax, call.
         let read = [
-            0x8b, 0x01, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x8d, 0x4a, 0x28, 0x89, 0xc2, 0xe8, 0, 0, 0, 0,
+            0x8b, 0x01, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x8d, 0x4a, 0x28, 0x48, 0x89, 0xc2, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Ok((0x100c, 0x28)));
+        assert_eq!(entities(&read, PE), Ok((0x100d, 0x28)));
     }
 
     #[test]
     fn reads_the_sysv_entity_read() {
-        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov esi eax, call.
+        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov rsi rax, call.
         let read = [
-            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xe8, 0, 0, 0, 0,
+            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x48, 0x89, 0xc6, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, SYSV), Ok((0x100b, 0x28)));
+        assert_eq!(entities(&read, ELF), Ok((0x100c, 0x28)));
     }
 
     #[test]
     fn reads_the_sysv_entity_read_through_a_got_slot() {
-        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov esi eax, call [rip+0].
+        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov rsi rax, call [rip+0].
         let read = [
-            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xff, 0x15, 0, 0, 0, 0,
+            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x48, 0x89, 0xc6, 0xff, 0x15, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, SYSV), Ok((0x100b, 0x28)));
+        assert_eq!(entities(&read, ELF), Ok((0x100c, 0x28)));
     }
 
     #[test]
     fn names_a_sysv_lookup_through_a_slot_holding_zero() {
-        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov esi eax, call [rip+0x1f].
+        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov rsi rax, call [rip+0x1f].
         let mut memory = [0u8; 0x40];
-        memory[..0x11].copy_from_slice(&[
-            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xff, 0x15, 0x1f, 0, 0, 0,
+        memory[..0x12].copy_from_slice(&[
+            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x48, 0x89, 0xc6, 0xff, 0x15, 0x1f, 0, 0, 0,
         ]);
         let image = Image::new(memory.as_ptr() as usize, memory.len());
-        let read = Decoder::with_ip(64, &memory, image.base as u64, DecoderOptions::NONE);
-        let (call, _) = app_entities(read, SYSV).unwrap();
+        let (call, _) = app_entities(&image, image.base, image.base + memory.len()).unwrap();
         assert_eq!(
             lookup_function(&image, image.base, &call),
             Err(format!(
                 "entity read {:#x}: the lookup call at {:#x} goes through an unresolved slot",
                 image.base,
-                image.base + 0xb
+                image.base + 0xc
             ))
         );
     }
 
     #[test]
     fn reads_the_ids_through_temporaries() {
-        // ASM: lea r8 [rdx+0x28], mov edx [rcx], mov eax [rcx+4], mov rcx r8, mov r8d eax, call.
+        // ASM: lea r8 [rdx+0x28], mov edx [rcx], mov eax [rcx+4], mov rcx r8, mov r8 rax, call.
         let read = [
-            0x4c, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x8b, 0x41, 0x04, 0x4c, 0x89, 0xc1, 0x41, 0x89, 0xc0, 0xe8, 0, 0, 0, 0,
+            0x4c, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x8b, 0x41, 0x04, 0x4c, 0x89, 0xc1, 0x49, 0x89, 0xc0, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Ok((0x100f, 0x28)));
+        assert_eq!(entities(&read, PE), Ok((0x100f, 0x28)));
     }
 
     #[test]
@@ -4853,7 +4719,7 @@ mod tests {
         // ASM: lea rcx [rdx+0x28], call.
         let read = [0x48, 0x8d, 0x4a, 0x28, 0xe8, 0, 0, 0, 0];
         assert_eq!(
-            entities(&read, WINDOWS),
+            entities(&read, PE),
             Err("the second argument is not the entity's low id word")
         );
     }
@@ -4865,7 +4731,7 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x51, 0x04, 0x44, 0x8b, 0x01, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
+            entities(&read, PE),
             Err("the second argument is not the entity's low id word")
         );
     }
@@ -4877,8 +4743,8 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x48, 0x89, 0xc1, 0x44, 0x8b, 0x41, 0x04, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call reads from somewhere other than the entity")
+            entities(&read, PE),
+            Err("the third argument is not the entity's high id word")
         );
     }
 
@@ -4889,8 +4755,8 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x08, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call reads an entity field other than the id words")
+            entities(&read, PE),
+            Err("the third argument is not the entity's high id word")
         );
     }
 
@@ -4901,8 +4767,8 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x48, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call is not a 32-bit read")
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
         );
     }
 
@@ -4914,7 +4780,7 @@ mod tests {
             0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
+            entities(&read, PE),
             Err("the third argument is not the entity's high id word")
         );
     }
@@ -4926,7 +4792,7 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
+            entities(&read, PE),
             Err("the first argument is not the app plus an offset")
         );
     }
@@ -4938,7 +4804,7 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
+            entities(&read, PE),
             Err("the first argument is not the app plus an offset")
         );
     }
@@ -4950,8 +4816,8 @@ mod tests {
             0x48, 0x8d, 0x41, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a lea before the call reads from somewhere other than the app or the stack")
+            entities(&read, PE),
+            Err("the first argument is not the app plus an offset")
         );
     }
 
@@ -4963,7 +4829,7 @@ mod tests {
             0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
+            entities(&read, PE),
             Err("the entity map offset is not below the map limit")
         );
     }
@@ -4974,10 +4840,7 @@ mod tests {
         let read = [
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xff, 0x15, 0, 0, 0, 0,
         ];
-        assert_eq!(
-            entities(&read, WINDOWS),
-            Err("the first call is not a direct near call")
-        );
+        assert_eq!(entities(&read, PE), Err("the first call is not a direct near call"));
     }
 
     #[test]
@@ -4986,7 +4849,7 @@ mod tests {
         let read = [
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err("no call before the function ends"));
+        assert_eq!(entities(&read, PE), Err("no call before the function ends"));
     }
 
     #[test]
@@ -4997,8 +4860,8 @@ mod tests {
             0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a register move before the call is narrower than 32 bits")
+            entities(&read, PE),
+            Err("the first argument is not the app plus an offset")
         );
     }
 
@@ -5009,7 +4872,7 @@ mod tests {
             0xc3, 0xcc, 0xcc, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0,
             0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(entities(&read, PE), Err("no call before the function ends"));
     }
 
     #[test]
@@ -5018,7 +4881,10 @@ mod tests {
         let read = [
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0x66, 0x99, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
+        );
     }
 
     #[test]
@@ -5027,7 +4893,10 @@ mod tests {
         let read = [
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0x0f, 0x31, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
+        );
     }
 
     #[test]
@@ -5036,7 +4905,10 @@ mod tests {
         let read = [
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xf3, 0xa4, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(
+            entities(&read, PE),
+            Err("the first argument is not the app plus an offset")
+        );
     }
 
     #[test]
@@ -5046,7 +4918,10 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0x0f, 0xc1, 0xd0, 0xe8, 0, 0,
             0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
+        );
     }
 
     #[test]
@@ -5056,7 +4931,10 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0x48, 0xf7, 0xe6, 0xe8, 0, 0,
             0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
+        );
     }
 
     #[test]
@@ -5066,44 +4944,9 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xba, 0x01, 0, 0, 0, 0xe8, 0,
             0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
-    }
-
-    #[test]
-    fn refuses_a_move_into_the_stack_pointer() {
-        // ASM: mov rsp rdx, sub rsp 8, mov rax rsp, mov edx [rcx], mov r8d [rcx+4], lea rcx [rax+0x30], call.
-        let read = [
-            0x48, 0x89, 0xd4, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xe0, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x8d,
-            0x48, 0x30, 0xe8, 0, 0, 0, 0,
-        ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("the stack pointer is written other than by a push or a stack reservation")
-        );
-    }
-
-    #[test]
-    fn refuses_a_write_to_the_fourth_windows_argument() {
-        // ASM: lea rax [rdx+0x28], mov r9 rdx, mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x48, 0x8d, 0x42, 0x28, 0x49, 0x89, 0xd1, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0,
-            0, 0,
-        ];
-        assert_eq!(
-            entities(&read, WINDOWS),
-            Err("an argument register past the third is written before the call")
-        );
-    }
-
-    #[test]
-    fn refuses_a_write_to_the_fourth_sysv_argument() {
-        // ASM: lea rax [rsi+0x28], mov rcx rsi, mov esi [rdi], mov edx [rdi+4], mov rdi rax, call.
-        let read = [
-            0x48, 0x8d, 0x46, 0x28, 0x48, 0x89, 0xf1, 0x8b, 0x37, 0x8b, 0x57, 0x04, 0x48, 0x89, 0xc7, 0xe8, 0, 0, 0, 0,
-        ];
-        assert_eq!(
-            entities(&read, SYSV),
-            Err("an argument register past the third is written before the call")
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
         );
     }
 
@@ -5115,57 +4958,7 @@ mod tests {
             0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0x89, 0x5c, 0x24,
             0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Ok((0x1020, 0x28)));
-    }
-
-    #[test]
-    fn refuses_a_spill_off_the_stack() {
-        // ASM: mov [rcx+8] rbx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x48, 0x89, 0x59, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8,
-            0, 0, 0, 0,
-        ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
-    }
-
-    #[test]
-    fn refuses_a_spill_through_an_index() {
-        // ASM: mov [rsp+rbx+8] rbx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x48, 0x89, 0x5c, 0x1c, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1,
-            0xe8, 0, 0, 0, 0,
-        ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
-    }
-
-    #[test]
-    fn refuses_a_spill_through_a_segment() {
-        // ASM: mov gs:[rsp+8] rbx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x65, 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
-            0xc1, 0xe8, 0, 0, 0, 0,
-        ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
-    }
-
-    #[test]
-    fn refuses_a_32_bit_spill() {
-        // ASM: mov [rsp+8] ebx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x89, 0x5c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8,
-            0, 0, 0, 0,
-        ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
-    }
-
-    #[test]
-    fn refuses_a_sub_from_the_map() {
-        // ASM: lea rax [rdx+0x28], sub rax 8, mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x48, 0x8d, 0x42, 0x28, 0x48, 0x83, 0xe8, 0x08, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8,
-            0, 0, 0, 0,
-        ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(entities(&read, PE), Ok((0x1020, 0x28)));
     }
 
     #[test]
@@ -5176,8 +4969,8 @@ mod tests {
             0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call is not a 32-bit read")
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
         );
     }
 
@@ -5188,8 +4981,8 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x8b, 0x14, 0x19, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call reads from somewhere other than the entity")
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
         );
     }
 
@@ -5200,20 +4993,8 @@ mod tests {
             0x48, 0x8d, 0x42, 0x28, 0x65, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call reads from somewhere other than the entity")
-        );
-    }
-
-    #[test]
-    fn refuses_an_id_load_through_a_32_bit_base() {
-        // ASM: lea rax [rdx+0x28], mov edx [ecx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x48, 0x8d, 0x42, 0x28, 0x67, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
-        ];
-        assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a load before the call reads from somewhere other than the entity")
+            entities(&read, PE),
+            Err("the second argument is not the entity's low id word")
         );
     }
 
@@ -5223,7 +5004,10 @@ mod tests {
         let read = [
             0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+        assert_eq!(
+            entities(&read, PE),
+            Err("the first argument is not the app plus an offset")
+        );
     }
 
     #[test]
@@ -5233,20 +5017,8 @@ mod tests {
             0x48, 0x8d, 0x44, 0x1a, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
         ];
         assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a lea before the call reads from somewhere other than the app or the stack")
-        );
-    }
-
-    #[test]
-    fn refuses_a_lea_through_a_32_bit_base() {
-        // ASM: lea rax [edx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = [
-            0x67, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
-        ];
-        assert_eq!(
-            entities(&read, WINDOWS),
-            Err("a lea before the call reads from somewhere other than the app or the stack")
+            entities(&read, PE),
+            Err("the first argument is not the app plus an offset")
         );
     }
 
@@ -5254,6 +5026,7 @@ mod tests {
     fn reads_a_lookup_call_past_0x20_bytes_into_the_function() {
         let mut memory = vec![0u8; 0x3000];
         let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"MZ");
         put(0x3c, &0x80u32.to_le_bytes());
         put(0x80, b"PE\0\0");
         put(0x9c, &0x1000u32.to_le_bytes());
@@ -5273,12 +5046,19 @@ mod tests {
         );
         let image = Image::loaded(memory.as_ptr() as usize, memory.len());
         assert_eq!(
-            entity_lookup(&image, image.base + 0x1000, WINDOWS),
+            entity_lookup(&image, image.base + 0x1000),
             Ok(EntityLookup {
                 function: image.base + 0x1025,
                 entities: 0x28
             })
         );
+    }
+
+    #[test]
+    fn profile_click_keeps_the_full_user_id() {
+        let (action, callback) = profile_action(1_000_000_000_000_000_003);
+        assert_eq!(action[0], 1_000_000_000_000_000_003);
+        assert_eq!(callback.call, on_profile as *const c_void);
     }
 
     #[test]
@@ -5322,6 +5102,17 @@ mod tests {
         let image = Image::new(memory.as_ptr() as usize, memory.len());
         let starts: Vec<usize> = (0x200..0x20c).map(|at| image.base + at).collect();
         assert_eq!(hosted_type(&image, "modal::Modal"), Ok(starts));
+    }
+
+    #[test]
+    fn names_a_crate_qualified_type_after_a_packed_name() {
+        let mut memory = vec![0u8; 0x300];
+        memory[0x200..0x23e].copy_from_slice(b"run::{{closure}}settings_view::nav::download_apps::DownloadApp");
+        let image = Image::new(memory.as_ptr() as usize, memory.len());
+        assert_eq!(
+            crate_qualified(&image, "::nav::download_apps::DownloadApp"),
+            (0x210..0x21d).map(|at| image.base + at).collect::<Vec<_>>()
+        );
     }
 
     #[test]

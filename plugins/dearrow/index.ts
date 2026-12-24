@@ -1,10 +1,7 @@
-import { addMessagePopoverButton } from "@api/MessagePopover";
 import { updateMessage } from "@api/MessageUpdater";
-import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const embedUrlRe = /(?:youtube\.com\/(?:embed\/|shorts\/|watch\?(?:[^#]*&)?v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
@@ -24,7 +21,6 @@ const inFlight = new Map<string, Promise<Branding | null>>();
 const pendingMessages = new Map<string, Array<{ channelId: string; messageId: string }>>();
 const toggledState = new Map<string, SavedEmbedState>();
 let active = false;
-let removePopover: (() => void) | null = null;
 
 function rememberToggleState(msgKey: string, state: SavedEmbedState): void {
     if (!toggledState.has(msgKey) && toggledState.size >= 500) {
@@ -34,29 +30,12 @@ function rememberToggleState(msgKey: string, state: SavedEmbedState): void {
     toggledState.set(msgKey, state);
 }
 
-function syncPopoverButton(): void {
-    removePopover?.();
-    removePopover = null;
-    if (!active || settings.store.hideButton) return;
-    removePopover = addMessagePopoverButton("dearrow-toggle", {
-        icon: "icons/YoutubeNeutral.svg",
-        tooltip: "Toggle Dearrow on YouTube embed",
-        onClick(event) {
-            if (!event.channelId || !event.messageId) return;
-            void toggleMessageDearrow(event.channelId, event.messageId);
-        },
-    });
-}
-
 const settings = definePluginSettings({
     hideButton: {
         description: "Hides the Dearrow button from YouTube embeds",
         type: OptionType.BOOLEAN,
         default: false,
         restartNeeded: true,
-        onChange() {
-            syncPopoverButton();
-        },
     },
     replaceElements: {
         description: "Choose which elements of the embed will be replaced",
@@ -151,11 +130,11 @@ async function fetchBranding(videoId: string): Promise<Branding | null> {
             if (!data || !active) return null;
             const entry: Branding = {};
             const titleObj = data.titles?.[0];
-            if (titleObj && titleObj.votes >= 0 && !titleObj.original && typeof titleObj.title === "string") {
+            if (titleObj?.votes >= 0 && typeof titleObj.title === "string") {
                 entry.title = titleObj.title.replace(/(^|\s)>(\S)/g, "$1$2");
             }
             const thumbObj = data.thumbnails?.[0];
-            if (thumbObj && thumbObj.votes >= 0 && !thumbObj.original && typeof thumbObj.timestamp === "number") {
+            if (thumbObj?.votes >= 0 && typeof thumbObj.timestamp === "number") {
                 entry.thumb = `https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=${videoId}&time=${thumbObj.timestamp}`;
             }
             if (cache.size >= 500) {
@@ -189,34 +168,14 @@ function prefetchBranding(videoId: string, channelId?: string, messageId?: strin
 }
 
 async function toggleMessageDearrow(channelId: string, messageId: string): Promise<void> {
-    let msg = MessageStore.getMessage(channelId, messageId);
-    if (!msg) {
-        try {
-            const res = await RestAPI.get<Record<string, any>[]>({
-                url: `/channels/${channelId}/messages`,
-                query: { around: messageId, limit: 1 },
-            });
-            if (Array.isArray(res.body)) {
-                msg = res.body.find(m => m?.id === messageId);
-            }
-        } catch {
-            // ignore
-        }
-    }
-    if (!active) return;
-    if (!msg || !Array.isArray(msg.embeds)) {
-        showToast?.("No YouTube embed on this message.", "info");
-        return;
-    }
+    const msg = MessageStore.getMessage(channelId, messageId);
+    if (!msg || !Array.isArray(msg.embeds)) return;
     const ytIndices: Array<{ idx: number; videoId: string }> = [];
     for (let i = 0; i < msg.embeds.length; i++) {
         const vid = extractVideoId(msg.embeds[i]);
         if (vid) ytIndices.push({ idx: i, videoId: vid });
     }
-    if (!ytIndices.length) {
-        showToast?.("No YouTube embed on this message.", "info");
-        return;
-    }
+    if (!ytIndices.length) return;
 
     const msgKey = `${channelId}:${messageId}`;
     const existing = toggledState.get(msgKey);
@@ -237,7 +196,6 @@ async function toggleMessageDearrow(channelId: string, messageId: string): Promi
         }
         existing.enabled = false;
         updateMessage(channelId, messageId, { embeds: cloned });
-        showToast?.("Restored original YouTube embed.", "info");
         return;
     }
 
@@ -248,9 +206,6 @@ async function toggleMessageDearrow(channelId: string, messageId: string): Promi
 
     if (applyBrandingToEmbeds(cloned, msgKey)) {
         updateMessage(channelId, messageId, { embeds: cloned });
-        showToast?.("Applied Dearrow to YouTube embed.", "success");
-    } else {
-        showToast?.("No Dearrow branding available for this video.", "info");
     }
 }
 
@@ -260,6 +215,7 @@ function applyDearrow(msg: Record<string, any>): boolean {
     const channelId = typeof msg.channel_id === "string" ? msg.channel_id : undefined;
     const messageId = typeof msg.id === "string" ? msg.id : undefined;
     const msgKey = channelId && messageId ? `${channelId}:${messageId}` : undefined;
+    if (msgKey && toggledState.get(msgKey)?.enabled === false) return false;
 
     for (let i = 0; i < msg.embeds.length; i++) {
         const embed = msg.embeds[i];
@@ -306,19 +262,51 @@ definePlugin({
     isVencord: true,
     settings,
 
+    messagePopoverButton: {
+        icon: "icons/YoutubeNeutral.svg",
+        render(message) {
+            if (settings.store.hideButton) return null;
+            const videoIds = (message.embeds ?? []).map((e: any) => extractVideoId(e)).filter(Boolean) as string[];
+            for (const id of videoIds) prefetchBranding(id);
+            if (!videoIds.some(id => cache.get(id)?.title || cache.get(id)?.thumb)) return null;
+            return {
+                label: "Toggle Dearrow",
+                icon: "icons/YoutubeNeutral.svg",
+                tooltipText: toggledState.get(`${message.channel_id}:${message.id}`)?.enabled ? "This embed has been dearrowed, click to restore" : "Click to dearrow",
+                onClick(event) {
+                    if (!event.channelId || !event.messageId) return;
+                    void toggleMessageDearrow(event.channelId, event.messageId);
+                },
+            };
+        },
+    },
+
     start() {
         active = true;
-        syncPopoverButton();
     },
 
     stop() {
         active = false;
-        removePopover?.();
-        removePopover = null;
         cache.clear();
         inFlight.clear();
         pendingMessages.clear();
         toggledState.clear();
+    },
+
+    gateway: {
+        "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
+            if (!settings.store.dearrowByDefault) return;
+            for (const msg of MessageStore.getMessages(channelId)) {
+                if (!Array.isArray(msg?.embeds) || toggledState.has(`${channelId}:${msg.id}`)) continue;
+                const cloned = msg.embeds.map((e: any) => ({
+                    ...e,
+                    thumbnail: e?.thumbnail ? { ...e.thumbnail } : e?.thumbnail,
+                }));
+                if (applyDearrow({ ...msg, channel_id: channelId, embeds: cloned })) {
+                    updateMessage(channelId, msg.id, { embeds: cloned });
+                }
+            }
+        },
     },
 
     gatewayBefore: {

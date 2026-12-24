@@ -16,6 +16,12 @@ const settings = definePluginSettings({
         default: false,
         restartNeeded: true,
     },
+    globalMentionWarning: {
+        type: OptionType.COMPONENT,
+        render(): Equicord.UiNode {
+            return { type: "notice", color: "warn", text: "Using Global Mention can cause performance issues and show an absurd amount of users in the autocomplete." };
+        },
+    },
 });
 
 const channelToGuild = new Map<string, string>();

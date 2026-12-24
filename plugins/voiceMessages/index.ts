@@ -138,7 +138,7 @@ definePlugin({
                     return;
                 }
                 confirmAction({
-                    title: `Record Voice Message — ${chLabel}`,
+                    title: `Record Voice Message - ${chLabel}`,
                     body: [
                         audioSettings,
                         "",

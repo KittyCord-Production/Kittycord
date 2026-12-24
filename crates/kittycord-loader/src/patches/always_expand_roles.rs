@@ -12,6 +12,7 @@ static TOGGLE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Targets {
+    pub section: usize,
     pub visible: usize,
     pub toggle: usize,
 }
@@ -65,7 +66,11 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         .find(|&target| image.only_caller(target).is_some())
         .filter(|&at| image.function_bounds(at).is_some_and(|(s, e)| e - s < 0x100))
         .ok_or("AlwaysExpandRoles: no visible role count before the role section")?;
-    Ok(Targets { visible, toggle })
+    Ok(Targets {
+        section,
+        visible,
+        toggle,
+    })
 }
 
 extern "C-unwind" fn visible_detour(
@@ -108,6 +113,9 @@ pub fn install(image: &Image) -> String {
         Ok(targets) => targets,
         Err(err) => return err,
     };
+    if let Err(err) = crate::plugin_api::profile_sections::install_roles(image, targets.section) {
+        crate::log(&format!("profile roles: {err}"));
+    }
     if let Err(refusal) = hookable(image, &targets) {
         return refusal;
     }
@@ -140,12 +148,15 @@ mod tests {
                 continue;
             };
             let targets = locate(&image).unwrap();
+            forwards(&image, targets.section, if image.arm64 { 12 } else { 13 })
+                .unwrap_or_else(|refusal| panic!("{}", refusal.describe(variable)));
             if !image.arm64 {
                 forwards(&image, targets.visible, 6)
                     .and(forwards(&image, targets.toggle, 4))
                     .unwrap_or_else(|refusal| panic!("{}", refusal.describe(variable)));
             }
             let mut pins = Pins::open(&image, "always_expand_roles");
+            pins.address("section", targets.section);
             pins.pin("visible", Some(Address(targets.visible - image.base)));
             pins.pin("toggle", Some(Address(targets.toggle - image.base)));
         }

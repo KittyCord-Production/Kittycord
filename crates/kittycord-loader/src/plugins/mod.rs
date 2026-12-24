@@ -157,7 +157,7 @@ pub fn setting_keys() -> Vec<(String, Literal)> {
             plugin
                 .settings
                 .iter()
-                .filter(|setting| !matches!(setting.default, Literal::Component))
+                .filter(|setting| !matches!(setting.default, Literal::Component(None)))
                 .map(|setting| (setting.key.to_owned(), setting.default)),
         );
     }

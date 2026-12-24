@@ -3,7 +3,7 @@ import { Settings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { getDebugInfo, listPluginSettings } from "@utils/native";
+import { listPluginSettings } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const KNOWN_KEY = "NewPluginsManager_knownSettings";
@@ -107,13 +107,11 @@ async function checkForNewPlugins(): Promise<void> {
     if (!current.length) return;
     const changes: PluginChange[] = [];
     const known = new Map(Object.entries(saved ?? {}));
-    const addedDuringMigration = new Set(previousNames?.length
-        ? getDebugInfo?.()?.enabledPlugins.filter(name => !previousNames.includes(name))
-        : []);
+    for (const name of previousNames ?? []) known.set(name, []);
 
     for (const [name, settings] of current) {
         const previous = known.get(name);
-        if (saved ? !previous || settings.some(setting => !previous.includes(setting)) : addedDuringMigration.has(name)) {
+        if (saved && (!previous || settings.some(setting => !previous.includes(setting)))) {
             changes.push({ name, isNew: previous === undefined });
         }
         known.set(name, [...new Set([...(previous ?? []), ...settings])]);

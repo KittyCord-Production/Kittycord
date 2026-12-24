@@ -326,7 +326,7 @@ fn check() {
             "User-Agent": "Kittycord/2.0",
         },
     });
-    rest::external(&request, |result| {
+    rest::public_get(request, |result| {
         let release: Value = match result {
             Ok(response) if response.status == 200 => match serde_json::from_str(&response.text) {
                 Ok(val) => val,
@@ -359,7 +359,7 @@ fn check() {
                 "User-Agent": "Kittycord/2.0",
             },
         });
-        rest::external(&request, move |result| {
+        rest::public_get(request, move |result| {
             finish(match result {
                 Ok(response) if response.status == 200 => match serde_json::from_str::<Value>(&response.text) {
                     Ok(json) => {

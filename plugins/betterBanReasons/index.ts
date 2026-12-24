@@ -1,9 +1,6 @@
-import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
-
-const REASONS_KEY = "BetterBanReasons_reasons";
 
 interface BanReason {
     text: string;
@@ -21,35 +18,22 @@ const DELETE_DURATION_OPTIONS = [
     { label: "Previous 7 days", value: "604800" },
 ] as const;
 
-let customReasons: BanReason[] = [];
-let active = false;
-let currentRunId = 0;
-
-function normalizeReason(entry: unknown): BanReason | null {
-    if (typeof entry === "string") {
-        return { text: entry };
-    }
-    if (entry && typeof entry === "object") {
-        const obj = entry as Record<string, unknown>;
-        const text = typeof obj.text === "string" ? obj.text : "";
-        const deleteSeconds = typeof obj.deleteSeconds === "number" && Number.isFinite(obj.deleteSeconds)
-            ? obj.deleteSeconds
-            : undefined;
-        return deleteSeconds === undefined ? { text } : { text, deleteSeconds };
-    }
-    return null;
+function getStoredReasons(): BanReason[] {
+    return settings.store.reasons.map(r => typeof r === "string" ? { text: r } : r);
 }
 
 function saveReasons(next: BanReason[]): void {
-    customReasons = next;
-    void DataStore.set(REASONS_KEY, customReasons);
+    settings.store.reasons = next;
 }
 
 const settings = definePluginSettings({
     reasons: {
-        description: "Your custom reasons",
         type: OptionType.COMPONENT,
+        default: [] as (BanReason | string)[],
+        displayName: "Reasons",
+        description: "Your custom reasons",
         render(): Equicord.UiNode {
+            const customReasons = getStoredReasons();
             return {
                 type: "stack",
                 gap: 8,
@@ -118,6 +102,7 @@ const settings = definePluginSettings({
             };
         },
         onAction(action: string, value?: string) {
+            const customReasons = getStoredReasons();
             if (action === "add") {
                 saveReasons([...customReasons, { text: "" }]);
                 return;
@@ -165,30 +150,12 @@ definePlugin({
     authors: [Devs.Inbestigator, EquicordDevs.yonn2222],
     settings,
 
-    async start() {
-        active = true;
-        const runId = ++currentRunId;
-        const saved = await DataStore.get<unknown[]>(REASONS_KEY);
-        if (!active || runId !== currentRunId) return;
-        if (Array.isArray(saved)) {
-            customReasons = saved
-                .map(normalizeReason)
-                .filter((x): x is BanReason => x !== null);
-        }
-    },
-
-    stop() {
-        active = false;
-        currentRunId++;
-        customReasons = [];
-    },
-
     onBeforeRestRequest(request) {
         if (request.method !== "PUT" || !BAN_ENDPOINT_RE.test(request.url)) return;
         if (!request.body || typeof request.body !== "object") return;
         const reasonText = typeof request.body.reason === "string" ? request.body.reason.trim() : "";
         if (!reasonText) return;
-        const matched = customReasons.find(r => r.text.trim() === reasonText);
+        const matched = getStoredReasons().find(r => r.text.trim() === reasonText);
         if (
             matched?.deleteSeconds !== undefined
             && (request.body.delete_message_seconds == null || request.body.delete_message_seconds === 0)

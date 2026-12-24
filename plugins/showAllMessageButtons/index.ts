@@ -1,4 +1,3 @@
-import { addMessagePopoverButton } from "@api/MessagePopover";
 import { updateMessage } from "@api/MessageUpdater";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -6,41 +5,6 @@ import { Devs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
-
-let running = false;
-let removePinBtn: (() => void) | null = null;
-
-function syncButtons(override?: { noShiftPin?: boolean; }): void {
-    if (!running) return;
-    const noShiftPin = override?.noShiftPin ?? settings.store.noShiftPin;
-
-    if (noShiftPin && !removePinBtn) {
-        removePinBtn = addMessagePopoverButton("show-all-message-buttons-pin", {
-            icon: "icons/Pin.svg",
-            tooltip: "Pin / Unpin Message (No Shift)",
-            async onClick(event) {
-                if (!event.channelId || !event.messageId) {
-                    showToast?.("ShowAllMessageButtons: select a message first.", "warning");
-                    return;
-                }
-                const msg = await getContextMessage(event);
-                const isPinned = Boolean(msg?.pinned);
-                const req = isPinned
-                    ? RestAPI.del(`/channels/${event.channelId}/pins/${event.messageId}`)
-                    : RestAPI.put(`/channels/${event.channelId}/pins/${event.messageId}`);
-                void req
-                    .then(() => {
-                        updateMessage(event.channelId!, event.messageId!, { pinned: !isPinned });
-                        showToast?.(isPinned ? "Message unpinned." : "Message pinned.", "success");
-                    })
-                    .catch(() => showToast?.("ShowAllMessageButtons: failed to update pin status.", "danger"));
-            },
-        });
-    } else if (!noShiftPin && removePinBtn) {
-        removePinBtn();
-        removePinBtn = null;
-    }
-}
 
 const settings = definePluginSettings({
     noShiftDelete: {
@@ -52,9 +16,6 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove requirement to hold shift for pinning a message.",
         default: true,
-        onChange(value: boolean) {
-            syncButtons({ noShiftPin: value });
-        },
     },
     noQuickReacts: {
         default: true,
@@ -72,14 +33,28 @@ definePlugin({
     isVencord: true,
     settings,
 
-    start() {
-        running = true;
-        syncButtons();
-    },
-
-    stop() {
-        running = false;
-        removePinBtn?.();
-        removePinBtn = null;
+    messagePopoverButton: {
+        icon: "icons/Pin.svg",
+        render(message) {
+            if (!settings.store.noShiftPin) return null;
+            return {
+                label: message.pinned ? "Unpin Message" : "Pin Message",
+                icon: "icons/Pin.svg",
+                async onClick(event) {
+                    if (!event.channelId || !event.messageId) {
+                        showToast?.("ShowAllMessageButtons: select a message first.", "warning");
+                        return;
+                    }
+                    const msg = await getContextMessage(event);
+                    const isPinned = Boolean(msg?.pinned);
+                    const req = isPinned
+                        ? RestAPI.del(`/channels/${event.channelId}/pins/${event.messageId}`)
+                        : RestAPI.put(`/channels/${event.channelId}/pins/${event.messageId}`);
+                    void req
+                        .then(() => updateMessage(event.channelId!, event.messageId!, { pinned: !isPinned }))
+                        .catch(() => showToast?.("ShowAllMessageButtons: failed to update pin status.", "danger"));
+                },
+            };
+        },
     },
 });

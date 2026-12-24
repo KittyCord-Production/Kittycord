@@ -1,9 +1,10 @@
 import { sendBotMessage } from "@api/Commands";
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { MessageStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import { log } from "@utils/Logger";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -15,6 +16,9 @@ const settings = definePluginSettings({
         description: "API Key.",
         default: "",
         placeholder: "Enter API Key here for your AI endpoint.",
+        componentProps: {
+            type: "password",
+        },
     },
     model: {
         type: OptionType.STRING,
@@ -82,8 +86,6 @@ const settings = definePluginSettings({
 
 type PromptPart = { type: "text"; text: string; } | { type: "image_url"; image_url: { url: string; }; };
 type PromptMessage = { role: "user" | "assistant"; content: string | PromptPart[]; };
-
-const cleanups: (() => void)[] = [];
 
 function buildPrompt(message: Record<string, any>, ownId: string | undefined, selected: boolean): PromptMessage | undefined {
     const text: string[] = typeof message.content === "string" && message.content.trim() ? [message.content] : [];
@@ -188,6 +190,8 @@ async function queryAi(channelId: string, prompt: PromptMessage[], messageId?: s
             message_reference: { channel_id: channelId, message_id: messageId },
         } : { content: answer };
         await RestAPI.post({ url: `/channels/${channelId}/messages`, body });
+    } else if (settings.store.mode === "chatbar") {
+        insertTextIntoChatInputBox(answer);
     } else if (settings.store.mode === "bot") {
         sendBotMessage(channelId, answer);
     }
@@ -243,6 +247,24 @@ async function handleTriviaClick(event: Equicord.UiClickEvent): Promise<void> {
     }
 }
 
+function hasQuestion(msg: Record<string, any>): boolean {
+    const hasImage = settings.store.supportImages && msg.attachments?.some((att: any) => att.content_type?.startsWith("image/"));
+    return Boolean(msg.content?.trim() || msg.embeds?.length || hasImage);
+}
+
+const messageCtxPatch: NavContextMenuPatchCallback = (children, { channelId, messageId }) => {
+    const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+    if (msg && !hasQuestion(msg)) return;
+    const group = findGroupChildrenByChildId("copy-text", children);
+    if (!group) return;
+    group.splice(group.findIndex(row => row.id === "copy-text") + 1, 0, {
+        id: "vc-trivia-ai",
+        label: "Answer With AI",
+        icon: "icons/Robot.svg",
+        onClick: handleTriviaClick,
+    } as Equicord.ContextMenuRow);
+};
+
 definePlugin({
     name: "TriviaAI",
     description: "A plugin that helps you answer trivia questions using AI.",
@@ -250,26 +272,19 @@ definePlugin({
     authors: [EquicordDevs.yash],
     settings,
 
-    start() {
-        cleanups.push(
-            addContextMenuItem("message", {
-                icon: "icons/Robot.svg",
-                id: "vc-trivia-ai",
-                label: "Answer With AI",
-                after: "Copy Text",
-                requires: "message",
-                render: ({ channelId, messageId }) => {
-                    const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
-                    if (!msg) return {};
-                    const hasImage = settings.store.supportImages && msg.attachments?.some((att: any) => att.content_type?.startsWith("image/"));
-                    return msg.content?.trim() || msg.embeds?.length || hasImage ? {} : null;
-                },
-                onClick: handleTriviaClick,
-            }),
-        );
+    contextMenus: {
+        "message": messageCtxPatch,
     },
 
-    stop() {
-        while (cleanups.length) cleanups.pop()?.();
+    messagePopoverButton: {
+        icon: "icons/Robot.svg",
+        render(message) {
+            if (message.author && !hasQuestion(message)) return null;
+            return {
+                label: "Answer With AI",
+                icon: "icons/Robot.svg",
+                onClick: handleTriviaClick,
+            };
+        },
     },
 });

@@ -1,5 +1,4 @@
 import { playAudio } from "@api/AudioPlayer";
-import { addProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { PresenceStore, UserStore } from "@api/Stores";
@@ -20,9 +19,14 @@ interface ApiSong {
     id: string;
 }
 
+interface TrackInfo {
+    cover?: string;
+    preview?: string;
+}
+
 let running = false;
 let draftUrl = "";
-let removeSection: (() => void) | null = null;
+const tracks = new Map<string, Promise<TrackInfo>>();
 let activePlayer: Equicord.AudioPlayer | null = null;
 let playingUrl: string | null = null;
 const remoteCache = new Map<string, { urls: string[]; at: number; lastModified?: string }>();
@@ -75,23 +79,30 @@ function stopPreview() {
     playingUrl = null;
 }
 
-async function resolvePreviewAudioUrl(url: string): Promise<string | null> {
-    if (/\.(?:mp3|m4a|ogg|wav)(?:\?|$)/i.test(url)) return url;
-    try {
-        const u = new URL(url);
-        if (u.hostname.endsWith("apple.com")) {
-            const trackId = u.searchParams.get("i") || /\/(\d+)(?:\/|$)/.exec(u.pathname)?.[1];
-            if (trackId) {
-                const res = await fetch(`https://itunes.apple.com/lookup?id=${encodeURIComponent(trackId)}`);
-                if (res.ok) {
-                    const json = await res.json();
-                    const preview = json?.results?.[0]?.previewUrl;
-                    if (typeof preview === "string" && preview.startsWith("https://")) return preview;
-                }
+function trackInfo(url: string): Promise<TrackInfo> {
+    const cached = tracks.get(url);
+    if (cached) return cached;
+    const info = (async () => {
+        if (/\.(?:mp3|m4a|ogg|wav)(?:\?|$)/i.test(url)) return { preview: url };
+        const track = new URL(url);
+        const host = track.hostname;
+        if (host === "music.apple.com" || host === "itunes.apple.com") {
+            const id = track.searchParams.get("i") || track.pathname.split("/").pop();
+            if (!id || !/^\d+$/.test(id)) return {};
+            const res = await fetch(`https://itunes.apple.com/lookup?id=${id}`);
+            if (res.ok) {
+                const song = (await res.json()).results?.[0];
+                return { cover: song?.artworkUrl100, preview: song?.previewUrl };
             }
+        } else if (host === "open.spotify.com" || host === "soundcloud.com") {
+            const res = await fetch(`https://${host}/oembed?format=json&url=${encodeURIComponent(track.origin + track.pathname)}`);
+            if (res.ok) return { cover: (await res.json()).thumbnail_url };
         }
-    } catch {}
-    return null;
+        return {};
+    })().catch(() => ({}));
+    if (tracks.size >= 384) tracks.delete(tracks.keys().next().value!);
+    tracks.set(url, info);
+    return info;
 }
 
 function togglePreview(url: string) {
@@ -101,10 +112,10 @@ function togglePreview(url: string) {
     }
     stopPreview();
     playingUrl = url;
-    resolvePreviewAudioUrl(url)
-        .then(previewUrl => {
+    trackInfo(url)
+        .then(({ preview: previewUrl }) => {
             if (!running || playingUrl !== url) return;
-            if (!previewUrl) {
+            if (!previewUrl || (previewUrl !== url && !previewUrl.startsWith("https://"))) {
                 playingUrl = null;
                 showToast?.("No direct audio preview available for this link; opening externally.", "info");
                 if (isValidSongUrl(url)) openExternal?.(url);
@@ -132,6 +143,8 @@ function labelForUrl(url: string): string {
 async function fetchRemoteSongs(userId: string): Promise<string[]> {
     const cached = remoteCache.get(userId);
     if (cached && Date.now() - cached.at < 60_000) return cached.urls;
+    let urls = cached?.urls ?? [];
+    let lastModified = cached?.lastModified;
     try {
         const headers: Record<string, string> = {};
         if (cached?.lastModified) headers["If-Modified-Since"] = cached.lastModified;
@@ -140,23 +153,24 @@ async function fetchRemoteSongs(userId: string): Promise<string[]> {
             cached.at = Date.now();
             return cached.urls;
         }
-        if (!res.ok) return cached?.urls ?? [];
-        const data = await res.json();
-        if (!Array.isArray(data)) return [];
-        const urls = data
-            .map((entry: any) => (typeof entry === "string" ? entry : apiSongToUrl(entry)))
-            .filter((x): x is string => Boolean(x));
-        if (running) {
-            remoteCache.set(userId, {
-                urls,
-                at: Date.now(),
-                lastModified: res.headers.get("Last-Modified") || cached?.lastModified,
-            });
+        const data = res.ok && await res.json();
+        if (Array.isArray(data)) {
+            urls = data.slice(0, SONG_LIMIT)
+                .map(entry => typeof entry === "string" ? entry : apiSongToUrl(entry))
+                .filter((x): x is string => Boolean(x));
+            lastModified = res.headers.get("Last-Modified") || lastModified;
         }
-        return urls;
-    } catch {
-        return cached?.urls ?? [];
+    } catch {}
+    if (running) {
+        if (remoteCache.size >= 128) remoteCache.delete(remoteCache.keys().next().value!);
+        remoteCache.set(userId, { urls, at: Date.now(), lastModified });
     }
+    return urls;
+}
+
+function spotifyActivity(userId: string) {
+    const activities = PresenceStore.getPresence(userId)?.activities;
+    return Array.isArray(activities) ? activities.find(a => a.name === "Spotify" || a.type === 2) : undefined;
 }
 
 function showProfileSongsModal(displayName: string, ownProfile: boolean, songs: string[], spotify: any) {
@@ -186,7 +200,7 @@ function showProfileSongsModal(displayName: string, ownProfile: boolean, songs: 
 
     const lines: string[] = [];
     if (spotify) {
-        const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
+        const track = [spotify.details, spotify.state].filter(Boolean).join(" - ");
         lines.push(`Now Playing (${spotify.name || "Listening"}): ${track || "Active track"}`);
         if (songs.length) lines.push("");
     }
@@ -203,7 +217,7 @@ function showProfileSongsModal(displayName: string, ownProfile: boolean, songs: 
 
     const firstUrl = songs[0];
     confirmAction({
-        title: `Song Spotlight — ${displayName}`,
+        title: `Song Spotlight - ${displayName}`,
         body: lines.join("\n"),
         confirmText: firstUrl ? "Open First Song" : "Copy Track Info",
         onConfirm() {
@@ -212,7 +226,7 @@ function showProfileSongsModal(displayName: string, ownProfile: boolean, songs: 
                 if (isValidSongUrl(firstUrl)) openExternal?.(firstUrl);
                 showToast?.("SongSpotlight: opened & copied spotlight song.", "success");
             } else if (spotify) {
-                const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
+                const track = [spotify.details, spotify.state].filter(Boolean).join(" - ");
                 copyToClipboard?.(track || spotify.name || "Spotify");
                 showToast?.("SongSpotlight: copied currently playing track.", "success");
             }
@@ -491,46 +505,48 @@ definePlugin({
     authors: [EquicordDevs.nexpid],
     settings,
 
+    renderProfileCollection: {
+        async render({ user }) {
+            if (user.bot) return null;
+            const own = user.id === UserStore.getCurrentUser()?.id;
+            const songs = own ? getSavedSongs() : await fetchRemoteSongs(user.id);
+            const spotify = spotifyActivity(user.id);
+            if (!running || (!own && !songs.length && !spotify)) return null;
+            const previews = await Promise.all(songs.slice(0, 3).map(async url => ({
+                src: (await trackInfo(url)).cover,
+                icon: "icons/Music.svg",
+            })));
+            return {
+                type: "profile_collection",
+                label: "Song Spotlight",
+                action: user.id,
+                count: songs.length,
+                previews,
+            };
+        },
+    },
+
     start() {
         running = true;
-        removeSection = addProfileSection("song-spotlight", {
-            icon: "icons/Music.svg",
-            label: "Song Spotlight",
-            tooltip: "View spotlight tracks",
-            onClick(event) {
-                const targetId = event.userId || UserStore.getCurrentUser()?.id || "";
-                const user = targetId ? UserStore.getUser(targetId) : undefined;
-                const displayName = user?.global_name || user?.username || "Profile";
-                const presence = targetId ? PresenceStore.getPresence(targetId) : undefined;
-                const activities: any[] = Array.isArray(presence?.activities) ? presence.activities : [];
-                const spotify = activities.find(a => a?.name === "Spotify" || a?.type === 2);
-
-                const ownProfile = !targetId || targetId === UserStore.getCurrentUser()?.id;
-                if (ownProfile) {
-                    showProfileSongsModal(displayName, true, getSavedSongs(), spotify);
-                } else {
-                    fetchRemoteSongs(targetId)
-                        .then(remote => {
-                            if (running) showProfileSongsModal(displayName, false, remote, spotify);
-                        })
-                        .catch(() => {
-                            if (running) showProfileSongsModal(displayName, false, [], spotify);
-                        });
-                }
-            },
-        });
     },
 
     stop() {
         running = false;
-        removeSection?.();
-        removeSection = null;
+        tracks.clear();
         stopPreview();
         remoteCache.clear();
         draftUrl = "";
     },
 
     gateway: {
+        async "equicord:extension-click"({ slot, owner, action }: Equicord.UiClickEvent) {
+            if (slot !== "profile_collection" || owner !== "SongSpotlight" || !action) return;
+            const user = UserStore.getUser(action);
+            const own = action === UserStore.getCurrentUser()?.id;
+            const songs = own ? getSavedSongs() : await fetchRemoteSongs(action);
+            const spotify = spotifyActivity(action);
+            if (running) showProfileSongsModal(user?.global_name || user?.username || "Profile", own, songs, spotify);
+        },
         READY() {
             remoteCache.clear();
         },

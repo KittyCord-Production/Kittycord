@@ -3,7 +3,7 @@ import { EquicordDevs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
 const BUTTON_ID = "talk-in-reverse-toggle";
-let enabled = true;
+let enabled = false;
 let removeChatButton: (() => void) | null = null;
 
 function buttonMeta(): Omit<Equicord.UiSlotMeta, "onClick"> {
@@ -23,7 +23,6 @@ definePlugin({
     tags: ["Chat", "Fun"],
 
     start() {
-        enabled = true;
         removeChatButton = addChatBarButton(BUTTON_ID, {
             chat: "main",
             ...buttonMeta(),
@@ -37,7 +36,6 @@ definePlugin({
     stop() {
         removeChatButton?.();
         removeChatButton = null;
-        enabled = true;
     },
 
     onBeforeMessageSend(_, message) {

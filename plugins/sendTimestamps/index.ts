@@ -2,6 +2,7 @@ import { addChatBarButton } from "@api/ChatButtons";
 import { definePluginSettings } from "@api/Settings";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -16,17 +17,7 @@ const settings = definePluginSettings({
 
 let removeBtn: (() => void) | null = null;
 
-const FORMAT_OPTIONS = [
-    { label: "Relative (R)", value: "R" },
-    { label: "Short Time (t)", value: "t" },
-    { label: "Long Time (T)", value: "T" },
-    { label: "Short Date (d)", value: "d" },
-    { label: "Short Date/Time (s)", value: "s" },
-    { label: "Long Date/Time (S)", value: "S" },
-    { label: "Long Date (D)", value: "D" },
-    { label: "Short Date + Time (f)", value: "f" },
-    { label: "Full Date + Time (F)", value: "F" },
-] as const;
+const FORMATS = ["R", "t", "T", "d", "s", "S", "D", "f", "F"] as const;
 
 function formatTimestamp(value: string, format: string): string {
     return `<t:${Math.round((new Date(value).getTime() || Date.now()) / 1000)}:${format}>`;
@@ -43,15 +34,26 @@ function pickerBody(value: string, format: string): Equicord.UiNode {
                 type: "row",
                 gap: 8,
                 wrap: true,
-                children: FORMAT_OPTIONS.map(o => ({
-                    type: "button" as const,
-                    id: `timestamp-format-${o.value}`,
-                    label: o.label,
-                    variant: o.value === format ? "primary" as const : "secondary" as const,
-                    action: `format:${o.value}`,
+                children: FORMATS.map(f => ({
+                    type: "row" as const,
+                    width: 196,
+                    justify: "center" as const,
+                    paddingX: 12,
+                    paddingY: 8,
+                    radius: 8,
+                    background: f === format ? "brand" : "active",
+                    action: `format:${f}`,
+                    children: [{ type: "markdown" as const, text: formatTimestamp(value, f), size: 13, weight: 500 }],
                 })),
             },
-            { type: "heading", title: "Raw Markdown:", description: formatTimestamp(value, format) },
+            {
+                type: "row",
+                gap: 6,
+                children: [
+                    { type: "text", text: "Raw Markdown:", size: 15, weight: 700 },
+                    { type: "code", text: formatTimestamp(value, format) },
+                ],
+            },
         ],
     };
 }
@@ -87,10 +89,18 @@ definePlugin({
                 const modal = openModal({
                     title: "Timestamp Picker",
                     body: pickerBody(value, format),
-                    footer: [{ id: "timestamp-copy", label: "Copy", variant: "secondary", action: "copy" }],
+                    footer: [
+                        { id: "timestamp-copy", label: "Copy", variant: "secondary", action: "copy" },
+                        { id: "timestamp-insert", label: "Insert", variant: "primary", action: "insert" },
+                    ],
                     onAction(action, next) {
                         if (action === "copy") {
                             if (copyToClipboard?.(formatTimestamp(value, format))) showToast?.("Copied to clipboard!", "success");
+                            return;
+                        }
+                        if (action === "insert") {
+                            insertTextIntoChatInputBox(formatTimestamp(value, format) + " ");
+                            modal.close();
                             return;
                         }
                         if (action === "date") value = next ?? "";

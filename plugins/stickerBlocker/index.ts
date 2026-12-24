@@ -1,10 +1,10 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addMessageAccessoryButton } from "@api/MessageAccessories";
+import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
-import { MessageStore } from "@api/Stores";
 import { SITE_URL } from "@utils/branding";
+import { GuildStore, MessageStore, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const BLOCKED_GIF_URL = `${SITE_URL}/assets/plugins/stickerBlocker/blocked.gif`;
@@ -38,9 +38,8 @@ const settings = definePluginSettings({
 
 const MAX_REMOVED_TRACKED = 200;
 
-const disposers: (() => void)[] = [];
 const accessoryDisposers = new Map<string, () => void>();
-const removedByMessage = new Map<string, { id: string; name?: string }[]>();
+const removedByMessage = new Map<string, { channelId: string; stickers: { id: string; name?: string; format_type?: number }[] }>();
 
 function parseBlockedIds(): Set<string> {
     const out = new Set<string>();
@@ -60,8 +59,31 @@ function toggleBlock(id: string): boolean {
     return !wasBlocked;
 }
 
+function unblock(id: string) {
+    if (parseBlockedIds().has(id)) toggleBlock(id);
+    for (const [messageId, entry] of removedByMessage) {
+        const restored = entry.stickers.filter(s => s.id === id);
+        if (!restored.length) continue;
+        entry.stickers = entry.stickers.filter(s => s.id !== id);
+        const current: Record<string, any>[] = MessageStore.getMessage(entry.channelId, messageId)?.sticker_items ?? [];
+        updateMessage(entry.channelId, messageId, { sticker_items: [...current.filter(s => s?.id !== id), ...restored] });
+        accessoryDisposers.get(messageId)?.();
+        accessoryDisposers.delete(messageId);
+        if (entry.stickers.length) attachUnblockButtons(messageId, entry.stickers);
+        else removedByMessage.delete(messageId);
+    }
+}
+
+function scrubChannel(channelId: string) {
+    for (const msg of MessageStore.getMessages(channelId, 100)) {
+        if (typeof msg?.id === "string" && scrubStickers(msg, channelId)) {
+            updateMessage(channelId, msg.id, { sticker_items: msg.sticker_items, stickers: msg.stickers });
+        }
+    }
+}
+
 function attachUnblockButtons(messageId: string, removed: { id: string; name?: string }[]) {
-    if (!settings.store.showButton || !messageId || !removed.length) return;
+    if ((!settings.store.showGif && !settings.store.showButton && !settings.store.showMessage) || !messageId || !removed.length) return;
     const prev = accessoryDisposers.get(messageId);
     if (prev) {
         prev();
@@ -74,15 +96,19 @@ function attachUnblockButtons(messageId: string, removed: { id: string; name?: s
         accessoryDisposers.delete(oldest);
     }
 
-    const buttons: Equicord.UiNode[] = removed.map(s => ({
-        type: "button",
-        id: `unblock-${s.id}`,
-        label: settings.store.showMessage ? "Unblock" : `Unblock ${s.name ?? s.id}`,
-        icon: "icons/StickerPlus.svg",
-        variant: "danger",
-        size: "small",
-        action: `unblock:${s.id}`,
-    }));
+    const children: Equicord.UiNode[] = removed.flatMap((s): Equicord.UiNode[] => [
+        ...(settings.store.showGif ? [{ type: "image" as const, src: BLOCKED_GIF_URL, size: 160, radius: 20 }] : []),
+        ...(settings.store.showMessage ? [{ type: "text" as const, text: `Blocked Sticker. ID: ${s.id}, NAME: ${s.name ?? "Unknown"}` }] : []),
+        ...(settings.store.showButton ? [{
+            type: "button" as const,
+            id: `unblock-${s.id}`,
+            label: settings.store.showMessage ? "Unblock" : `Unblock ${s.name ?? s.id}`,
+            icon: "icons/StickerPlus.svg",
+            variant: "danger" as const,
+            size: "small" as const,
+            action: `unblock:${s.id}`,
+        }] : []),
+    ]);
 
     const dispose = addMessageAccessoryButton(`sticker-blocker-${messageId}`, {
         icon: "icons/StickerMinus.svg",
@@ -92,26 +118,21 @@ function attachUnblockButtons(messageId: string, removed: { id: string; name?: s
             type: "row",
             gap: 6,
             wrap: true,
-            children: buttons,
+            children,
         },
         onClick(ev) {
-            const id = ev.action?.startsWith("unblock:") ? ev.action.slice("unblock:".length) : removed[0]?.id;
-            if (!id) return;
-            toggleBlock(id);
-            showToast?.(`Unblocked sticker ${id}.`, "success");
-            dispose();
-            accessoryDisposers.delete(messageId);
+            if (ev.action?.startsWith("unblock:")) unblock(ev.action.slice("unblock:".length));
         },
     }, messageId);
     accessoryDisposers.set(messageId, dispose);
 }
 
-function scrubStickers(msg: Record<string, any>): boolean {
+function scrubStickers(msg: Record<string, any>, channelId: string = msg?.channel_id): boolean {
     if (!msg || typeof msg !== "object") return false;
     const blocked = parseBlockedIds();
     if (blocked.size === 0) return false;
 
-    const removed: { id: string; name?: string }[] = [];
+    const removed: { id: string; name?: string; format_type?: number }[] = [];
     const seenRemoved = new Set<string>();
     let changed = false;
 
@@ -121,7 +142,7 @@ function scrubStickers(msg: Record<string, any>): boolean {
             if (s && typeof s.id === "string" && blocked.has(s.id)) {
                 if (!seenRemoved.has(s.id)) {
                     seenRemoved.add(s.id);
-                    removed.push({ id: s.id, name: s.name });
+                    removed.push(s);
                 }
                 changed = true;
             } else {
@@ -138,7 +159,7 @@ function scrubStickers(msg: Record<string, any>): boolean {
             if (s && typeof s.id === "string" && blocked.has(s.id)) {
                 if (!seenRemoved.has(s.id)) {
                     seenRemoved.add(s.id);
-                    removed.push({ id: s.id, name: s.name });
+                    removed.push(s);
                 }
                 stickersChanged = true;
                 changed = true;
@@ -156,28 +177,36 @@ function scrubStickers(msg: Record<string, any>): boolean {
                 if (!oldest) break;
                 removedByMessage.delete(oldest);
             }
-            removedByMessage.set(msg.id, removed);
-        }
-        if (settings.store.showMessage) {
-            const notices = removed.map(s => `Blocked Sticker. ID: ${s.id}, NAME: ${s.name ?? "Unknown"}`);
-            const prefix = typeof msg.content === "string" && msg.content.length > 0 ? `${msg.content}\n` : "";
-            msg.content = `${prefix}${notices.join("\n")}`;
-        }
-        if (settings.store.showGif) {
-            if (!Array.isArray(msg.embeds)) msg.embeds = [];
-            msg.embeds.push({
-                type: "image",
-                url: BLOCKED_GIF_URL,
-                image: { url: BLOCKED_GIF_URL, width: 160, height: 160 },
-            });
-        }
-        if (typeof msg.id === "string") {
+            removedByMessage.set(msg.id, { channelId: String(channelId), stickers: removed });
             attachUnblockButtons(msg.id, removed);
         }
     }
 
     return changed;
 }
+
+function stickerMenuItem(id: string, channelId?: string | null) {
+    return {
+        id: "add-sticker-block",
+        label: parseBlockedIds().has(id) ? "Unblock Sticker" : "Block Sticker",
+        onClick() {
+            if (parseBlockedIds().has(id)) unblock(id);
+            else {
+                toggleBlock(id);
+                if (channelId) scrubChannel(channelId);
+            }
+        },
+    };
+}
+
+const messageContextMenuPatch: NavContextMenuPatchCallback = (children, { channelId, messageId }) => {
+    if (!channelId || !messageId) return;
+    const msg = MessageStore.getMessage(channelId, messageId);
+    const items: any[] = Array.isArray(msg?.sticker_items) ? msg.sticker_items : [];
+    const target = items.find(s => s?.id && s.format_type !== 3) ?? removedByMessage.get(messageId)?.stickers.find(s => s.format_type !== 3);
+    if (!target) return;
+    findGroupChildrenByChildId("copy-link", children)?.push(stickerMenuItem(String(target.id), channelId));
+};
 
 definePlugin({
     name: "StickerBlocker",
@@ -186,57 +215,32 @@ definePlugin({
     tags: ["Chat", "Emotes", "Utility"],
     settings,
 
-    start() {
-        disposers.push(
-            addContextMenuItem("message", {
-                id: "add-sticker-block",
-                icon: "icons/StickerMinus.svg",
-                label: "Block / Unblock Sticker",
-                onClick(ev) {
-                    if (!ev.channelId || !ev.messageId) return;
-                    const msg = MessageStore.getMessage(ev.channelId, ev.messageId);
-                    const items: any[] = Array.isArray(msg?.sticker_items) ? msg.sticker_items : [];
-                    const target = items.find(s => s?.id && s.format_type !== 3)
-                        ?? removedByMessage.get(ev.messageId)?.[0];
-                    if (!target) {
-                        showToast?.("No blockable sticker on this message.", "info");
-                        return;
-                    }
-                    const nowBlocked = toggleBlock(String(target.id));
-                    showToast?.(
-                        `${nowBlocked ? "Blocked" : "Unblocked"} sticker ${target.name ?? target.id}.`,
-                        nowBlocked ? "warning" : "success",
-                    );
-                },
-            }),
-            addContextMenuItem("expression-picker", {
-                id: "add-sticker-block",
-                icon: "icons/StickerMinus.svg",
-                label: "Block / Unblock Sticker",
-                onClick(ev) {
-                    const id = typeof ev.value === "string" ? ev.value.trim() : "";
-                    if (!/^\d+$/.test(id)) {
-                        showToast?.(
-                            "StickerBlocker: no sticker ID supplied. Right-click a message with a sticker or edit Blocked Stickers in settings.",
-                            "info",
-                        );
-                        return;
-                    }
-                    const nowBlocked = toggleBlock(id);
-                    showToast?.(
-                        `${nowBlocked ? "Blocked" : "Unblocked"} sticker ${id}.`,
-                        nowBlocked ? "warning" : "success",
-                    );
-                },
-            }),
-        );
+    contextMenus: {
+        "message": messageContextMenuPatch,
+        "expression-picker"(children, { stickerId }) {
+            if (!stickerId) return;
+            for (const guild of GuildStore.getGuilds()) {
+                const sticker = guild.stickers?.find((item: any) => item.id === stickerId);
+                if (!sticker) continue;
+                if (sticker.format_type !== 3) children.push(stickerMenuItem(stickerId, SelectedChannelStore.getChannelId()));
+                return;
+            }
+        },
     },
 
     stop() {
-        while (disposers.length) disposers.pop()?.();
         for (const dispose of accessoryDisposers.values()) dispose();
         accessoryDisposers.clear();
+        for (const [messageId, { channelId, stickers }] of removedByMessage) {
+            updateMessage(channelId, messageId, { sticker_items: [...(MessageStore.getMessage(channelId, messageId)?.sticker_items ?? []), ...stickers] });
+        }
         removedByMessage.clear();
+    },
+
+    gateway: {
+        "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
+            scrubChannel(channelId);
+        },
     },
 
     gatewayBefore: {

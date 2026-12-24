@@ -15,7 +15,9 @@ use crate::api::SharedString;
 use crate::components::gpui::{self, Div, Gpui};
 use crate::components::theme_engine::hsl_to_rgba_u32;
 use crate::patches::better_activities::{self, Child};
+use crate::patches::locate::follow_tail_branches;
 use crate::patches::{clickable_roles, force_owner_crown};
+use crate::plugin_api::message_decorations::append_icon;
 use crate::utils::arguments;
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
@@ -61,7 +63,9 @@ fn locate_member(image: &Image) -> Result<Targets, String> {
         tooltip = tooltip.or_else(|| {
             row.iter().find_map(|&callee| {
                 let crown = image.callees(callee, Callees::CALLS);
-                let scale = crown.iter().position(|&callee| callee == leyline.scale)?;
+                let scale = crown
+                    .iter()
+                    .position(|&callee| follow_tail_branches(image, callee) == leyline.scale)?;
                 let icon = crown.iter().position(|&callee| callee == leyline.push_icon)?;
                 (crown.first() == Some(&leyline.element) && scale < icon)
                     .then(|| crown[..scale].last().copied())
@@ -125,6 +129,8 @@ unsafe fn member_item(native: &better_activities::Targets, decoration: &Decorati
                 let [h, s, l, a] = decoration.color;
                 let color = hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0) as u8);
                 item = native.push_icon(item, id, color, decoration.size * scale);
+            } else if let Ok(path) = gpui::interned_asset(path) {
+                item = append_icon(item, path, decoration.size, decoration.color);
             }
         }
         Some(Icon::Picture(url)) => {
@@ -307,9 +313,9 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_dm_name_entry",
+    ".globl {eq_dm_name_entry}",
     ".p2align 2",
-    "_eq_dm_name_entry:",
+    "{eq_dm_name_entry}:",
     "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
@@ -317,8 +323,7 @@ core::arch::global_asm!(
     "    mov x19, x8",
     "    mov x20, x0",
     "    mov x21, x5",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
@@ -330,6 +335,7 @@ core::arch::global_asm!(
     "    ret",
     tramp = sym DM_TRAMP,
     post = sym eq_dm_name_post,
+    eq_dm_name_entry = sym eq_dm_name_entry,
 );
 
 fn install_member(image: &Image) -> Result<usize, String> {

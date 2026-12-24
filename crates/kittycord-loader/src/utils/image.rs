@@ -43,6 +43,7 @@ pub struct Image {
     filter_host_literals: bool,
     code: Option<(usize, usize)>,
     unwind: Option<(usize, usize)>,
+    data_in_code: Option<(usize, usize)>,
     pub arm64: bool,
     build: Result<Build, Uncached>,
     index: Arc<Index>,
@@ -98,6 +99,7 @@ enum Query {
     LiteralSlice(Vec<u8>),
     ByteStore(u32),
     PointerSlot(u32),
+    RelativeSlot(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,10 +291,7 @@ impl fmt::Display for Uncached {
             Uncached::NotLoaded => write!(f, "the image was not read from a loaded module"),
             Uncached::UnknownFormat => write!(f, "the image is not PE, ELF or Mach-O"),
             Uncached::PeHeaderUnreadable => write!(f, "the PE header has no readable timestamp, size and checksum"),
-            Uncached::PeMachine(machine) => write!(
-                f,
-                "PE machine {machine:#06x} is not x86-64, and only x86-64 code is read on Windows"
-            ),
+            Uncached::PeMachine(machine) => write!(f, "PE machine {machine:#06x} is neither x86-64 nor arm64"),
             Uncached::Elf(error) => write!(f, "the ELF image has no build id, {error}"),
             Uncached::NoMachoUuid => write!(f, "the Mach-O image has no readable LC_UUID"),
         }
@@ -542,6 +541,7 @@ impl Image {
             filter_host_literals: false,
             code: None,
             unwind: None,
+            data_in_code: None,
             arm64: false,
             build: Err(Uncached::NotLoaded),
             index: Arc::default(),
@@ -570,6 +570,7 @@ impl Image {
         let mut read_only_literals = None;
         let mut code = None;
         let mut unwind = None;
+        let mut data_in_code = None;
         let mut arm64 = false;
         let mut build = Err(Uncached::UnknownFormat);
         if let Some(pe) = int(0x3c, 4).filter(|&pe| whole.read(base + pe, 4) == Some(&b"PE\0\0"[..])) {
@@ -578,9 +579,11 @@ impl Image {
                 .map(|(start, len)| (start, start + len))
                 .filter(|&(_, end)| end <= size);
             unwind = int(pe + 0xa0, 4).zip(int(pe + 0xa4, 4));
+            const MACHINE_ARM64: usize = 0xaa64;
+            arm64 = int(pe + 4, 2) == Some(MACHINE_ARM64);
             const MACHINE_AMD64: usize = 0x8664;
             build = match int(pe + 4, 2) {
-                Some(MACHINE_AMD64) => int(pe + 8, 4)
+                Some(MACHINE_AMD64 | MACHINE_ARM64) => int(pe + 8, 4)
                     .zip(int(pe + 0x50, 4))
                     .zip(int(pe + 0x58, 4))
                     .map(|((stamp, size), checksum)| Build {
@@ -671,6 +674,7 @@ impl Image {
             const LC_SEGMENT_64: usize = 0x19;
             const LC_UUID: usize = 0x1b;
             const LC_FUNCTION_STARTS: usize = 0x26;
+            const LC_DATA_IN_CODE: usize = 0x29;
             mapped.clear();
             arm64 = int(4, 4) == Some(0x0100000c);
             build = Err(Uncached::NoMachoUuid);
@@ -697,6 +701,9 @@ impl Image {
                         .and_then(|a| whole.read(a, 16))
                         .map(Build::folded)
                         .ok_or(Uncached::NoMachoUuid);
+                }
+                if kind == LC_DATA_IN_CODE && len >= 16 && !arm64 {
+                    data_in_code = int(header + 8, 4).zip(int(header + 12, 4));
                 }
                 if kind == LC_FUNCTION_STARTS && len >= 16 {
                     starts = int(header + 8, 4).zip(int(header + 12, 4));
@@ -753,7 +760,7 @@ impl Image {
                 }
                 header = next_header;
             }
-            unwind = starts.and_then(|(at, len)| {
+            let mapped_file = |(at, len)| {
                 files
                     .iter()
                     .find(|&&(offset, filesz, _)| {
@@ -762,7 +769,9 @@ impl Image {
                             .is_some_and(|end| (offset..end).contains(&at))
                     })
                     .and_then(|&(offset, _, rva)| Some((rva.checked_add(at.checked_sub(offset)?)?, len)))
-            });
+            };
+            unwind = starts.and_then(mapped_file);
+            data_in_code = data_in_code.and_then(mapped_file);
         }
         let literals = if sections.is_empty() {
             let (from, to) = code.unwrap_or((0, 0));
@@ -795,6 +804,7 @@ impl Image {
             filter_host_literals: false,
             code,
             unwind,
+            data_in_code,
             arm64,
             build,
             index,
@@ -936,6 +946,7 @@ impl Image {
                 10 => Query::LiteralSlice(bytes(&mut rest)?),
                 11 => Query::ByteStore(int(&mut rest)?),
                 12 => Query::PointerSlot(int(&mut rest)?),
+                13 => Query::RelativeSlot(int(&mut rest)?),
                 _ => return Err(MalformedAnswers),
             };
             let count = int(&mut rest)? as usize;
@@ -1038,6 +1049,10 @@ impl Image {
                     saved.push(12);
                     saved.extend(target.to_le_bytes());
                 }
+                Query::RelativeSlot(target) => {
+                    saved.push(13);
+                    saved.extend(target.to_le_bytes());
+                }
             }
             saved.extend((answer.hits.len() as u32).to_le_bytes());
             saved.extend(answer.hits.iter().flat_map(|hit| hit.to_le_bytes()));
@@ -1094,7 +1109,7 @@ impl Image {
             Query::Column(..) | Query::File(_) => within(&self.literals, 24),
             Query::LiteralSlice(_) => within(&self.literals, 8),
             Query::Indirect(_) => within(&code, 6),
-            Query::CallsOver(..) | Query::CallersOver(..) | Query::PointerSlot(_) => true,
+            Query::CallsOver(..) | Query::CallersOver(..) | Query::PointerSlot(_) | Query::RelativeSlot(_) => true,
         } {
             return false;
         }
@@ -1105,6 +1120,7 @@ impl Image {
                 bytes[..8] == (self.base + *target as usize).to_le_bytes() && bytes[8..] == rest[..]
             }),
             Query::PointerSlot(target) => self.is_pointer_slot(at, self.base + *target as usize),
+            Query::RelativeSlot(target) => self.is_relative_slot(at, self.base + *target as usize),
             Query::Lea(target) if self.arm64 => {
                 let want = self.base + *target as usize;
                 let word = |addr: usize| self.read(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
@@ -1177,6 +1193,15 @@ impl Image {
             && self.read_uint(slot, 8) == Some(target)
     }
 
+    fn is_relative_slot(&self, slot: usize, target: usize) -> bool {
+        slot.is_multiple_of(4)
+            && self.literals.iter().any(|&literals| self.inside(literals, slot, 4))
+            && !self.code.is_some_and(|code| self.inside(code, slot, 1))
+            && self
+                .try_read_i32(slot)
+                .is_some_and(|offset| slot.wrapping_add_signed(offset as isize) == target)
+    }
+
     fn is_literal_slice(&self, slot: usize, text: &[u8]) -> bool {
         let Some(target) = self.read_uint(slot, 8) else {
             return false;
@@ -1231,6 +1256,7 @@ impl Image {
             | Query::CallsOver(..)
             | Query::CallersOver(..)
             | Query::PointerSlot(_)
+            | Query::RelativeSlot(_)
             | Query::ByteStore(_) => 0,
         };
         if self.build.is_err()
@@ -1830,6 +1856,27 @@ impl Image {
             .clone()
     }
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn relative_refs(&self, target: usize) -> Vec<usize> {
+        let search = || {
+            let mut hits = Vec::new();
+            for (base, haystack) in self.slices(&self.literals) {
+                let align = base.next_multiple_of(4) - base;
+                let (words, _) = haystack.get(align..).unwrap_or_default().as_chunks::<4>();
+                hits.extend(words.iter().enumerate().filter_map(|(i, &word)| {
+                    let slot = base + align + i * 4;
+                    (slot.wrapping_add_signed(i32::from_le_bytes(word) as isize) == target).then_some(slot)
+                }));
+            }
+            hits.retain(|&at| self.is_relative_slot(at, target));
+            hits
+        };
+        match target.checked_sub(self.base).filter(|&offset| offset < self.size) {
+            Some(offset) if self.build.is_ok() => self.answered(Query::RelativeSlot(offset as u32), search),
+            _ => search(),
+        }
+    }
+
     pub fn literal_slice_refs(&self, text: &[u8]) -> Vec<usize> {
         if text.is_empty() {
             return Vec::new();
@@ -2275,8 +2322,29 @@ impl Image {
                     .get(i + 1)
                     .map(|&next| next as usize)
                     .or(self.code.map(|(_, end)| end))?;
+            if let Some((offset, size)) = self.data_in_code
+                && let Some(data) = self.read(self.base + offset, size)
+            {
+                let entries = data.as_chunks::<8>().0;
+                let at = |entry: &[u8; 8]| self.base + u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize;
+                let count = entries.partition_point(|entry| at(entry) < end);
+                for entry in entries[..count].iter().rev() {
+                    if at(entry) < self.base + starts[i] as usize {
+                        break;
+                    }
+                    let after = at(entry) + u16::from_le_bytes([entry[4], entry[5]]) as usize;
+                    let padding = self.read(after, end.checked_sub(after)?)?;
+                    if !Decoder::new(64, padding, DecoderOptions::NONE)
+                        .into_iter()
+                        .all(|ins| ins.mnemonic() == Mnemonic::Nop)
+                    {
+                        break;
+                    }
+                    end = at(entry);
+                }
+            }
             // The linker pads some functions with zero words.
-            while end > addr && self.read(end - 4, 4) == Some(&[0; 4]) {
+            while self.arm64 && end > addr && self.read(end - 4, 4) == Some(&[0; 4]) {
                 end -= 4;
             }
             return (addr < end).then_some((self.base + starts[i] as usize, end));
@@ -2291,7 +2359,8 @@ impl Image {
         let (table, stride, count) = if elf {
             (at + 12, 8, int(at + 8, 4)?)
         } else {
-            (at, 12, len / 12)
+            let stride = if self.arm64 { 8 } else { 12 };
+            (at, stride, len / stride)
         };
         let begin = |i: usize| {
             let value = int(table + i * stride, 4)?;
@@ -2316,6 +2385,14 @@ impl Image {
             let fde = at.wrapping_add(int(table + index * 8 + 4, 4)? as u32 as i32 as usize);
             let pc = (fde + 8).wrapping_add(int(fde + 8, 4)? as u32 as i32 as usize);
             (pc == function).then_some(function + int(fde + 12, 4)?)?
+        } else if self.arm64 {
+            let unwind = int(table + index * 8 + 4, 4)?;
+            let words = match unwind & 3 {
+                0 => int(self.base + unwind, 4)? & 0x3ffff,
+                1 | 2 => (unwind >> 2) & 0x7ff,
+                _ => return None,
+            };
+            function.checked_add(words * 4)?
         } else {
             self.base + int(table + index * 12 + 4, 4)?
         };
@@ -2670,6 +2747,37 @@ mod tests {
                 .unwrap();
             assert!(image.call_refs(target).contains(&site));
         }
+    }
+
+    #[test]
+    fn intel_macho_keeps_the_zero_displacement_of_a_trailing_nop() {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&[16, 16]);
+        bytes[23..].copy_from_slice(&[0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]);
+        let base = bytes.as_ptr() as usize;
+        let mut image = super::Image::new(base, bytes.len());
+        image.unwind = Some((4, 2));
+        assert_eq!(image.function_bounds(base + 16), Some((base + 16, base + 32)));
+    }
+
+    #[test]
+    fn macho_bounds_exclude_trailing_tables_but_keep_code_after_data() {
+        let mut bytes = [0u8; 96];
+        bytes[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        bytes[4..7].copy_from_slice(&[32, 16, 16]);
+        bytes[8..16].copy_from_slice(&[40, 0, 0, 0, 4, 0, 4, 0]);
+        bytes[16..24].copy_from_slice(&[56, 0, 0, 0, 4, 0, 4, 0]);
+        bytes[39] = 0xc3;
+        bytes[44..48].fill(0x90);
+        bytes[60..64].fill(0xc3);
+        let base = bytes.as_ptr() as usize;
+        let mut image = super::Image::new(base, bytes.len());
+        image.unwind = Some((4, 3));
+        image.data_in_code = Some((8, 16));
+        assert_eq!(image.function_bounds(base + 32), Some((base + 32, base + 40)));
+        assert_eq!(image.function_bounds(base + 40), None);
+        assert_eq!(image.function_bounds(base + 60), Some((base + 48, base + 64)));
     }
 
     #[test]
@@ -3162,17 +3270,43 @@ mod tests {
     }
 
     #[test]
-    fn arm64_pe_images_are_refused_a_build_and_save_nothing() {
+    fn arm64_pe_bounds_use_packed_lengths_and_unwind_records() {
+        let mut memory = amd64_image(0x2100);
+        memory[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        for (at, value) in [
+            (0x120, 0x2200u32),
+            (0x124, 16),
+            (0x2200, 0x1000),
+            (0x2204, 0x41),
+            (0x2208, 0x1100),
+            (0x220c, 0x2300),
+            (0x2300, 0x8000_0008),
+        ] {
+            memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let base = memory.as_ptr() as usize;
+        let image = super::Image::loaded(base, memory.len());
+        assert!(image.arm64);
+        assert_eq!(
+            image.function_bounds(base + 0x103c),
+            Some((base + 0x1000, base + 0x1040))
+        );
+        assert_eq!(image.function_bounds(base + 0x1040), None);
+        assert_eq!(
+            image.function_bounds(base + 0x1104),
+            Some((base + 0x1100, base + 0x1120))
+        );
+    }
+
+    #[test]
+    fn i386_pe_images_are_refused_a_build_and_save_nothing() {
         let mut memory = amd64_image(0x2100);
         memory[..2].copy_from_slice(b"MZ");
-        memory[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        memory[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
         let image = loaded(&mut memory);
         let uncached = image.build().unwrap_err();
-        assert_eq!(uncached, super::Uncached::PeMachine(0xaa64));
-        assert_eq!(
-            uncached.to_string(),
-            "PE machine 0xaa64 is not x86-64, and only x86-64 code is read on Windows"
-        );
+        assert_eq!(uncached, super::Uncached::PeMachine(0x014c));
+        assert_eq!(uncached.to_string(), "PE machine 0x014c is neither x86-64 nor arm64");
         assert_eq!(image.find(b"anchor"), [image.base + 0x2100]);
         assert_eq!(image.snapshot(), None);
         assert_eq!(

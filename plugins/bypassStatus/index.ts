@@ -1,5 +1,5 @@
 import { playAudio } from "@api/AudioPlayer";
-import { addContextMenuItem } from "@api/ContextMenu";
+import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PresenceStore, SelectedChannelStore, UserStore, WindowStore } from "@api/Stores";
@@ -95,7 +95,6 @@ let selfStatus = "online";
 const channelMeta = new Map<string, ChannelMeta>();
 const userNames = new Map<string, string>();
 const dmChannels = new Set<string>();
-const cleanups: (() => void)[] = [];
 
 function recordChannel(ch: Record<string, any>): void {
     if (!ch || typeof ch.id !== "string") return;
@@ -156,20 +155,24 @@ function getAvatarUrl(author: Record<string, any>): string | undefined {
     return undefined;
 }
 
-function toggleBypass(kind: "guild" | "channel" | "user", id: string | undefined): void {
-    if (!id) return;
-    const myId = selfId ?? UserStore.getCurrentUser()?.id ?? null;
-    if (kind === "user" && myId && id === myId) return;
-
-    const key = `${kind}s` as "guilds" | "channels" | "users";
-    const list = Array.from(parseIds(settings.store[key]));
-    const next = list.includes(id) ? list.filter(item => item !== id) : [...list, id];
-    settings.store[key] = next.join(", ");
-}
-
-function renderBypass(kind: "guild" | "channel" | "user", id: string | undefined) {
-    if (!id || (kind === "user" && id === (selfId ?? UserStore.getCurrentUser()?.id))) return null;
-    return { label: `${parseIds(settings.store[`${kind}s`]).has(id) ? "Remove" : "Add"} Status Bypass` };
+function contextCallback(name: "guild" | "channel" | "user"): NavContextMenuPatchCallback {
+    return (children, context) => {
+        const id = context[`${name}Id`];
+        if (!id) return;
+        if (name === "user" && id === UserStore.getCurrentUser()?.id) return;
+        const key = `${name}s` as const;
+        const enabled = settings.store[key].split(", ").includes(id);
+        children.splice(-1, 0, [{
+            id: `status-${name}-bypass`,
+            label: `${enabled ? "Remove" : "Add"} Status Bypass`,
+            onClick() {
+                let bypasses = settings.store[key].split(", ");
+                if (enabled) bypasses = bypasses.filter(other => other !== id);
+                else bypasses.push(id);
+                settings.store[key] = bypasses.filter(other => other.trim() !== "").join(", ");
+            },
+        }]);
+    };
 }
 
 definePlugin({
@@ -179,6 +182,12 @@ definePlugin({
     tags: ["Activity", "Customisation", "Notifications", "Servers"],
     settings,
 
+    contextMenus: {
+        "guild-context": contextCallback("guild"),
+        "channel-context": contextCallback("channel"),
+        "user-context": contextCallback("user"),
+    },
+
     start() {
         selfId = null;
         selfStatus = "online";
@@ -186,40 +195,9 @@ definePlugin({
         userNames.clear();
         dmChannels.clear();
         hydrateFromStores();
-
-        cleanups.push(
-            addContextMenuItem("guild-context", {
-                id: "status-guild-bypass",
-                label: "Toggle Status Bypass",
-                icon: "icons/Bell.svg",
-                render: ({ guildId }) => renderBypass("guild", guildId),
-                onClick(event) {
-                    toggleBypass("guild", event.guildId);
-                },
-            }),
-            addContextMenuItem("channel-context", {
-                id: "status-channel-bypass",
-                label: "Toggle Status Bypass",
-                icon: "icons/Bell.svg",
-                render: ({ channelId }) => renderBypass("channel", channelId),
-                onClick(event) {
-                    toggleBypass("channel", event.channelId);
-                },
-            }),
-            addContextMenuItem("user-context", {
-                id: "status-user-bypass",
-                label: "Toggle Status Bypass",
-                icon: "icons/Bell.svg",
-                render: ({ userId }) => renderBypass("user", userId),
-                onClick(event) {
-                    toggleBypass("user", event.userId);
-                },
-            }),
-        );
     },
 
     stop() {
-        while (cleanups.length) cleanups.pop()?.();
         selfId = null;
         selfStatus = "online";
         channelMeta.clear();

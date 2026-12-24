@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -191,6 +191,77 @@ fn locate_bundled(image: &Image) -> Result<Vec<(String, usize, usize)>, String> 
     Err("bundled sound table not found".to_owned())
 }
 
+type SoundpackSound = extern "Rust" fn(u8, &str) -> (*const u8, usize);
+
+// The ids come from Phoenix's help text, their enum order from the pointer table its variant names are read from.
+fn locate_soundpacks(image: &Image) -> Result<(Vec<String>, usize), String> {
+    const LIST: &[u8] = b"a sound pack id (";
+    let at = *image.find(LIST).first().ok_or("sound pack ids not found")?;
+    let text = image.read(at + LIST.len(), 256).ok_or("sound pack ids are cut off")?;
+    let end = text
+        .iter()
+        .position(|&b| b == b')')
+        .ok_or("sound pack ids are cut off")?;
+    let ids: Vec<&str> = std::str::from_utf8(&text[..end])
+        .map_err(|_| "sound pack ids are not text")?
+        .split(", ")
+        .collect();
+    let word = size_of::<usize>();
+    let id_at = |slot: usize| {
+        let name = image.read_uint(slot, word)?;
+        ids.iter()
+            .position(|id| image.read(name, id.len()) == Some(id.as_bytes()))
+    };
+    let longest = ids.iter().max_by_key(|id| id.len()).ok_or("no sound pack ids")?;
+    let packs = image
+        .find(longest.as_bytes())
+        .into_iter()
+        .flat_map(|at| image.pointer_refs(at))
+        .find_map(|mut slot| {
+            while id_at(slot - word).is_some() {
+                slot -= word;
+            }
+            let order: Vec<usize> = (0..=ids.len()).map_while(|i| id_at(slot + i * word)).collect();
+            let mut seen = order.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            (order.len() == ids.len() && seen.len() == ids.len())
+                .then(|| order.iter().map(|&i| ids[i].to_owned()).collect::<Vec<_>>())
+        })
+        .ok_or("sound pack table not found")?;
+    let step = if image.arm64 { 4 } else { 16 };
+    // Windows has no unwind entry for a leaf, its entry is the nearest direct call target before the site.
+    let entry = |site: usize| {
+        image.function_start(site).or_else(|| {
+            (0..256)
+                .map(|i| site / step * step - i * step)
+                .find(|&at| !image.call_refs(at).is_empty())
+        })
+    };
+    let [first, second, third] = [&b"bit_message1"[..], b"halloween_message1", b"winter_call_calling"].map(|anchor| {
+        image
+            .find(anchor)
+            .into_iter()
+            .flat_map(|at| image.lea_refs(at))
+            .filter_map(entry)
+            .collect::<BTreeSet<usize>>()
+    });
+    let found: Vec<usize> = first
+        .into_iter()
+        .filter(|f| second.contains(f) && third.contains(f))
+        .collect();
+    let [sound] = found[..] else {
+        return Err(format!("Soundpack::sound not unique ({} matches)", found.len()));
+    };
+    if image
+        .function_bounds(sound)
+        .is_some_and(|(start, end)| !image.calls_in(start, end).is_empty())
+    {
+        return Err("Soundpack::sound makes calls".to_owned());
+    }
+    Ok((packs, sound))
+}
+
 unsafe extern "C-unwind" fn play_bundled_core_detour(
     name_ptr: *const u8,
     name_len: usize,
@@ -265,6 +336,33 @@ pub fn install(image: &Image) -> Vec<String> {
         ),
         Err(err) => status.push(format!("NativeAudio: {err}, plugins cannot play Discord's sounds")),
     }
+    match locate_soundpacks(image) {
+        Ok((packs, sound)) => {
+            // SAFETY: the locator checked that the function is Soundpack::sound, which makes no calls.
+            let sound: SoundpackSound = unsafe { std::mem::transmute(sound) };
+            audio_player::set_soundpacks(
+                packs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, pack)| {
+                        let variants = audio_player::default_audio_names()
+                            .into_iter()
+                            .filter_map(|name| {
+                                let (at, len) = sound(index as u8, name);
+                                if at == name.as_ptr() {
+                                    return None;
+                                }
+                                let variant = std::str::from_utf8(image.read(at as usize, len)?).ok()?;
+                                Some((name.to_owned(), variant.to_owned()))
+                            })
+                            .collect();
+                        (pack, variants)
+                    })
+                    .collect(),
+            );
+        }
+        Err(err) => status.push(format!("NativeAudio: {err}, plugins cannot read Discord's sound packs")),
+    }
     status
 }
 
@@ -332,6 +430,20 @@ mod tests {
             assert!(matches!(image.read(*bytes, 3), Some(b"ID3" | [0xff, ..])));
             crate::utils::pins::Pins::open(&image, "bundled_sounds")
                 .pin("count", crate::utils::pins::Count(sounds.len()));
+        }
+    }
+
+    #[test]
+    fn locates_the_sound_packs() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let (packs, sound) = locate_soundpacks(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            assert_eq!(packs.first().map(String::as_str), Some("classic"), "{variable}");
+            let mut pins = crate::utils::pins::Pins::open(&image, "sound_packs");
+            pins.address("sound", sound);
+            pins.pin("count", crate::utils::pins::Count(packs.len()));
         }
     }
 

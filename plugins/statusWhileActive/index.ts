@@ -1,9 +1,10 @@
-import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { PresenceStore, UserStore, VoiceStateStore } from "@api/Stores";
-import { getUserSetting } from "@api/UserSettings";
+import { getUserSettingLazy } from "@api/UserSettings";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
+
+const StatusSettings = getUserSettingLazy<string>("status", "status")!;
 
 const settings = definePluginSettings({
     statusToSet: {
@@ -29,7 +30,7 @@ function getSelfId(): string | null {
 
 function applyStatus(next: string): void {
     currentStatus = next;
-    RestAPI.patch({ url: "/users/@me/settings", body: { status: next } }).catch(() => {});
+    StatusSettings.updateSetting(next).catch(() => {});
 }
 
 function syncVoiceStatus(nowInVoice: boolean): void {
@@ -57,7 +58,7 @@ definePlugin({
 
     start() {
         selfId = UserStore.getCurrentUser()?.id ?? null;
-        const storedStatus = getUserSetting<string>("status") || PresenceStore.getStatus()?.status;
+        const storedStatus = StatusSettings.getSetting() || PresenceStore.getStatus()?.status;
         if (typeof storedStatus === "string" && storedStatus) currentStatus = storedStatus;
         if (selfId) {
             inVoice = Boolean(VoiceStateStore.getVoiceStateForUser(selfId)?.channel_id);

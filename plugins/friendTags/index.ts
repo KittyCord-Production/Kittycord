@@ -1,19 +1,15 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
-import { readClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
-import { confirmAction, showAlert } from "@utils/modal";
-import { showToast } from "@utils/native";
+import { confirmAction } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
 
-const STORE_KEY = "FriendTags_tags";
+const STORE_KEY = "vc-friendtags-tags";
 let tagsMap: Record<string, string[]> = {};
 let draftTag = "";
 const draftUsersByTag: Record<string, string> = {};
 const draftRenameByTag: Record<string, string> = {};
-const menuCleanups: (() => void)[] = [];
 let started = false;
 
 function normalizeTag(raw: string): string {
@@ -23,6 +19,10 @@ function normalizeTag(raw: string): string {
     return tag;
 }
 
+function saveTags(): void {
+    void DataStore.set(STORE_KEY, JSON.stringify(Object.entries(tagsMap).map(([tagName, userIds]) => ({ tagName, userIds }))));
+}
+
 function toggleUserInTag(tag: string, userId: string): boolean {
     if (!Object.hasOwn(tagsMap, tag)) return false;
     const members = new Set(tagsMap[tag]);
@@ -30,70 +30,8 @@ function toggleUserInTag(tag: string, userId: string): boolean {
     if (removing) members.delete(userId);
     else members.add(userId);
     tagsMap[tag] = [...members];
-    void DataStore.set(STORE_KEY, tagsMap);
+    saveTags();
     return !removing;
-}
-
-function syncContextMenus(): void {
-    while (menuCleanups.length) menuCleanups.pop()?.();
-    if (!started) return;
-
-    menuCleanups.push(
-        addContextMenuItem("user-context", {
-            icon: "icons/Tags.svg",
-            id: "vc-friend-tags",
-            label: "Manage Friend Tags",
-            onClick(event) {
-                const userId = event.userId;
-                if (!userId) return;
-                const user = UserStore.getUser(userId);
-                const name = user?.global_name || user?.username || userId;
-                const names = Object.keys(tagsMap);
-                const requestedTag = normalizeTag(readClipboard?.() ?? "");
-                const tag = Object.hasOwn(tagsMap, requestedTag) ? requestedTag : names.length === 1 ? names[0] : "";
-                const assigned = Object.entries(tagsMap).filter(([, ids]) => ids.includes(userId)).map(([t]) => `&${t}`);
-                if (!tag) {
-                    const available = names.map(t => `&${t}`).join(", ") || "None";
-                    showAlert(
-                        `Friend Tags — ${name}`,
-                        `Assigned: ${assigned.join(", ") || "None"}\nAvailable: ${available}\n\nUse the per-tag items in the user menu.`,
-                    );
-                    return;
-                }
-                const remove = tagsMap[tag].includes(userId);
-                confirmAction({
-                    title: `Friend Tags — ${name}`,
-                    body: remove ? `Remove &${tag} from ${name}?` : `Add &${tag} to ${name}?`,
-                    confirmText: remove ? "Remove Tag" : "Add Tag",
-                    onConfirm() {
-                        toggleUserInTag(tag, userId);
-                    },
-                });
-            },
-        }),
-    );
-
-    for (const tag of Object.keys(tagsMap)) {
-        menuCleanups.push(
-            addContextMenuItem("user-context", {
-                icon: "icons/Tag.svg",
-                id: `vc-tag-${tag}`,
-                label: `Toggle Tag &${tag}`,
-                render: ({ userId }) => userId ? { label: `${tagsMap[tag]?.includes(userId) ? "Remove from" : "Add to"} ${tag}` } : {},
-                onClick(event) {
-                    const userId = event.userId;
-                    if (!userId) return;
-                    const user = UserStore.getUser(userId);
-                    const name = user?.global_name || user?.username || userId;
-                    const added = toggleUserInTag(tag, userId);
-                    showToast?.(
-                        added ? `Added ${name} to &${tag}` : `Removed ${name} from &${tag}`,
-                        "success",
-                    );
-                },
-            }),
-        );
-    }
 }
 
 const settings = definePluginSettings({
@@ -213,8 +151,7 @@ const settings = definePluginSettings({
                 if (!tag || Object.hasOwn(tagsMap, tag)) return;
                 tagsMap[tag] = [];
                 draftTag = "";
-                void DataStore.set(STORE_KEY, tagsMap);
-                syncContextMenus();
+                saveTags();
             } else if (action.startsWith("draft-rename:")) {
                 const tag = action.slice("draft-rename:".length);
                 draftRenameByTag[tag] = value ?? "";
@@ -229,8 +166,7 @@ const settings = definePluginSettings({
                     draftUsersByTag[newTag] = draftUsersByTag[oldTag];
                     delete draftUsersByTag[oldTag];
                 }
-                void DataStore.set(STORE_KEY, tagsMap);
-                syncContextMenus();
+                saveTags();
             } else if (action.startsWith("draft-users:")) {
                 const tag = action.slice("draft-users:".length);
                 draftUsersByTag[tag] = value ?? "";
@@ -244,7 +180,7 @@ const settings = definePluginSettings({
                 for (const id of ids) members.add(id);
                 tagsMap[tag] = [...members];
                 draftUsersByTag[tag] = "";
-                void DataStore.set(STORE_KEY, tagsMap);
+                saveTags();
             } else if (action.startsWith("remove-user:")) {
                 const rest = action.slice("remove-user:".length);
                 const sep = rest.indexOf(":");
@@ -253,7 +189,7 @@ const settings = definePluginSettings({
                 const uid = rest.slice(sep + 1);
                 if (!Object.hasOwn(tagsMap, tag)) return;
                 tagsMap[tag] = tagsMap[tag].filter(id => id !== uid);
-                void DataStore.set(STORE_KEY, tagsMap);
+                saveTags();
             } else if (action.startsWith("remove:")) {
                 const tag = action.slice(7);
                 if (!Object.hasOwn(tagsMap, tag)) return;
@@ -265,8 +201,7 @@ const settings = definePluginSettings({
                         delete tagsMap[tag];
                         delete draftUsersByTag[tag];
                         delete draftRenameByTag[tag];
-                        void DataStore.set(STORE_KEY, tagsMap);
-                        syncContextMenus();
+                        saveTags();
                     },
                 });
             }
@@ -280,13 +215,29 @@ definePlugin({
     tags: ["Shortcuts"],
     authors: [Devs.Samwich],
     settings,
+    contextMenus: {
+        "user-context": (children, { userId }) => {
+            if (!userId) return;
+            children.push({
+                id: "vc-tag-group",
+                label: "Tag",
+                children: Object.keys(tagsMap).map(tag => ({
+                    id: `vc-tag-${tag}`,
+                    label: `${tagsMap[tag].includes(userId) ? "Remove from" : "Add to"} ${tag}`,
+                    onClick: () => toggleUserInTag(tag, userId),
+                })),
+            });
+        },
+    },
 
     async start() {
         started = true;
-        const saved = await DataStore.get<Record<string, string[]>>(STORE_KEY);
-        if (!started) return;
-        if (saved && typeof saved === "object") tagsMap = { ...saved };
-        syncContextMenus();
+        const saved = await DataStore.get<string>(STORE_KEY);
+        if (!started || typeof saved !== "string") return;
+        try {
+            const parsed: { tagName: string; userIds: string[]; }[] = JSON.parse(saved);
+            tagsMap = Object.fromEntries(parsed.filter(tag => normalizeTag(tag.tagName) && Array.isArray(tag.userIds)).map(tag => [normalizeTag(tag.tagName), tag.userIds]));
+        } catch {}
     },
 
     stop() {
@@ -294,6 +245,5 @@ definePlugin({
         draftTag = "";
         for (const k of Object.keys(draftUsersByTag)) delete draftUsersByTag[k];
         for (const k of Object.keys(draftRenameByTag)) delete draftRenameByTag[k];
-        while (menuCleanups.length) menuCleanups.pop()?.();
     },
 });

@@ -388,10 +388,11 @@ const settings = definePluginSettings({
         default: true,
     },
     lyricDelay: {
-        description: "Lyric offset in milliseconds",
+        description: "",
         type: OptionType.SLIDER,
         default: 0,
         markers: [-2500, -2250, -2000, -1750, -1500, -1250, -1000, -750, -500, -250, 0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2250, 2500],
+        stickToMarkers: true,
     },
     purgeLyricsCache: {
         description: "Purge the lyrics cache",
@@ -469,7 +470,7 @@ const settings = definePluginSettings({
         onChange() { syncTidalConnection(); },
     },
     showTidalLyrics: {
-        description: "Show Tidal Lyrics",
+        description: "Show Tidal Controls",
         type: OptionType.BOOLEAN,
         default: false,
         onChange() { syncTidalConnection(); syncLyricsLoop(); },

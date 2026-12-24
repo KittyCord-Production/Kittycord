@@ -111,6 +111,7 @@ static OWNED_RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     ..RIGHT_CLICK_CALLBACK
 };
 static MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<4> as *const c_void);
+static RELEASE_CALLBACK: CallbackVtable = CallbackVtable::new(on_release as *const c_void);
 static ANY_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<ANY_BUTTON> as *const c_void);
 const ANY_BUTTON: u8 = u8::MAX;
 static LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_left_click_event as *const c_void);
@@ -118,7 +119,8 @@ static OWNED_LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..LEFT_CLICK_CALLBACK
 };
-static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event as *const c_void);
+static MESSAGE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<true> as *const c_void);
+static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<false> as *const c_void);
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
 static HOVER_MOVE_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_move_event as *const c_void);
@@ -187,25 +189,19 @@ unsafe extern "C-unwind" fn on_dismiss(
     redraw(app);
 }
 
-unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
-    listener: *const [usize; 3],
-    event: *const [f32; 2],
-    phase: u8,
-    hitbox: *const u8,
-    _window: *mut c_void,
-    app: *mut c_void,
-) {
-    #[cfg(any(
-        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
+#[cfg_attr(
+    not(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos")),
+    allow(unused_variables)
+)]
+unsafe fn remember_press(event: *const [f32; 2], phase: u8, hitbox: *const u8) {
+    #[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
     if phase != 0 {
         #[cfg(all(windows, target_arch = "x86_64"))]
         let layout = super::surface_hooks::surface_input::POINTER
             .get()
             .map(|sites| &sites.event);
         #[cfg(not(windows))]
-        let layout = super::surface_native_input::INPUT.get().map(|(sites, _)| &sites.event);
+        let layout = super::surface_native_input::sites().map(|sites| &sites.event);
         // SAFETY: MouseDownEvent starts with its position `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
         let ([x, y], [left, top, width, height]) =
             unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
@@ -215,11 +211,36 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
         {
             // SAFETY: the up listeners get the button, modifiers and click count where the located MouseDownEvent
             // keeps them, the button checks below read the same byte.
-            let press = unsafe { layout.read(event.cast(), super::surface_pointer::MouseInput::Down) };
+            let press = unsafe { layout.read(event.cast(), super::mouse_layout::MouseInput::Down) };
             *LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner()) =
                 Some((press.position, press.detail, press.modifiers));
         }
     }
+}
+
+unsafe extern "C-unwind" fn on_release(
+    listener: *const [usize; 3],
+    _event: *const [f32; 2],
+    _phase: u8,
+    _hitbox: *const u8,
+    _window: *mut c_void,
+    app: *mut c_void,
+) {
+    let [handler, _, _] = unsafe { *listener };
+    let release: fn(*mut c_void) = unsafe { transmute(handler) };
+    release(app);
+}
+
+unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    _window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: gpui passes the MouseDownEvent and the Hitbox of the listening element.
+    unsafe { remember_press(event, phase, hitbox) };
     // Only handle bubble phase (0) so we don't fire twice.
     if under_dialog(phase) {
         return;
@@ -285,18 +306,12 @@ fn pointer_vectors() -> Option<[usize; 4]> {
     return super::surface_hooks::surface_input::POINTER
         .get()
         .map(|sites| [sites.down, sites.up, sites.movement, sites.exit]);
-    #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    return super::surface_native_input::INPUT.get().map(|(sites, _)| {
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
+    return super::surface_native_input::sites().map(|sites| {
         let listeners = &sites.listeners;
         [listeners.down, listeners.up, listeners.movement, listeners.exit]
     });
-    #[cfg(not(any(
-        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    )))]
+    #[cfg(not(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos")))]
     None
 }
 
@@ -342,7 +357,7 @@ unsafe extern "C-unwind" fn on_left_click_event(
     handler(arg, app);
 }
 
-unsafe extern "C-unwind" fn on_id_click_event(
+unsafe extern "C-unwind" fn on_id_click_event<const MESSAGE: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -351,11 +366,30 @@ unsafe extern "C-unwind" fn on_id_click_event(
     app: *mut c_void,
 ) {
     // SAFETY: gpui passes the MouseDownEvent and the Hitbox of the listening element.
-    if !unsafe { is_left_press_inside(event, phase, hitbox) } {
+    if !unsafe {
+        remember_press(event, phase, hitbox);
+        is_left_press_inside(event, phase, hitbox)
+    } {
         return;
     }
     // SAFETY: `listener` holds `[handler_fn, first_id, second_id]`.
     let [handler, first, second] = unsafe { *listener };
+    if MESSAGE {
+        let flags = crate::plugin_api::message_decorations::on_message_click([first as u64, second as u64]);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let layout = super::surface_hooks::surface_input::POINTER
+            .get()
+            .map(|sites| &sites.event);
+        #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
+        let layout = super::surface_native_input::sites().map(|sites| &sites.event);
+        #[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
+        if flags != 0
+            && let Some(layout) = layout
+        {
+            unsafe { layout.control.apply(_window as usize, app as usize, flags) };
+        }
+        return;
+    }
     // SAFETY: `attach_left_click_ids` stores a `fn([u64; 2], *mut c_void)` in the first word.
     let handler = unsafe { transmute::<usize, fn([u64; 2], *mut c_void)>(handler) };
     handler([first as u64, second as u64], app);
@@ -817,7 +851,7 @@ impl Gpui {
         self.hover_background(row, SELECTED)
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(windows)]
     pub(crate) fn on_menu_hover(&self, mut row: Div, id: &'static str, hover: MenuAction) -> Div {
         self.menu_hover(&mut row, [hover as usize, id.as_ptr() as usize, id.len()]);
         row
@@ -1364,13 +1398,23 @@ impl Gpui {
         )
     }
 
-    /// Attach a listener for a press of any button, the web's `onMouseDown`.
-    pub fn attach_any_click(&self, div: Div, arg: &'static str, handler: fn(&'static str, *mut c_void)) -> Div {
-        self.attach_mouse_up(
+    pub fn attach_press(
+        &self,
+        div: Div,
+        arg: &'static str,
+        press: fn(&'static str, *mut c_void),
+        release: fn(*mut c_void),
+    ) -> Div {
+        let Some([down, up, ..]) = pointer_vectors() else {
+            return div;
+        };
+        let div = self.attach_listener(
             div,
-            || [handler as usize, arg.as_ptr() as usize, arg.len()],
+            down,
+            [press as usize, arg.as_ptr() as usize, arg.len()],
             &ANY_CLICK_CALLBACK,
-        )
+        );
+        self.attach_listener(div, up, [release as usize, 0, 0], &RELEASE_CALLBACK)
     }
 
     pub fn attach_left_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
@@ -1382,6 +1426,10 @@ impl Gpui {
             },
             &OWNED_LEFT_CLICK_CALLBACK,
         )
+    }
+
+    pub fn attach_message_click(&self, div: Div, ids: [u64; 2]) -> Div {
+        self.attach_mouse_up(div, || [0, ids[0] as usize, ids[1] as usize], &MESSAGE_CLICK_CALLBACK)
     }
 
     /// Attach a left-click listener that hands `handler` two ids.

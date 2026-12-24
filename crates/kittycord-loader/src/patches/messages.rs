@@ -18,15 +18,19 @@ use crate::log;
 use crate::utils::arm64;
 use crate::utils::flow::{self, Holder};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Image, Survivors, choose};
+use crate::utils::image::{Callees, Image, Slots, Survivors, choose};
 use crate::utils::intern::Interner;
 use crate::utils::ops::{Addressing, Mem, Op, Operand, Target};
 
 static POLL: AtomicUsize = AtomicUsize::new(0);
 static CREATE: AtomicUsize = AtomicUsize::new(0);
 static CHANNEL: AtomicUsize = AtomicUsize::new(0);
+static REPLY: AtomicUsize = AtomicUsize::new(0);
+static TTS: AtomicUsize = AtomicUsize::new(0);
+static STICKERS: AtomicUsize = AtomicUsize::new(0);
 static OUTBOX: AtomicUsize = AtomicUsize::new(0);
 static FLAG: AtomicUsize = AtomicUsize::new(0);
+static FLAG_NAME: AtomicUsize = AtomicUsize::new(0);
 static SEND_FAIL: AtomicU8 = AtomicU8::new(0);
 static POST_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
@@ -36,6 +40,18 @@ static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
 static CANCELLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+enum SendState {
+    Pending,
+    Running,
+    Done {
+        content: Option<String>,
+        flags: Option<u64>,
+    },
+    Cancelled,
+}
+
+static NATIVE_SENDS: Mutex<Vec<(u64, u64, SendState)>> = Mutex::new(Vec::new());
 static FLAGGED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 const MOST_ROUTES: usize = 4096;
 const MOST_ROUTE_BYTES: usize = 1 << 20;
@@ -86,7 +102,12 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         };
         (channel, std::str::from_utf8(bytes).unwrap_or_default())
     };
-    let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
+    let mut data =
+        json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
+    if defer_send(channel, nonce, content) {
+        return original(out, text, len, nonce);
+    }
+    unsafe { send_fields(future, channel, &mut data) };
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
     match verdict {
         Ok(Some(Verdict::Replace(json))) => {
@@ -121,25 +142,18 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
 
 // On AArch64, both `send::poll` and `CreateMessage::new` receive `out` (`sret`) in x8.
 #[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _eq_messages_poll_entry",
-    "_eq_messages_poll_entry:",
-    "mov x2, x8",
-    "b _eq_messages_poll_detour",
-    ".globl _eq_messages_create_entry",
-    "_eq_messages_create_entry:",
-    "mov x3, x8",
-    "b _eq_messages_create_detour",
-);
-
-#[cfg(target_arch = "aarch64")]
-unsafe extern "C-unwind" {
-    fn eq_messages_poll_entry();
-    fn eq_messages_create_entry();
+#[unsafe(naked)]
+unsafe extern "C-unwind" fn eq_messages_poll_entry() {
+    core::arch::naked_asm!("mov x2, x8", "b {}", sym eq_messages_poll_detour);
 }
 
 #[cfg(target_arch = "aarch64")]
-#[unsafe(no_mangle)]
+#[unsafe(naked)]
+unsafe extern "C-unwind" fn eq_messages_create_entry() {
+    core::arch::naked_asm!("mov x3, x8", "b {}", sym eq_messages_create_detour);
+}
+
+#[cfg(target_arch = "aarch64")]
 extern "C-unwind" fn eq_messages_poll_detour(future: usize, cx: usize, out: *mut u8) -> arm64::Pair {
     let tramp = POLL.load(Ordering::Acquire);
     let _restore = Restore(&FUTURE, FUTURE.replace(future));
@@ -148,7 +162,6 @@ extern "C-unwind" fn eq_messages_poll_detour(future: usize, cx: usize, out: *mut
 }
 
 #[cfg(target_arch = "aarch64")]
-#[unsafe(no_mangle)]
 extern "C-unwind" fn eq_messages_create_detour(text: *const u8, len: usize, nonce: u64, out: *mut u8) -> arm64::Pair {
     let tramp = CREATE.load(Ordering::Acquire);
     let call = |text: *const u8, len: usize| {
@@ -169,7 +182,12 @@ extern "C-unwind" fn eq_messages_create_detour(text: *const u8, len: usize, nonc
         };
         (channel, std::str::from_utf8(bytes).unwrap_or_default())
     };
-    let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
+    let mut data =
+        json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
+    if defer_send(channel, nonce, content) {
+        return call(text, len);
+    }
+    unsafe { send_fields(future, channel, &mut data) };
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
     match verdict {
         Ok(Some(Verdict::Replace(json))) => {
@@ -200,6 +218,143 @@ extern "C-unwind" fn eq_messages_create_detour(text: *const u8, len: usize, nonc
     }
 }
 
+fn defer_send(channel: u64, nonce: u64, content: &str) -> bool {
+    if LAYOUT.get().is_none() || !gateway::has_before("equicord:send") {
+        return false;
+    }
+    let command = content
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|text| text.split_whitespace().next())
+        .is_some_and(crate::plugin_api::commands::has_command);
+    let Ok(mut recent) = NATIVE_SENDS.lock() else {
+        return false;
+    };
+    if recent.iter().any(|&(c, n, _)| (c, n) == (channel, nonce)) {
+        return true;
+    }
+    if recent.len() == 256 {
+        recent.remove(0);
+    }
+    let state = if command {
+        SendState::Done {
+            content: None,
+            flags: None,
+        }
+    } else {
+        SendState::Pending
+    };
+    recent.push((channel, nonce, state));
+    !command
+}
+
+impl SendState {
+    fn apply(&self, payload: &mut Value) -> ControlFlow<(), bool> {
+        let Self::Done { content, flags } = self else {
+            return ControlFlow::Break(());
+        };
+        if let Some(text) = content {
+            payload["content"] = json!(text);
+        }
+        if let Some(bits) = flags {
+            payload["flags"] = json!(bits);
+        }
+        ControlFlow::Continue(content.is_some() || flags.is_some())
+    }
+}
+
+fn before_post(
+    channel: u64,
+    nonce: Option<u64>,
+    payload: &mut Value,
+    dispatch: impl FnOnce(Value) -> Option<Verdict>,
+) -> ControlFlow<(), bool> {
+    let has_files = payload["attachments"].as_array().is_some_and(|files| !files.is_empty());
+    if let Some(nonce) = nonce {
+        let Ok(mut recent) = NATIVE_SENDS.lock() else {
+            return ControlFlow::Continue(false);
+        };
+        if let Some((_, _, state)) = recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce)) {
+            if !matches!(state, SendState::Pending) {
+                return state.apply(payload);
+            }
+            *state = SendState::Running;
+        } else if has_files {
+            if recent.len() == 256 {
+                recent.remove(0);
+            }
+            recent.push((channel, nonce, SendState::Running));
+        } else {
+            return ControlFlow::Continue(false);
+        }
+    } else if !has_files {
+        return ControlFlow::Continue(false);
+    }
+    let content = payload["content"].as_str().unwrap_or_default();
+    let flags = payload["flags"].as_u64().unwrap_or_default();
+    let data = json!({
+        "channelId": channel.to_string(),
+        "nonce": nonce.map(|n| n.to_string()).unwrap_or_else(|| payload["nonce"].as_str().unwrap_or_default().to_owned()),
+        "content": content, "flags": flags, "tts": payload["tts"].as_bool().unwrap_or_default(),
+        "stickerIds": payload["sticker_ids"], "messageReference": payload["message_reference"],
+        "uploads": payload["attachments"],
+        "validNonShortcutEmojis": payload["validNonShortcutEmojis"], "invalidEmojis": payload["invalidEmojis"],
+    });
+    let decision = match dispatch(data) {
+        Some(Verdict::Drop) => SendState::Cancelled,
+        Some(Verdict::Replace(next)) => {
+            let next = serde_json::from_str::<Value>(&next).unwrap_or_default();
+            SendState::Done {
+                content: next["content"]
+                    .as_str()
+                    .filter(|&text| text != content)
+                    .map(str::to_owned),
+                flags: next["flags"].as_u64().filter(|&bits| bits != flags),
+            }
+        }
+        _ => SendState::Done {
+            content: None,
+            flags: None,
+        },
+    };
+    let result = decision.apply(payload);
+    if let Some(nonce) = nonce
+        && let Ok(mut recent) = NATIVE_SENDS.lock()
+        && let Some((_, _, state)) = recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce))
+    {
+        *state = decision;
+    }
+    result
+}
+
+unsafe fn send_fields(future: usize, channel: u64, data: &mut Value) {
+    let read = |at: usize| unsafe { ((future + at) as *const u64).read_unaligned() };
+    let (reply, tts, stickers) = (
+        REPLY.load(Ordering::Acquire),
+        TTS.load(Ordering::Relaxed),
+        STICKERS.load(Ordering::Relaxed),
+    );
+    if reply == 0 {
+        return;
+    }
+    data["tts"] = (unsafe { *((future + tts) as *const u8) } == 1).into();
+    let (pointer, count) = (read(stickers) as *const u64, read(stickers + 8) as usize);
+    let ids = if count == 0
+        || count > 16
+        || pointer.is_null()
+        || !pointer.is_aligned()
+        || read(stickers - 8) < count as u64
+    {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(pointer, count) }
+    };
+    data["stickerIds"] = ids.iter().map(|id| id.to_string()).collect();
+    if unsafe { ((future + reply - 8) as *const u32).read_unaligned() } == 1 {
+        data["messageReference"] = json!({ "channel_id": channel.to_string(), "message_id": read(reply).to_string() });
+    }
+}
+
 extern "C-unwind" fn post(future: usize, cx: usize) -> usize {
     let original: Lookup = unsafe { std::mem::transmute(OUTBOX.load(Ordering::Acquire)) };
     let _restore = Restore(&POST, POST.replace(future));
@@ -209,9 +364,26 @@ extern "C-unwind" fn post(future: usize, cx: usize) -> usize {
 // Answering "send_fail_100" makes the outbox fail the POST with Phoenix's own error.
 extern "C-unwind" fn flag(client: usize, index: usize) -> usize {
     let original: Lookup = unsafe { std::mem::transmute(FLAG.load(Ordering::Acquire)) };
+    if index as u8 == SEND_FAIL.load(Ordering::Relaxed) && cancelled_post() {
+        return 1;
+    }
+    original(client, index)
+}
+
+extern "C-unwind" fn named_flag(map: usize, key: usize, len: usize) -> usize {
+    static ENABLED: u8 = 1;
+    if key == FLAG_NAME.load(Ordering::Relaxed) && len == b"send_fail_100".len() && cancelled_post() {
+        return &raw const ENABLED as usize;
+    }
+    let original: extern "C-unwind" fn(usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(FLAG.load(Ordering::Acquire)) };
+    original(map, key, len)
+}
+
+fn cancelled_post() -> bool {
     let future = POST.get();
-    if future == 0 || index as u8 != SEND_FAIL.load(Ordering::Relaxed) {
-        return original(client, index);
+    if future == 0 {
+        return false;
     }
     // SAFETY: the outbox future outlives its poll.
     let target = unsafe {
@@ -220,18 +392,19 @@ extern "C-unwind" fn flag(client: usize, index: usize) -> usize {
     };
     if CANCELLED.lock().is_ok_and(|cancelled| cancelled.contains(&target)) {
         log("messages: blocked a cancelled send");
-        return 1;
+        return true;
     }
-    original(client, index)
+    false
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "C" {
     fn eq_send_bytes();
 }
 
 // send_bytes returns a fat pointer in rax:rdx and takes stack arguments, so the
 // detour is a shim: it returns the cancelled future or tail jumps to the original.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(windows, target_arch = "x86_64"))]
 core::arch::global_asm!(
     ".globl eq_send_bytes",
     ".p2align 4",
@@ -266,35 +439,61 @@ core::arch::global_asm!(
     original = sym SEND_BYTES,
 );
 
-// On AArch64, send_bytes takes 6 args in x0..x5 and returns a fat pointer in x0:x1.
 #[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _eq_send_bytes",
-    ".p2align 2",
-    "_eq_send_bytes:",
-    "    stp x29, x30, [sp, #-80]!",
-    "    mov x29, sp",
-    "    stp x0, x1, [sp, #16]",
-    "    stp x2, x3, [sp, #32]",
-    "    stp x4, x5, [sp, #48]",
-    "    add x6, sp, #64",
-    "    add x7, sp, #32",
-    "    bl {edit}",
-    "    cbnz w0, 2f",
-    "    ldp x0, x1, [sp, #16]",
-    "    ldp x2, x3, [sp, #32]",
-    "    ldp x4, x5, [sp, #48]",
-    "    ldp x29, x30, [sp], #80",
-    "    adrp x16, {original}@PAGE",
-    "    ldr x16, [x16, {original}@PAGEOFF]",
-    "    br x16",
-    "2:",
-    "    ldp x0, x1, [sp, #64]",
-    "    ldp x29, x30, [sp], #80",
-    "    ret",
-    edit = sym edit,
-    original = sym SEND_BYTES,
-);
+use arm64::Pair;
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+use rest::Pair;
+
+#[cfg(any(target_arch = "aarch64", target_os = "macos"))]
+unsafe extern "C-unwind" fn eq_send_bytes(
+    client: usize,
+    method: *const u8,
+    route: *const u8,
+    len: usize,
+    body: *const u64,
+    options: *mut u64,
+) -> Pair {
+    let mut path = [route as usize, len];
+    let mut refused = [0; 2];
+    if edit(client, method, route, len, body, options, &mut refused, &mut path) {
+        return Pair(refused[0], refused[1]);
+    }
+    let send: extern "C-unwind" fn(usize, *const u8, usize, usize, *const u64, *mut u64) -> Pair =
+        unsafe { std::mem::transmute(SEND_BYTES.load(Ordering::Acquire)) };
+    send(client, method, path[0], path[1], body, options)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C-unwind" fn eq_send_bytes(
+    out: *mut [usize; 3],
+    client: usize,
+    method: *const u8,
+    route: *const u8,
+    len: usize,
+    body: *const u64,
+    options: *mut u64,
+) -> *mut [usize; 3] {
+    let mut path = [route as usize, len];
+    let mut refused = [0; 2];
+    let cancel = edit(client, method, route, len, body, options, &mut refused, &mut path);
+    let send: extern "C-unwind" fn(
+        *mut [usize; 3],
+        usize,
+        *const u8,
+        usize,
+        usize,
+        *const u64,
+        *mut u64,
+    ) -> *mut [usize; 3] = unsafe { std::mem::transmute(SEND_BYTES.load(Ordering::Acquire)) };
+    send(out, client, method, path[0], path[1], body, options);
+    if cancel {
+        unsafe {
+            rest::drop_future(&mut Some([(*out)[0], (*out)[1]]));
+            [(*out)[0], (*out)[1]] = refused;
+        }
+    }
+    out
+}
 
 #[repr(C)]
 struct RefusedPoll([u64; 4]);
@@ -365,13 +564,14 @@ extern "C" fn edit(
         let typed = |at: usize| *options.add(at / 8) != u64::MAX;
         let custom_body = typed(layout.content_type) || layout.parts_content_type.is_some_and(typed);
 
+        let has_send_hook = sending && gateway::has_before("equicord:send");
         if !has_rest_hook {
             if body.is_null() || (!sending && method_code != PATCH) || custom_body {
                 return false;
             }
             let has_flagged = FLAGGED.lock().is_ok_and(|flagged| !flagged.is_empty());
             let has_cancelled = CANCELLED.lock().is_ok_and(|cancelled| !cancelled.is_empty());
-            if sending && !has_flagged && !has_cancelled {
+            if sending && !has_send_hook && !has_flagged && !has_cancelled {
                 return false;
             }
         }
@@ -420,18 +620,23 @@ extern "C" fn edit(
         // Refuse any POST /channels/<id>/messages cancelled by onBeforeMessageSend / commands
         // and apply any flags queued by onBeforeMessageSend.
         if let (Some((ch_str, None)), Some(ref mut payload)) = (valid_message_route, json.as_mut()) {
-            let nonce = payload["nonce"].as_str().and_then(|nonce| nonce.parse::<u64>().ok());
+            let nonce = payload["nonce"]
+                .as_u64()
+                .or_else(|| payload["nonce"].as_str()?.parse().ok());
             let ch_u64 = ch_str.parse::<u64>().ok();
-            let is_cancelled = CANCELLED.lock().ok().is_some_and(|mut cancelled| {
-                if let Some(at) = cancelled
-                    .iter()
-                    .position(|&(c, n)| Some(n) == nonce && (ch_u64.is_none() || Some(c) == ch_u64))
-                {
-                    cancelled.remove(at);
-                    true
-                } else {
-                    false
+            if has_send_hook && let Some(channel) = ch_u64 {
+                match before_post(channel, nonce, payload, |data| gateway::local("equicord:send", data.to_string())) {
+                    ControlFlow::Break(()) => {
+                        out.write([&REFUSED as *const FutureVtable as usize; 2]);
+                        return true;
+                    }
+                    ControlFlow::Continue(changed) => dirty |= changed,
                 }
+            }
+            let is_cancelled = CANCELLED.lock().is_ok_and(|cancelled| {
+                cancelled
+                    .iter()
+                    .any(|&(c, n)| Some(n) == nonce && (ch_u64.is_none() || Some(c) == ch_u64))
             });
             if is_cancelled {
                 log("messages: refused cancelled send at HTTP layer");
@@ -484,7 +689,8 @@ extern "C" fn edit(
         if let (Some((channel, Some(message))), Some(ref mut payload)) = (valid_message_route, json.as_mut())
             && let Some(content) = payload["content"].as_str().map(str::to_owned)
         {
-            let data = json!({ "channelId": channel, "messageId": message, "content": content });
+            let data = json!({ "channelId": channel, "messageId": message, "content": content,
+                "validNonShortcutEmojis": payload["validNonShortcutEmojis"], "invalidEmojis": payload["invalidEmojis"] });
             match gateway::local("equicord:edit", data.to_string()) {
                 Some(Verdict::Drop) => {
                     log("messages: a plugin cancelled an edit");
@@ -506,8 +712,7 @@ extern "C" fn edit(
             && !custom_body
             && let Some(payload) = json
         {
-            // Phoenix's static Bytes vtable needs data that lives forever.
-            let body: &'static [u8] = Vec::leak(payload.to_string().into_bytes());
+            let body = payload.to_string().into_bytes();
             let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
             rest::put_body(options, layout, JSON_TYPE, body, static_bytes);
         }
@@ -519,7 +724,7 @@ extern "C" fn edit(
 // Of the poll's callees only CreateMessage::new loads "unknown", its default mobile_network_type.
 fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
     let mut found: Vec<usize> = image
-        .calls_in(start, end)
+        .branches(start, end, Callees::DIRECT_AND_SLOT_CALLS)
         .into_iter()
         .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
         .filter(|&(from, to)| {
@@ -574,6 +779,79 @@ fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, 
     .ok_or_else(|| "messages: channel id offset missing".to_owned())
 }
 
+fn field_offsets(image: &Image, (start, end): (usize, usize), channel: usize) -> Result<(usize, usize, usize), String> {
+    let mut found = (None, None, None);
+    let mut message = 0;
+    let mut last_byte = None;
+    let mut loaded = Vec::new();
+    let mut dropped = Vec::new();
+    let mut lengths = Vec::new();
+    let field = |value: flow::Value, size| match value {
+        flow::Value::Loaded {
+            from: Holder::Argument(0),
+            offset: at @ 0..,
+            size: read,
+        } if read == size => Some(at as usize),
+        _ => None,
+    };
+    flow::walk_with_output::<()>(image, start, end, |insn, state| {
+        if let Op::Load { mem, size: 1, .. } = insn.op {
+            last_byte = field(state.load(mem, 0, 1), 1).or(last_byte);
+        }
+        if let Some(test) = state.test(insn) {
+            last_byte = field(test.lhs, 1).or(last_byte);
+            lengths.extend(field(test.lhs, 8));
+        }
+        let Op::Call(_) = insn.op else {
+            return ControlFlow::Continue(());
+        };
+        let on_channel = field(state.argument(1), 8) == Some(channel);
+        if on_channel && found.1.is_none() {
+            found.1 = last_byte;
+        }
+        if on_channel
+            && found.0.is_none()
+            && let flow::Value::Offset {
+                from: Holder::Argument(0),
+                offset: at @ 0..,
+            } = state.argument(0)
+        {
+            message = at as usize;
+            found.0 = (2..6)
+                .filter_map(|n| field(state.argument(n), 8))
+                .find(|&at| at != channel);
+        }
+        loaded.extend((0..6).filter_map(|n| field(state.argument(n), 8)));
+        if let flow::Value::Offset {
+            from: Holder::Argument(0),
+            offset: at @ 0..,
+        } = state.argument(0)
+        {
+            dropped.push(at as usize);
+        }
+        ControlFlow::Continue(())
+    });
+    let mut stickers: Vec<usize> = loaded
+        .into_iter()
+        .filter(|&at| at != channel && at < message && at.checked_sub(8).is_some_and(|start| dropped.contains(&start)))
+        .collect();
+    stickers.sort_unstable();
+    stickers.dedup();
+    if stickers.len() > 1 {
+        stickers.retain(|at| lengths.contains(&(at + 8)));
+    }
+    found.2 = match stickers[..] {
+        [at] => Some(at),
+        _ => None,
+    };
+    match found {
+        (Some(reply), Some(tts), Some(stickers)) if reply >= 8 && stickers >= 8 => Ok((reply, tts, stickers)),
+        _ => Err(format!(
+            "messages: send fields missing (reply, tts, stickers: {found:x?})"
+        )),
+    }
+}
+
 fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
     image
         .choose_in_file(&[b"messages.rs"], 79, Survivors::One, |bounds| {
@@ -582,14 +860,33 @@ fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
         .named("messages: send poll")
 }
 
+#[derive(Debug, PartialEq)]
+enum FlagKey {
+    Index(u8),
+    Name(usize),
+}
+
 // The fault flag lookups load a name table with "send_fail_100" at some index, the nearest table start
 // below the name's slot that code loads. The POST poll is the caller that passes that index as
 // `mov rcx, [fut+client]; mov dl, index`. It later passes the client, channel id and nonce in rcx,
 // rdx and r8, loaded from the future in that order.
-fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
+fn outbox(image: &Image) -> Result<(usize, usize, FlagKey, usize, usize), String> {
     let names = image.find(b"send_fail_100");
     if names.is_empty() {
         return Err("messages: send_fail_100 not found".to_owned());
+    }
+    let mut direct: Vec<_> = names
+        .iter()
+        .flat_map(|&name| image.lea_refs(name))
+        .filter_map(|site| image.function_bounds(site))
+        .collect();
+    direct.sort_unstable();
+    direct.dedup();
+    if !direct.is_empty()
+        && let Ok(found) = choose(direct, Survivors::One, |bounds| post_poll(image, bounds, &names))
+            .named("messages: named outbox poll")
+    {
+        return Ok(found);
     }
     let mut lookups: Vec<usize> = names
         .iter()
@@ -607,7 +904,7 @@ fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
     lookups.dedup();
     let mut callers: Vec<(usize, usize)> = lookups
         .into_iter()
-        .flat_map(|lookup| image.call_refs(lookup))
+        .flat_map(|lookup| image.callers(lookup))
         .filter_map(|site| image.function_bounds(site))
         .collect();
     callers.sort_unstable();
@@ -619,11 +916,47 @@ fn post_poll(
     image: &Image,
     (start, end): (usize, usize),
     names: &[usize],
-) -> Result<(usize, usize, u8, usize, usize), String> {
+) -> Result<(usize, usize, FlagKey, usize, usize), String> {
+    let mut source = None;
+    let mut named = None;
     let (lookup, index, future, client) = flow::walk(image, start, end, |insn, state| {
-        let Op::Call(Target::Direct(lookup)) = insn.op else {
-            return ControlFlow::Continue(());
+        if let Some((lookup, key, client)) = named
+            && let Op::Load { mem, size: 1, .. } = insn.op
+            && state.load(mem, 0, 1)
+                == (flow::Value::Loaded {
+                    from: Holder::Returned(Some(lookup)),
+                    offset: 0,
+                    size: 1,
+                })
+        {
+            return ControlFlow::Break((lookup, FlagKey::Name(key), Holder::Argument(0), client));
+        }
+        let lookup = match insn.op {
+            Op::Call(Target::Direct(at)) => at,
+            Op::Call(Target::Slot(slot)) => {
+                let Some(at) = image.slot(slot, Slots::InCode) else {
+                    return ControlFlow::Continue(());
+                };
+                at
+            }
+            _ => return ControlFlow::Continue(()),
         };
+        named = None;
+        if let (flow::Value::Address(key), flow::Value::Constant(13)) = (state.argument(1), state.argument(2))
+            && names.contains(&key)
+            && let Some((at, client)) = source
+            && insn.at.saturating_sub(at) < 128
+        {
+            named = Some((lookup, key, client));
+        }
+        if let flow::Value::Loaded {
+            from: Holder::Argument(0),
+            offset: client @ 0..,
+            size: 8,
+        } = state.argument(if image.arm64 { 1 } else { 2 })
+        {
+            source = Some((insn.at, client));
+        }
         let (
             flow::Value::Constant(index @ 0..=0xff),
             flow::Value::Loaded {
@@ -644,19 +977,15 @@ fn post_poll(
                 })
         });
         if names_it {
-            return ControlFlow::Break((lookup, index as u8, from, client));
+            return ControlFlow::Break((lookup, FlagKey::Index(index as u8), from, client));
         }
         ControlFlow::Continue(())
     })
     .ok_or("messages: send_fail_100 lookup not found")?;
     let (channel, nonce) = flow::walk(image, start, end, |insn, state| {
         if let Op::Call(_) = insn.op
-            && state.argument(0)
-                == (flow::Value::Loaded {
-                    from: future,
-                    offset: client,
-                    size: 8,
-                })
+            && let flow::Value::Loaded { from, offset, size: 8 } = state.argument(0)
+            && offset == client
             && let (
                 flow::Value::Loaded {
                     from: channel_from,
@@ -669,8 +998,10 @@ fn post_poll(
                     size: 8,
                 },
             ) = (state.argument(1), state.argument(2))
-            && channel_from == future
-            && nonce_from == future
+            && channel_from == from
+            && nonce_from == from
+            && (from == future
+                || (image.arm64 && matches!(index, FlagKey::Name(_)) && channel == client + 8 && nonce == channel + 8))
         {
             return ControlFlow::Break((channel as usize, nonce as usize));
         }
@@ -705,8 +1036,7 @@ extern "C-unwind" fn local_delete_detour(client: usize, channel_id: u64, message
 // Zero hex byte patterns: anchors on the `/channels/.../messages/` route string, finds the
 // enclosing op function that passes a pointer to `DELETE_METHOD` (4) as argument 1, and resolves its
 // repeated local-delete callee.
-#[cfg(any(target_arch = "aarch64", test))]
-pub(crate) fn locate_local_delete(image: &Image, _send_bytes: usize) -> Result<usize, String> {
+pub(crate) fn locate_local_delete(image: &Image) -> Result<usize, String> {
     let mut route_addrs = Vec::new();
     for at in image.find(b"/messages/") {
         // Check if `/channels/` immediately precedes `/messages/` (e.g. `\x0a/channels/\x0a/messages/`).
@@ -764,7 +1094,7 @@ pub(crate) fn locate_local_delete(image: &Image, _send_bytes: usize) -> Result<u
     // Older builds call it twice from one op, 978c6be8 once from each of several delete ops.
     let mut counts = std::collections::HashMap::<usize, usize>::new();
     for (from, to) in delete_polls {
-        for (_, target) in image.calls_in(from, to) {
+        for (_, target) in image.branches(from, to, Callees::DIRECT_AND_SLOT_CALLS) {
             *counts.entry(target).or_insert(0) += 1;
         }
     }
@@ -787,7 +1117,10 @@ pub(crate) fn locate_local_delete(image: &Image, _send_bytes: usize) -> Result<u
             }
             ControlFlow::Continue(())
         });
-        if stored.contains(&0xb) && stored.contains(&9) && image.calls_in(cs, ce).len() >= 4 {
+        if stored.contains(&0xb)
+            && stored.contains(&9)
+            && image.branches(cs, ce, Callees::DIRECT_AND_SLOT_CALLS).len() >= 4
+        {
             candidates.push(callee);
         }
     }
@@ -805,7 +1138,11 @@ pub(crate) fn locate_local_delete(image: &Image, _send_bytes: usize) -> Result<u
         })
         .collect();
     match plain[..] {
-        [target] => Ok(target),
+        [target] => {
+            crate::utils::arguments::forwards(image, target, 3)
+                .map_err(|error| error.describe("delete_message_locally"))?;
+            Ok(target)
+        }
         _ => Err(format!(
             "messages: delete_message_locally not unique ({} matches)",
             candidates.len()
@@ -818,18 +1155,21 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return err,
     };
-    let (post_at, flag_at, send_fail, post_channel, post_nonce) = match outbox(image) {
-        Ok(found) => found,
-        Err(err) => return err,
-    };
     let native = match rest::resolved(image) {
         Ok(native) => native,
         Err(err) => return format!("messages: {err}"),
     };
     CHANNEL.store(channel, Ordering::Relaxed);
-    SEND_FAIL.store(send_fail, Ordering::Relaxed);
-    POST_CHANNEL.store(post_channel, Ordering::Relaxed);
-    POST_NONCE.store(post_nonce, Ordering::Relaxed);
+    if let Some(bounds) = image.function_bounds(poll_at) {
+        match field_offsets(image, bounds, channel) {
+            Ok((reply, tts, stickers)) => {
+                TTS.store(tts, Ordering::Relaxed);
+                STICKERS.store(stickers, Ordering::Relaxed);
+                REPLY.store(reply, Ordering::Release);
+            }
+            Err(error) => log(&error),
+        }
+    }
     BODY.store(native.body, Ordering::Relaxed);
     let _ = STATIC_BYTES.set(native.static_bytes);
     #[cfg(not(target_arch = "aarch64"))]
@@ -839,21 +1179,34 @@ pub fn install(image: &Image) -> String {
         eq_messages_create_entry as *const () as usize,
         eq_messages_poll_entry as *const () as usize,
     );
-    let mut hooks = vec![
-        (create_at, create_entry, &CREATE),
-        (poll_at, poll_entry, &POLL),
-        (flag_at, flag as *const () as usize, &FLAG),
-        (post_at, post as *const () as usize, &OUTBOX),
-    ];
+    let mut hooks = vec![(create_at, create_entry, &CREATE), (poll_at, poll_entry, &POLL)];
     let edits = native.layout();
+    let cancellation = match outbox(image) {
+        Ok((post_at, flag_at, send_fail, post_channel, post_nonce)) => {
+            let detour = match send_fail {
+                FlagKey::Index(index) => {
+                    SEND_FAIL.store(index, Ordering::Relaxed);
+                    flag as *const () as usize
+                }
+                FlagKey::Name(name) => {
+                    FLAG_NAME.store(name, Ordering::Relaxed);
+                    named_flag as *const () as usize
+                }
+            };
+            POST_CHANNEL.store(post_channel, Ordering::Relaxed);
+            POST_NONCE.store(post_nonce, Ordering::Relaxed);
+            hooks.push((flag_at, detour, &FLAG));
+            hooks.push((post_at, post as *const () as usize, &OUTBOX));
+            format!("outbox at {post_at:#x} and {flag_at:#x}")
+        }
+        Err(err) if edits.is_ok() => format!("only JSON sends can be cancelled at HTTP level ({err})"),
+        Err(err) => return err,
+    };
     if let Ok(layout) = edits {
         let _ = LAYOUT.set(layout);
         hooks.push((native.send_bytes, eq_send_bytes as *const () as usize, &SEND_BYTES));
     }
-    #[cfg(target_arch = "aarch64")]
-    let local_delete = locate_local_delete(image, native.send_bytes).ok();
-    #[cfg(not(target_arch = "aarch64"))]
-    let local_delete: Option<usize> = None;
+    let local_delete = locate_local_delete(image).ok();
     if let Some(addr) = local_delete {
         hooks.push((addr, local_delete_detour as *const () as usize, &LOCAL_DELETE));
     }
@@ -866,11 +1219,11 @@ pub fn install(image: &Image) -> String {
         .unwrap_or_default();
     match edits {
         Ok(_) => format!(
-            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}{del_suffix}",
+            "messages: hooked at {poll_at:#x}, {create_at:#x} and {:#x}{del_suffix}, {cancellation}",
             native.send_bytes
         ),
         Err(err) => format!(
-            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x} and {flag_at:#x}{del_suffix}, edits not seen: {err}"
+            "messages: hooked at {poll_at:#x}, {create_at:#x}{del_suffix}, {cancellation}, edits not seen: {err}"
         ),
     }
 }
@@ -883,22 +1236,73 @@ mod tests {
     use crate::utils::pins::{Index, Offset, Pins};
 
     #[test]
+    fn upload_events_follow_the_message_nonce_and_actual_attachments() {
+        use super::{NATIVE_SENDS, SendState, Verdict, before_post};
+        use serde_json::json;
+        let channel = 88888777666555444;
+        let files = json!([{"id":"0","filename":"one.png"},{"id":"1","filename":"two.png"}]);
+        NATIVE_SENDS.lock().unwrap().push((channel, 28, SendState::Pending));
+        let mut plain = json!({"content":"hello"});
+        assert!(before_post(channel + 1, Some(28), &mut plain, |_| panic!()).is_continue());
+        let original = json!({"attachments":files,"content":"hello","flags":4,"invalidEmojis":[{"id":"1"}]});
+        let mut message = original.clone();
+        assert!(
+            before_post(channel, Some(28), &mut message, |mut data| {
+                assert_eq!(data["uploads"], files);
+                assert_eq!(data["invalidEmojis"], json!([{"id":"1"}]));
+                data["content"] = json!("changed");
+                data["flags"] = json!(4100);
+                Some(Verdict::Replace(data.to_string()))
+            })
+            .is_continue()
+        );
+        assert_eq!(message["content"], "changed");
+        assert_eq!(message["flags"], 4100);
+        let mut retry = original;
+        assert!(before_post(channel, Some(28), &mut retry, |_| panic!()).is_continue());
+        assert_eq!(retry, message);
+        assert!(before_post(channel, Some(29), &mut message, |_| Some(Verdict::Drop)).is_break());
+        assert!(before_post(channel, Some(29), &mut message, |_| panic!()).is_break());
+        assert!(
+            before_post(channel, None, &mut message, |data| {
+                assert_eq!(data["uploads"], files);
+                Some(Verdict::Drop)
+            })
+            .is_break()
+        );
+        NATIVE_SENDS.lock().unwrap().push((channel, 30, SendState::Pending));
+        assert!(
+            before_post(channel, Some(30), &mut plain, |data| {
+                assert_eq!(data["content"], "hello");
+                Some(Verdict::Drop)
+            })
+            .is_break()
+        );
+        NATIVE_SENDS.lock().unwrap().retain(|&(c, _, _)| c != channel);
+    }
+
+    #[test]
     fn locates_the_send_hooks() {
-        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_MACHO"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_MACHO", "KITTYCORD_TEST_ELF"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
             let (poll, create, channel) = super::locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let (reply, tts, stickers) =
+                super::field_offsets(&image, image.function_bounds(poll).unwrap(), channel).unwrap();
             let mut pins = Pins::open(&image, "messages.send");
             pins.address("poll", poll);
             pins.address("create_message", create);
             pins.pin("channel_offset", Offset(channel));
+            pins.pin("reply_offset", Offset(reply));
+            pins.pin("tts_offset", Offset(tts));
+            pins.pin("stickers_offset", Offset(stickers));
         }
     }
 
     #[test]
     fn locates_the_cancel_hooks() {
-        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_MACHO"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_MACHO", "KITTYCORD_TEST_ELF"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
@@ -908,7 +1312,10 @@ mod tests {
             let mut pins = Pins::open(&image, "messages.outbox");
             pins.address("post", post);
             pins.address("flag_lookup", flag);
-            pins.pin("index", Index(usize::from(index)));
+            match index {
+                super::FlagKey::Index(index) => pins.pin("index", Index(usize::from(index))),
+                super::FlagKey::Name(key) => pins.address("flag_name", key),
+            }
             pins.pin("channel_offset", Offset(channel));
             pins.pin("nonce_offset", Offset(nonce));
         }
@@ -944,6 +1351,24 @@ mod tests {
         let code: Vec<_> = Decoder::with_ip(64, bytes, from as u64, DecoderOptions::NONE)
             .into_iter()
             .collect();
+        let index = match index {
+            super::FlagKey::Index(index) => index,
+            super::FlagKey::Name(key) => {
+                let [site] = &code
+                    .iter()
+                    .filter(|ins| ins.is_ip_rel_memory_operand() && ins.ip_rel_memory_address() as usize == key)
+                    .collect::<Vec<_>>()[..]
+                else {
+                    panic!("expected one flag name");
+                };
+                let end = site.next_ip() as usize - memory.as_ptr() as usize;
+                let bytes =
+                    unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast::<u8>(), memory.len() * 8) };
+                bytes[end - 4] ^= 1;
+                assert!(super::outbox(&image).is_err());
+                return;
+            }
+        };
         let sites: Vec<usize> = code
             .windows(2)
             .filter(|ins| {
@@ -992,16 +1417,17 @@ mod tests {
     }
 
     #[test]
-    fn locates_local_delete_hook_macho() {
-        let Some((_memory, image)) = load("KITTYCORD_TEST_MACHO") else {
-            return;
-        };
-        let native = crate::api::rest::resolved(&image).expect("rest resolved");
-        let addr = super::locate_local_delete(&image, native.send_bytes).expect("locate_local_delete");
-        assert!(addr > image.base);
-        let (from, to) = image.function_bounds(addr).expect("local_delete bounds");
-        assert_eq!(from, addr);
-        assert!(to - from >= 0x80 && to - from <= 0x240);
-        Pins::open(&image, "messages.local_delete").address("delete_message_locally", addr);
+    fn locates_local_delete_hook() {
+        for fixture in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(fixture) else {
+                continue;
+            };
+            let addr = super::locate_local_delete(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
+            assert!(addr > image.base);
+            let (from, to) = image.function_bounds(addr).expect("local_delete bounds");
+            assert_eq!(from, addr);
+            assert!(to - from >= 0x80 && to - from <= 0x240);
+            Pins::open(&image, "messages.local_delete").address("delete_message_locally", addr);
+        }
     }
 }

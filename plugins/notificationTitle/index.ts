@@ -1,5 +1,5 @@
 import { showNotification } from "@api/Notifications";
-import { ChannelStore, GuildStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
@@ -7,7 +7,6 @@ const CHANNEL_DM = 1;
 const CHANNEL_GROUP_DM = 3;
 const THREAD_TYPES = new Set([10, 11, 12]);
 const MESSAGE_TYPE_REPLY = 19;
-const SUPPRESS_NOTIFICATIONS_FLAG = 4096;
 
 function getDisplayName(
     guildId: string | undefined,
@@ -124,33 +123,6 @@ function formatBody(message: Record<string, any>): string {
     return "";
 }
 
-function hasMentionedRole(guildId: string | undefined, mentionRoles: unknown, meId: string): boolean {
-    if (!guildId || !Array.isArray(mentionRoles) || mentionRoles.length === 0) return false;
-    const guild = GuildStore.getGuild(guildId);
-    if (!Array.isArray(guild?.members)) return false;
-    const selfMember = guild.members.find((m: any) => (m?.user?.id ?? m?.user_id) === meId);
-    if (!Array.isArray(selfMember?.roles) || selfMember.roles.length === 0) return false;
-    const myRoles = new Set(selfMember.roles.map(String));
-    return mentionRoles.some(r => myRoles.has(String(r)));
-}
-
-function shouldNotify(channel: Record<string, any> | undefined, message: Record<string, any>, meId: string): boolean {
-    if (!message?.author?.id || message.author.id === meId) return false;
-    if (((message.flags ?? 0) & SUPPRESS_NOTIFICATIONS_FLAG) !== 0) return false;
-    if (RelationshipStore.getRelationship(message.author.id)?.type === 2) return false;
-    if (PresenceStore.getStatus()?.status === "dnd") return false;
-
-    const guildId = typeof channel?.guild_id === "string"
-        ? channel.guild_id
-        : (typeof message.guild_id === "string" ? message.guild_id : undefined);
-
-    if (channel?.type === CHANNEL_DM || channel?.type === CHANNEL_GROUP_DM || (!channel && !guildId)) return true;
-    if (message.mention_everyone === true) return true;
-    if (Array.isArray(message.mentions) && message.mentions.some((m: any) => m?.id === meId)) return true;
-    if (hasMentionedRole(guildId, message.mention_roles, meId)) return true;
-    return false;
-}
-
 definePlugin({
     name: "NotificationTitle",
     description: "Makes desktop notifications more informative",
@@ -158,11 +130,10 @@ definePlugin({
     authors: [Devs.Kyuuhachi],
 
     gateway: {
-        MESSAGE_CREATE(message: Record<string, any>) {
-            const meId = UserStore.getCurrentUser()?.id;
-            if (typeof meId !== "string" || !meId) return;
-            const channel = typeof message?.channel_id === "string" ? ChannelStore.getChannel(message.channel_id) : undefined;
-            if (!shouldNotify(channel, message, meId)) return;
+        "equicord:notification"({ channelId, messageId }: Equicord.MessageNotification) {
+            const message = MessageStore.getMessage(channelId, messageId);
+            if (!message?.author) return;
+            const channel = ChannelStore.getChannel(channelId);
 
             const title = makeTitle(channel, message);
             const body = formatBody(message);
@@ -171,7 +142,7 @@ definePlugin({
                 ? `https://cdn.discordapp.com/avatars/${author.id}/${author.avatar}.png?size=64`
                 : undefined;
 
-            showNotification({ title, body, icon });
+            showNotification({ title, body, icon, noPersist: true });
         },
     },
 });

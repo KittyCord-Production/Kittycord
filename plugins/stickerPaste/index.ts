@@ -39,7 +39,7 @@ definePlugin({
             }
             stagedByChannel.set(channelId, { stickerIds, stagedAt: Date.now() });
             showToast?.(
-                "Sticker staged — send a message to include it, or pick it again to send immediately.",
+                "Sticker staged. Send a message to include it, or pick it again to send immediately.",
                 "info",
             );
             return { cancel: true };

@@ -1,4 +1,3 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
@@ -34,7 +33,6 @@ const settings = definePluginSettings({
 });
 
 let customAvatars: Record<string, string> = {};
-let removeUserContext: (() => void) | null = null;
 let running = false;
 
 function openSetAvatarFlow(targetId: string): void {
@@ -45,7 +43,7 @@ function openSetAvatarFlow(targetId: string): void {
 
     if (hasClipUrl) {
         confirmAction({
-            title: `Set Avatar — ${displayName}`,
+            title: `Set Avatar - ${displayName}`,
             body: `Set clipboard image as local custom avatar for ${displayName}?\n${clip}\n\nNote: local avatars are only visible to you.`,
             confirmText: "Save Avatar",
             onConfirm() {
@@ -59,7 +57,7 @@ function openSetAvatarFlow(targetId: string): void {
 
     if (customAvatars[targetId]) {
         confirmAction({
-            title: `Custom Avatar — ${displayName}`,
+            title: `Custom Avatar - ${displayName}`,
             body: `Current custom avatar:\n${customAvatars[targetId]}\n\nCopy a new image URL to your clipboard to replace it, or click Delete to remove.`,
             confirmText: "Delete Custom Avatar",
             onConfirm() {
@@ -89,27 +87,19 @@ definePlugin({
     authors: [EquicordDevs.nexpid, Devs.thororen, EquicordDevs.soapphia, EquicordDevs.sketchmyname],
     settings,
 
+    contextMenus: {
+        "user-context"(children, { userId }) {
+            if (!userId) return;
+            children.push([{ id: "set-avatar", label: "Set Avatar", onClick: () => openSetAvatarFlow(userId) }]);
+        },
+    },
+
     start() {
         running = true;
-        removeUserContext = addContextMenuItem("user-context", {
-            id: "set-avatar",
-            label: "Set Avatar",
-            icon: "icons/Pencil.svg",
-            onClick(event) {
-                const targetId = event.userId || UserStore.getCurrentUser()?.id || "";
-                if (!targetId) {
-                    showToast?.("UserPFP: no user selected.", "warning");
-                    return;
-                }
-                openSetAvatarFlow(targetId);
-            },
-        });
         void initData();
     },
 
     stop() {
         running = false;
-        removeUserContext?.();
-        removeUserContext = null;
     },
 });

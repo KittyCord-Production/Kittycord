@@ -1,9 +1,8 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import { openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-import { getContextMessage } from "../viewRaw/messageContext";
 
 const DefaultEngines: Record<string, string> = {
     Google: "https://www.google.com/search?q=",
@@ -19,53 +18,10 @@ const DefaultEngines: Record<string, string> = {
     Kagi: "https://kagi.com/search?q=",
 };
 
-let removeMenu: (() => void) | null = null;
-let running = false;
-
-async function search(event: Equicord.UiClickEvent, engine: string) {
-    const msg = await getContextMessage(event);
-    const src = typeof msg?.content === "string" ? msg.content.trim() : "";
-    if (!src) return;
-    const targetUrl = engine + encodeURIComponent(src);
+function search(src: string, engine: string) {
+    const targetUrl = engine + encodeURIComponent(src.trim());
     if (!/^https?:\/\//i.test(targetUrl) || !URL.canParse(targetUrl)) return;
     openExternal?.(targetUrl);
-}
-
-function mountMenu() {
-    removeMenu?.();
-    removeMenu = null;
-    if (!running) return;
-
-    const customEngineName = settings.store.customEngineName.trim();
-    const customEngineURL = settings.store.customEngineURL.trim();
-    const { replacementEngine } = settings.store;
-
-    const hasCustomEngine = Boolean(customEngineName && customEngineURL);
-    const hasValidReplacementEngine = replacementEngine !== "off" && !(replacementEngine === "custom" && !hasCustomEngine);
-
-    const Engines = { ...DefaultEngines };
-    if (hasCustomEngine) Engines[customEngineName] = customEngineURL;
-
-    if (hasValidReplacementEngine) {
-        const name = replacementEngine === "custom" ? customEngineName : replacementEngine;
-        removeMenu = addContextMenuItem("message", {
-            id: "vc-search-text",
-            label: `Search with ${name}`,
-            onClick: event => void search(event, Engines[name]),
-        });
-        return;
-    }
-
-    removeMenu = addContextMenuItem("message", {
-        id: "vc-search-text",
-        label: "Search Text",
-        icon: "icons/MagnifyingGlass.svg",
-        children: Object.keys(Engines).map(engine => ({
-            id: `vc-search-content-${engine}`,
-            label: engine,
-            onClick: (event: Equicord.UiClickEvent) => void search(event, Engines[engine]),
-        })),
-    });
 }
 
 const settings = definePluginSettings({
@@ -73,7 +29,6 @@ const settings = definePluginSettings({
         description: "Name of the custom search engine",
         type: OptionType.STRING,
         default: "",
-        onChange: mountMenu,
         placeholder: "Google",
     },
     customEngineURL: {
@@ -81,7 +36,6 @@ const settings = definePluginSettings({
         description: "The URL of your Engine",
         type: OptionType.STRING,
         default: "",
-        onChange: mountMenu,
         placeholder: "https://google.com/search?q=",
     },
     replacementEngine: {
@@ -92,7 +46,6 @@ const settings = definePluginSettings({
             { label: "Custom Engine", value: "custom" },
             ...Object.keys(DefaultEngines).map(engine => ({ label: engine, value: engine })),
         ],
-        onChange: mountMenu,
     },
 });
 
@@ -105,14 +58,44 @@ definePlugin({
     tags: ["Utility", "Customisation"],
     settings,
 
-    start() {
-        running = true;
-        mountMenu();
-    },
+    contextMenus: {
+        message(children, { selectedText }) {
+            if (!selectedText?.trim()) return;
+            const group = findGroupChildrenByChildId("search-google", children);
+            if (!group) return;
+            const index = group.findIndex(row => row.id === "search-google" && row.native !== undefined);
+            if (index < 0) return;
 
-    stop() {
-        running = false;
-        removeMenu?.();
-        removeMenu = null;
+            const customEngineName = settings.store.customEngineName.trim();
+            const customEngineURL = settings.store.customEngineURL.trim();
+            const { replacementEngine } = settings.store;
+
+            const hasCustomEngine = Boolean(customEngineName && customEngineURL);
+            const hasValidReplacementEngine = replacementEngine !== "off" && !(replacementEngine === "custom" && !hasCustomEngine);
+
+            const Engines = { ...DefaultEngines };
+            if (hasCustomEngine) Engines[customEngineName] = customEngineURL;
+
+            if (hasValidReplacementEngine) {
+                const name = replacementEngine === "custom" ? customEngineName : replacementEngine;
+                group[index] = {
+                    id: "vc-search-custom-engine",
+                    label: `Search with ${name}`,
+                    onClick: () => search(selectedText, Engines[name]),
+                };
+                return;
+            }
+
+            group[index] = {
+                id: "vc-search-text",
+                label: "Search Text",
+                icon: "icons/MagnifyingGlass.svg",
+                children: Object.keys(Engines).map(engine => ({
+                    id: `vc-search-content-${engine}`,
+                    label: engine,
+                    onClick: () => search(selectedText, Engines[engine]),
+                })),
+            };
+        },
     },
 });

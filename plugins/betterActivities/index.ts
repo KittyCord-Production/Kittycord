@@ -1,4 +1,4 @@
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -62,6 +62,7 @@ const settings = definePluginSettings({
     },
 });
 
+migratePluginSettings("BetterActivities", "MemberListActivities");
 definePlugin({
     name: "BetterActivities",
     description: "Shows activity icons in the member list and allows showing all activities",

@@ -25,14 +25,6 @@ const settings = definePluginSettings({
     },
 });
 
-function clearMessageRequestFlag(ch: Record<string, any>): boolean {
-    if (ch?.is_message_request && !ch.is_spam) {
-        ch.is_message_request = false;
-        return true;
-    }
-    return false;
-}
-
 definePlugin({
     name: "NoPendingCount",
     description: "Removes the ping count of incoming friend requests, message requests, and nitro offers.",
@@ -44,16 +36,6 @@ definePlugin({
     gatewayBefore: {
         READY(data: Record<string, any>) {
             let changed = false;
-            if (settings.store.hideFriendRequestsCount && Array.isArray(data?.relationships)) {
-                const before = data.relationships.length;
-                data.relationships = data.relationships.filter((r: any) => r?.type !== 3);
-                if (data.relationships.length !== before) changed = true;
-            }
-            if (settings.store.hideMessageRequestsCount && Array.isArray(data?.private_channels)) {
-                for (const ch of data.private_channels) {
-                    if (clearMessageRequestFlag(ch)) changed = true;
-                }
-            }
             if (settings.store.hidePremiumOffersCount) {
                 for (const key of ["user_trial_offer", "user_discount_offer"]) {
                     if (data && key in data && data[key] != null) {
@@ -63,18 +45,6 @@ definePlugin({
                 }
             }
             if (changed) return data;
-        },
-        RELATIONSHIP_ADD(r: { type?: number }) {
-            if (settings.store.hideFriendRequestsCount && r?.type === 3) return false;
-        },
-        RELATIONSHIP_UPDATE(r: { type?: number }) {
-            if (settings.store.hideFriendRequestsCount && r?.type === 3) return false;
-        },
-        CHANNEL_CREATE(ch: Record<string, any>) {
-            if (settings.store.hideMessageRequestsCount && clearMessageRequestFlag(ch)) return ch;
-        },
-        CHANNEL_UPDATE(ch: Record<string, any>) {
-            if (settings.store.hideMessageRequestsCount && clearMessageRequestFlag(ch)) return ch;
         },
         USER_TRIAL_OFFER_UPDATE() {
             if (settings.store.hidePremiumOffersCount) return false;

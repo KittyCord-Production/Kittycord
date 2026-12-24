@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::locate::{external_callees_of, follow_tail_branches, unique_caller};
 use crate::api::settings_model;
-use crate::utils::flow;
+use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Slots};
+use crate::utils::ops::{Op, Target};
 
 static TOGGLE_FOLDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SET_FOLDER_EXP_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -89,19 +91,68 @@ pub fn locate_better_folders(image: &Image) -> Result<BetterFoldersTargets, Stri
     // Both `load_expanded_folders` and `save_expanded_folders` (called by `toggle`)
     // load the `"guilds_bar.expanded_folders"` pref descriptor via `ADRP+ADD`.
     // Its exact 3 `lea_refs` are `[collapse_all, save, load]`.
-    let mut pref_descs: BTreeSet<usize> = BTreeSet::new();
-    for &callee in toggle_callees.iter().chain([&toggle]) {
-        let Some((cs, ce)) = image.function_bounds(callee) else {
-            continue;
-        };
-        for (_, target) in flow::references(image, cs, ce) {
-            if let Some(str_ptr) = image.slot(target, Slots::InImage)
-                && image.read(str_ptr, 27) == Some(b"guilds_bar.expanded_folders")
-            {
-                pref_descs.insert(target);
-            }
+    let descs_in = |f: usize| -> BTreeSet<usize> {
+        image
+            .function_bounds(f)
+            .map_or_else(Vec::new, |(s, e)| flow::references(image, s, e))
+            .into_iter()
+            .map(|(_, target)| target)
+            .filter(|&target| {
+                image
+                    .slot(target, Slots::InImage)
+                    .is_some_and(|name| image.read(name, 27) == Some(b"guilds_bar.expanded_folders"))
+            })
+            .collect()
+    };
+    if descs_in(toggle).is_empty() {
+        let users: BTreeSet<usize> = image
+            .callees(toggle, Callees::DIRECT_AND_SLOT_CALLS)
+            .into_iter()
+            .filter(|&f| !descs_in(f).is_empty())
+            .collect();
+        if let [set_expanded] = users.into_iter().collect::<Vec<_>>()[..] {
+            // Both writers end with the same call on the client, `load` does not make it.
+            let (start, end) = image
+                .function_bounds(set_expanded)
+                .ok_or("set_guild_folder_expanded missing bounds")?;
+            let mut told = None;
+            flow::walk::<()>(image, start, end, |insn, state| {
+                if let Op::Call(target) = insn.op
+                    && state.argument(0) == Value::Argument(0)
+                {
+                    told = match target {
+                        Target::Direct(at) => Some(at),
+                        Target::Slot(slot) => image.slot(slot, Slots::InCode),
+                        Target::Register(_) | Target::Memory(_) => None,
+                    };
+                }
+                ControlFlow::Continue(())
+            });
+            let desc = descs_in(set_expanded);
+            let writers: BTreeSet<usize> = told
+                .into_iter()
+                .flat_map(|f| image.callers(f))
+                .filter_map(|site| image.function_start(site))
+                .filter(|&f| f != set_expanded && descs_in(f) == desc)
+                .collect();
+            let [collapse_all] = writers.iter().copied().collect::<Vec<_>>()[..] else {
+                return Err(format!(
+                    "collapse_all_guild_folders not unique ({} matches)",
+                    writers.len()
+                ));
+            };
+            return Ok(BetterFoldersTargets {
+                toggle_guild_folder: toggle,
+                collapse_all_guild_folders: collapse_all,
+                set_guild_folder_expanded: set_expanded,
+            });
         }
     }
+    let pref_descs: BTreeSet<usize> = toggle_callees
+        .iter()
+        .chain([&toggle])
+        .flat_map(|&f| descs_in(f))
+        .collect();
     if pref_descs.len() != 1 {
         return Err(format!(
             "guilds_bar.expanded_folders pref descriptor not unique ({} matches)",
@@ -286,6 +337,8 @@ pub fn locate_better_folders(image: &Image) -> Result<BetterFoldersTargets, Stri
         .filter(|f| toggle_callees.contains(f))
         .flat_map(|&f| external_callees_of(image, f))
         .collect();
+    let expanded_body = follow_tail_branches(image, set_expanded);
+    let reader = image.function_bounds(expanded_body).and_then(setter_after_desc);
     let not_called_by_toggle: Vec<usize> = desc_users
         .iter()
         .copied()
@@ -293,6 +346,7 @@ pub fn locate_better_folders(image: &Image) -> Result<BetterFoldersTargets, Stri
             f != toggle
                 && f != set_expanded
                 && !toggle_callees.contains(&f)
+                && reader.is_none_or(|target| image.function_bounds(f).and_then(setter_after_desc) != Some(target))
                 && external_callees_of(image, f).iter().all(|c| written.contains(c))
         })
         .collect();

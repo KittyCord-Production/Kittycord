@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use super::locate::{FEW_CALLERS_SITES_MAX, functions_referencing};
+use super::locate::{FEW_CALLERS_SITES_MAX, OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing};
 use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
@@ -45,7 +45,7 @@ const ETF_WINDOW: usize = 9;
 // The handler's errors are 0x8000000000000000 and up, with the kind in the low byte.
 const ERROR: u64 = 1 << 63;
 const ACTION_SEND_TAG: usize = 2;
-// Windows `Command` variant 0x11 is `{ d: serde_json::Value, op: u8 }`, the Value's String variant is tagged 0x8000000000000003.
+// `Command` variant 0x11 is `{ d: serde_json::Value, op: u8 }`, the Value's String variant is tagged 0x8000000000000003.
 const RAW_COMMAND_TAG: usize = 0x11;
 const VALUE_STRING_TAG: usize = 0x8000_0000_0000_0003;
 #[cfg(not(target_arch = "aarch64"))]
@@ -179,11 +179,13 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_gateway_tick_entry",
+    ".globl {eq_gateway_tick_entry}",
     ".p2align 2",
-    "_eq_gateway_tick_entry:",
+    "{eq_gateway_tick_entry}:",
     "mov x2, x8",
-    "b _eq_gateway_tick_detour",
+    "b {eq_gateway_tick_detour}",
+    eq_gateway_tick_entry = sym eq_gateway_tick_entry,
+    eq_gateway_tick_detour = sym eq_gateway_tick_detour,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -226,6 +228,10 @@ fn deadline_detour(session: *mut u8) -> Option<u64> {
         0 => Some(next),
         now => Some(next.min(now.saturating_add(LOCAL_WAKE))),
     }
+}
+
+pub fn allocator() -> usize {
+    PHOENIX_ALLOC.load(Ordering::Acquire)
 }
 
 // Allocates a Phoenix-owned `String` (`[cap, ptr, len]`) using Phoenix's global allocator.
@@ -318,7 +324,7 @@ unsafe fn raw_command(text: &str) -> Option<[usize; 12]> {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-// SAFETY: `command` must point to a valid Windows `Command`.
+// SAFETY: `command` must point to a valid x86-64 `Command`.
 unsafe fn raw_text<'a>(command: *const [usize; 12]) -> Option<&'a [u8]> {
     let command = &*command;
     (command[0] == RAW_COMMAND_TAG && command[1] == VALUE_STRING_TAG)
@@ -357,7 +363,7 @@ extern "C-unwind" fn send_detour(handle: *const [usize; 4], command: *mut [usize
     original(handle, command)
 }
 
-// SAFETY: `command` must point to a valid, owned Windows `Command`; the serializer, alloc and drops must be set.
+// SAFETY: `command` must point to a valid, owned x86-64 `Command`; the serializer, alloc and drops must be set.
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn screen_command(command: *mut [usize; 12]) -> bool {
     if !gateway::has_outbound_listeners() {
@@ -437,19 +443,18 @@ extern "C-unwind" fn serialize_detour(out: *mut [usize; 3], command: *const [usi
     let raw = unsafe { raw_text(command) }
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .and_then(|text| unsafe { alloc_phoenix_string(text) });
-    let result = match raw {
-        Some(text) => {
-            // The serialized frame is the String and then its opcode byte, which the frame logger indexes a table with.
-            unsafe {
-                *out = text;
-                out.add(1).cast::<u8>().write((*command)[10] as u8);
-            }
-            out
+    let result = original(out, command);
+    if let Some(text) = raw {
+        // SAFETY: `result` holds the String the original wrote. The opcode byte after it stays, the frame logger
+        // indexes a table with it and only the original turns unknown ops into the one it accepts.
+        unsafe {
+            let drop_string: PhoenixDropString = std::mem::transmute(PHOENIX_DROP_STRING.load(Ordering::Acquire));
+            drop_string(result);
+            *result = text;
         }
-        None => original(out, command),
-    };
+    }
     // Commands were screened when they entered the transport, so the encoder skips this frame.
-    if OUT_OFFLINE_TRAMP.load(Ordering::Acquire) != 0 {
+    if OUT_SUPPRESS_TRAMP.load(Ordering::Acquire) != 0 {
         COMMAND_FRAME.with(|frame| frame.set(unsafe { (*result)[1] }));
     }
     result
@@ -536,10 +541,12 @@ fn should_intercept_at_encode(bytes: &[u8]) -> bool {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_gateway_encode_entry",
-    "_eq_gateway_encode_entry:",
+    ".globl {eq_gateway_encode_entry}",
+    "{eq_gateway_encode_entry}:",
     "mov x2, x8",
-    "b _eq_gateway_encode_detour",
+    "b {eq_gateway_encode_detour}",
+    eq_gateway_encode_entry = sym eq_gateway_encode_entry,
+    eq_gateway_encode_detour = sym eq_gateway_encode_detour,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -820,7 +827,7 @@ struct Outbound {
 #[derive(Debug, PartialEq)]
 struct Commands {
     suppress: usize,
-    offline: usize,
+    offline: Option<usize>,
     serialize: usize,
     send: usize,
     drop_command: usize,
@@ -829,15 +836,14 @@ struct Commands {
 fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Commands, String> {
     let callees = |(start, end): (usize, usize)| -> Vec<usize> {
         image
-            .branches(start, end, Callees::OUTSIDE_DIRECT)
+            .branches(start, end, OUTSIDE_DIRECT_AND_SLOT_CALLS)
             .into_iter()
             .map(|(_, target)| target)
             .collect()
     };
     let start_of = |at: usize| image.function_bounds(at).filter(|&(from, _)| from == at);
-    let push_command = callees((cmd_start, cmd_end));
     // The connected transport checks every command it receives in one function and the reconnecting one
-    // inlines the same check before queueing, both log the same voice state line.
+    // inlines the same check before queueing, both log the same voice state line. Linux calls the check instead.
     let mut checks: Vec<(usize, usize)> = image
         .find(b"gateway: dropping a voice state of the call the new session gave up")
         .into_iter()
@@ -847,29 +853,47 @@ fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Comma
     checks.sort_unstable();
     checks.dedup();
     let (offline, suppress): (Vec<_>, Vec<_>) = checks.into_iter().partition(|&f| callees(f).contains(&cmd_start));
-    let ([offline], [(suppress, _)]) = (&offline[..], &suppress[..]) else {
-        return Err(format!(
-            "gateway: command checks not unique ({} queueing, {} not)",
-            offline.len(),
-            suppress.len()
-        ));
+    let (offline, suppress) = match (&offline[..], &suppress[..]) {
+        (&[offline], &[(suppress, _)]) => (Some(offline), suppress),
+        (&[], &[(suppress, _)])
+            if image.callers(cmd_start).into_iter().all(|site| {
+                image
+                    .function_bounds(site)
+                    .is_some_and(|f| callees(f).contains(&suppress))
+            }) =>
+        {
+            (None, suppress)
+        }
+        _ => {
+            return Err(format!(
+                "gateway: command checks not unique ({} queueing, {} not)",
+                offline.len(),
+                suppress.len()
+            ));
+        }
     };
     // push_command tail-jumps to push_foreground, and all three drop commands with the same function.
     let push_fg = ops::code(image, cmd_start, cmd_end)
         .into_iter()
         .filter_map(|insn| match insn.op {
             Op::Jump(Target::Direct(target)) => Some(target),
+            Op::Jump(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
             _ => None,
         })
         .find(|target| !(cmd_start..cmd_end).contains(target))
         .and_then(start_of)
         .ok_or("gateway: push_foreground tail jump missing")?;
     let foreground = callees(push_fg);
-    let offline_calls = callees(*offline);
-    let mut drops: Vec<usize> = push_command
-        .iter()
-        .copied()
-        .filter(|target| foreground.contains(target) && offline_calls.contains(target))
+    let offline_calls = offline.map(callees);
+    let mut drops: Vec<usize> = image
+        .branches(cmd_start, cmd_end, Callees::OUTSIDE_DIRECT)
+        .into_iter()
+        .map(|(_, target)| target)
+        .filter(|target| {
+            start_of(*target).is_some()
+                && foreground.contains(target)
+                && offline_calls.as_ref().is_none_or(|calls| calls.contains(target))
+        })
         .collect();
     drops.sort_unstable();
     drops.dedup();
@@ -952,16 +976,18 @@ fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Comma
         return Err(format!("gateway: command sender not unique ({} matches)", sends.len()));
     };
     for (at, count, what) in [
-        (*suppress, 2, "gateway: command check"),
-        (offline.0, 3, "gateway: reconnecting command queue"),
+        (suppress, 2, "gateway: command check"),
         (serialize, 2, "gateway: command serializer"),
         (send, 2, "gateway: command sender"),
-    ] {
+    ]
+    .into_iter()
+    .chain(offline.map(|(at, _)| (at, 3, "gateway: reconnecting command queue")))
+    {
         arguments::forwards(image, at, count).map_err(|refusal| refusal.describe(what))?;
     }
     Ok(Commands {
-        suppress: *suppress,
-        offline: offline.0,
+        suppress,
+        offline: offline.map(|(at, _)| at),
         serialize,
         send,
         drop_command,
@@ -1115,7 +1141,7 @@ fn locate_outbound(image: &Image, fh_start: usize) -> Result<Outbound, String> {
     let [(cmd_start, cmd_end)] = cmd_fns[..] else {
         return Err(format!("gateway: push_command not unique ({} matches)", cmd_fns.len()));
     };
-    // Windows queues typed commands, so there is no string push to hook there.
+    // Newer builds queue typed commands, so there is no string push to hook there.
     let cmd_calls = calls(image, Returns::InRegister, (cmd_start, cmd_end), &[], 0);
     let push_fg = cmd_calls
         .windows(2)
@@ -1215,25 +1241,27 @@ pub fn install(image: &Image) -> String {
                             &OUT_SERIALIZE_TRAMP,
                         )
                         .and_then(|_| {
+                            commands.offline.map_or(Ok(()), |offline| {
+                                Hook::install(offline, offline_detour as *const () as usize, &OUT_OFFLINE_TRAMP)
+                                    .map(drop)
+                            })
+                        })
+                        .and_then(|_| {
                             Hook::install(
                                 commands.suppress,
                                 suppress_detour as *const () as usize,
                                 &OUT_SUPPRESS_TRAMP,
                             )
                         })
-                        .and_then(|_| {
-                            Hook::install(
-                                commands.offline,
-                                offline_detour as *const () as usize,
-                                &OUT_OFFLINE_TRAMP,
-                            )
-                        })
                         .and_then(|_| Hook::install(commands.send, send_detour as *const () as usize, &OUT_SEND_TRAMP))
                     };
                     match hooked {
                         Ok(_) => format!(
-                            ", commands hooked at {:#x}, {:#x}, {:#x} and {:#x}",
-                            commands.serialize, commands.suppress, commands.offline, commands.send
+                            ", commands hooked at {:#x}, {:#x}{} and {:#x}",
+                            commands.serialize,
+                            commands.suppress,
+                            commands.offline.map_or(String::new(), |at| format!(", {at:#x}")),
+                            commands.send
                         ),
                         Err(e) => format!(" (command hooks failed: {e})"),
                     }
@@ -1309,13 +1337,13 @@ mod tests {
             pins.address("events_push", out.events_push);
             pins.address("alloc", out.alloc);
             pins.address("drop_string", out.drop_string);
-            if let (Ok(Abi::Win64), Err(err)) = (super::arguments::abi(&image), &out.commands) {
+            if let (Ok(Abi::Win64 | Abi::SysV), Err(err)) = (super::arguments::abi(&image), &out.commands) {
                 panic!("{variable}: {err}");
             }
             let commands = out.commands.as_ref().ok();
             for (name, at) in [
                 ("command_suppress", commands.map(|c| c.suppress)),
-                ("command_offline", commands.map(|c| c.offline)),
+                ("command_offline", commands.and_then(|c| c.offline)),
                 ("command_serialize", commands.map(|c| c.serialize)),
                 ("command_send", commands.map(|c| c.send)),
                 ("command_drop", commands.map(|c| c.drop_command)),

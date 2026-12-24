@@ -8,6 +8,7 @@
     },
     "devDependencies": {
         "esbuild": "^0.28.2",
+        "fflate": "0.8.4",
         "monaco-editor": "0.55.1",
         "typescript": "^7.0.2"
     }

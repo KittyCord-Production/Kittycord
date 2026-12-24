@@ -199,7 +199,6 @@ definePlugin({
 
             if (isStreaming && streamKey && streamKey.endsWith(`:${me.id}`)) return;
             triggerStreamCreate(guildId, channelId);
-            showToast?.("InstantScreenshare: started stream in voice channel");
         },
     },
 });

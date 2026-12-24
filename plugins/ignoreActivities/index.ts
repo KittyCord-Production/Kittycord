@@ -5,7 +5,6 @@ import * as Storage from "@api/Storage";
 import { PresenceStore } from "@api/Stores";
 import { readClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
-import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -53,22 +52,6 @@ function getIgnoredActivities(): IgnoredActivity[] {
     return Array.isArray(settings.store.ignoredActivities)
         ? (settings.store.ignoredActivities as IgnoredActivity[])
         : [];
-}
-
-function toggleIgnoredActivity(activity: IgnoredActivity): boolean {
-    const current = [...getIgnoredActivities()];
-    const idx = current.findIndex(a => a?.id === activity.id);
-    let nowIgnored: boolean;
-    if (idx === -1) {
-        current.push(activity);
-        nowIgnored = true;
-    } else {
-        current.splice(idx, 1);
-        nowIgnored = false;
-    }
-    settings.store.ignoredActivities = current;
-    recalculateActivities();
-    return nowIgnored;
 }
 
 function isActivityTypeIgnored(type: number, appId?: string): boolean {
@@ -123,101 +106,6 @@ function recalculateActivities(): void {
     }
 }
 
-function collectActivityCandidates(): IgnoredActivity[] {
-    const map = new Map<string, IgnoredActivity>();
-    const live = PresenceStore.getStatus()?.activities;
-    if (Array.isArray(live)) {
-        for (const act of live) {
-            if (!act || act.type === 4) continue;
-            const id = typeof act.application_id === "string" && act.application_id.trim()
-                ? act.application_id.trim()
-                : (typeof act.name === "string" ? act.name.trim() : "");
-            const name = typeof act.name === "string" && act.name.trim() ? act.name.trim() : id;
-            if (!id) continue;
-            if (!map.has(id)) {
-                map.set(id, {
-                    id,
-                    name,
-                    type: typeof act.type === "number" ? act.type : ActivitiesTypes.Game,
-                });
-            }
-        }
-    }
-    for (const act of getIgnoredActivities()) {
-        if (act?.id && !map.has(act.id)) {
-            map.set(act.id, { id: act.id, name: act.name || act.id, type: act.type ?? ActivitiesTypes.Game });
-        }
-    }
-    return Array.from(map.values());
-}
-
-function openActivityPickerModal(): void {
-    const buildBody = (): Equicord.UiNode => {
-        const candidates = collectActivityCandidates();
-        const ignoredIds = new Set(getIgnoredActivities().map(a => a.id));
-        const children: Equicord.UiNode[] = candidates.length > 0
-            ? candidates.map(act => {
-                const isIgnored = ignoredIds.has(act.id);
-                return {
-                    type: "row",
-                    align: "center",
-                    justify: "between",
-                    gap: 8,
-                    paddingX: 10,
-                    paddingY: 6,
-                    radius: 6,
-                    hover: true,
-                    action: `toggle:${act.id}`,
-                    children: [
-                        {
-                            type: "stack",
-                            gap: 1,
-                            flexGrow: 1,
-                            children: [
-                                { type: "text", text: act.name, size: 14, weight: 600, color: "text" },
-                                { type: "text", text: act.id, size: 12, color: "muted" },
-                            ],
-                        },
-                        {
-                            type: "badge",
-                            text: isIgnored ? "Ignored" : "Visible",
-                            color: isIgnored ? "danger" : "positive",
-                        },
-                    ],
-                };
-            })
-            : [{
-                type: "text",
-                text: "No active or ignored activities found.",
-                size: 14,
-                color: "muted",
-            }];
-        return {
-            type: "scroll",
-            id: "ignore-activities-picker",
-            maxHeight: 360,
-            gap: 4,
-            paddingY: 4,
-            children,
-        };
-    };
-
-    const modal = openModal({
-        title: "Enable / Ignore Activity",
-        size: "md",
-        body: buildBody(),
-        onAction(action) {
-            if (!action.startsWith("toggle:")) return;
-            const targetId = action.slice("toggle:".length);
-            const found = collectActivityCandidates().find(a => a.id === targetId);
-            if (!found) return;
-            const ignored = toggleIgnoredActivity(found);
-            showToast?.(ignored ? `Ignored activity ${found.name}.` : `Enabled activity ${found.name}.`, "info");
-            modal.update({ body: buildBody() });
-        },
-    });
-}
-
 function findCustomRpcCandidateId(): string | null {
     const activities = PresenceStore.getStatus()?.activities;
     if (Array.isArray(activities)) {
@@ -256,15 +144,10 @@ const settings = definePluginSettings({
             if (action === "import") {
                 const id = findCustomRpcCandidateId();
                 if (!id) {
-                    showToast?.("CustomRPC application ID is not active or copied to clipboard.", "critical");
+                    showToast?.("CustomRPC application ID is not set.", "critical");
                     return;
                 }
-                const isAlreadyAdded = pushIdToList(id);
-                if (isAlreadyAdded) {
-                    showToast?.("CustomRPC application ID is already added.", "critical");
-                } else {
-                    showToast?.(`Imported activity ID ${id} to filter list.`, "success");
-                }
+                if (pushIdToList(id)) showToast?.("CustomRPC application ID is already added.", "critical");
             }
         },
     },
@@ -374,30 +257,21 @@ definePlugin({
         active = true;
         removeMenu = addContextMenuItem("registered-game-overflow-menu", {
             id: "ignore-activities-toggle-activity",
-            label: "Enable / Ignore Activity",
-            icon: "icons/GameController.svg",
-            onClick(event) {
-                const rawVal = typeof event.value === "string" ? event.value.trim() : "";
-                if (rawVal && rawVal !== "registered-game-overflow-menu") {
-                    const candidates = collectActivityCandidates();
-                    const match = candidates.find(a => a.id === rawVal || a.name === rawVal);
-                    const target: IgnoredActivity = match ?? { id: rawVal, name: rawVal, type: ActivitiesTypes.Game };
-                    const ignored = toggleIgnoredActivity(target);
-                    showToast?.(ignored ? `Ignored activity ${target.name}.` : `Enabled activity ${target.name}.`, "info");
-                    return;
-                }
-                const candidates = collectActivityCandidates();
-                if (candidates.length === 0) {
-                    showToast?.("No active or ignored activities found.", "warning");
-                    return;
-                }
-                if (candidates.length === 1) {
-                    const only = candidates[0];
-                    const ignored = toggleIgnoredActivity(only);
-                    showToast?.(ignored ? `Ignored activity ${only.name}.` : `Enabled activity ${only.name}.`, "info");
-                    return;
-                }
-                openActivityPickerModal();
+            label: "Enable Activity",
+            render({ applicationId, activityId }) {
+                const id = applicationId ?? activityId;
+                if (!id) return null;
+                return {
+                    checked: !getIgnoredActivities().some(a => a.id === id),
+                    onClick() {
+                        const current = getIgnoredActivities();
+                        const activity = PresenceStore.getStatus()?.activities?.find((a: any) => a.application_id === id);
+                        settings.store.ignoredActivities = current.some(a => a.id === id)
+                            ? current.filter(a => a.id !== id)
+                            : [...current, { id, name: activity?.name ?? id, type: ActivitiesTypes.Game }];
+                        recalculateActivities();
+                    },
+                };
             },
         });
     },

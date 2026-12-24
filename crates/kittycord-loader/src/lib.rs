@@ -8,6 +8,7 @@ mod plugin_api;
 mod plugins;
 #[cfg(windows)]
 mod proxy;
+mod sqlite;
 #[cfg(windows)]
 mod taskbar_icon;
 mod utils;
@@ -123,20 +124,6 @@ fn save_active_answers(host: &Image) -> Option<String> {
     save_answers(host, active.as_deref()?)
 }
 
-#[cfg(windows)]
-fn save_delayed_answers(host: Image) {
-    if let Err(err) = std::thread::Builder::new()
-        .name("equicord-locator-save".into())
-        .spawn(move || {
-            if let Some(saved) = save_active_answers(&host) {
-                log(&saved);
-            }
-        })
-    {
-        log(&format!("locate cache: could not start background save: {err}"));
-    }
-}
-
 fn on_attach() {
     let attach_started = Instant::now();
     import_previous::start();
@@ -163,7 +150,7 @@ fn on_attach() {
         host.as_ref()
             .map_or_else(|| "gateway: host image not found".to_owned(), patches::gateway::install),
     );
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     status.push(
         host.as_ref()
             .map_or_else(|| "rest: host image not found".to_owned(), api::rest::install),
@@ -217,7 +204,7 @@ fn on_attach() {
     ));
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(image) = host.as_ref() {
-        status.push(patches::middle_click_tweaks::install_toolbox_input(image));
+        status.push(patches::middle_click_tweaks::install_keyboard(image));
     }
     status.push(host.as_ref().map_or_else(
         || "user_area: host image not found".to_owned(),
@@ -280,15 +267,19 @@ fn on_attach() {
         status.push(patches::gif_paste::install(host));
         status.push(patches::better_folders::install(host));
         status.push(patches::middle_click_tweaks::install(host));
+        #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
+        status.push(patches::middle_click_tweaks::install_keyboard(host));
         status.push(patches::blur_nsfw::install(host));
         status.push(patches::better_gif_picker::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(components::gif_picker::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::declutter::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
-        status.push(patches::no_role_headers::install(host));
         status.push(patches::better_activities::install(host));
+        status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
         status.push(crate::plugin_api::member_list_decorators::rows::install(host));
@@ -298,23 +289,26 @@ fn on_attach() {
         status.push(patches::always_expand_roles::install(host));
         status.extend(patches::always_trust::install(host));
         status.push(patches::mic_loopback_tester::install(host));
+        status.push(crate::plugin_api::self_voice::install(host));
+        status.push(crate::plugin_api::speaking::install(host));
+        status.push(crate::plugin_api::messages_loaded::install(host));
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
         status.push(patches::open_channel::install(host));
+        status.push(crate::plugin_api::streamer_mode::install(host));
+        status.push(crate::plugin_api::relative_time::install(host));
+        status.push(crate::plugin_api::composer::install(host));
+        status.push(crate::plugin_api::self_video::install(host));
         status.push(patches::anonymise_file_names::install(host));
         status.push(patches::auto_zipper::install(host));
     } else {
         status.push("native_plugins: host image not found".to_owned());
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),
         patches::messages::install,
-    ));
-    status.push(host.as_ref().map_or_else(
-        || "responses: host image not found".to_owned(),
-        crate::api::rest::response::install,
     ));
     status.push(host.as_ref().map_or_else(
         || "notrack: host image not found".to_owned(),

@@ -20,6 +20,8 @@ pub mod composer_gift;
 #[cfg(windows)]
 pub mod ctrl_q;
 pub mod declared;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod declutter;
 pub mod disable_call_idle;
 pub mod div_id;
 pub mod font_loader;
@@ -39,7 +41,7 @@ pub(crate) mod locate;
 pub mod macos_appkit;
 pub mod message_alerts;
 pub mod message_fade;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod messages;
 pub mod mic_loopback_tester;
 pub mod middle_click_tweaks;

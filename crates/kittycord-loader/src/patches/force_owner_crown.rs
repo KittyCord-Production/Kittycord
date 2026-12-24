@@ -1,16 +1,15 @@
-use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use iced_x86::{Code, Mnemonic, OpKind, Register};
-
-use super::locate::{functions_referencing, x86_code};
+use super::locate::functions_referencing;
 use crate::api::{settings_model, state};
 use crate::plugin_api::member_list_decorators;
 use crate::utils::arguments::{self, Abi};
-use crate::utils::arm64::{self, Ins};
+use crate::utils::flow::{self, Holder, Test, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
+use crate::utils::ops::Op;
 
 static TRAMPOLINES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static USER_ID: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -31,137 +30,36 @@ pub struct Row {
     pub is_owner: usize,
 }
 
-fn x86_offsets(image: &Image, props: Register, start: usize, site: usize) -> Option<(usize, usize)> {
-    let code = x86_code(image, start, site);
-    let frame = |ins: &iced_x86::Instruction| {
-        matches!(ins.memory_base(), Register::RBP | Register::RSP) && ins.memory_index() == Register::None
-    };
-    let tail = &code[code.len().saturating_sub(32)..];
-    let slot = tail.iter().enumerate().rev().find_map(|(i, test)| {
-        if test.code() == Code::Cmp_rm8_imm8
-            && test.op0_kind() == OpKind::Memory
-            && frame(test)
-            && test.immediate8() == 0
-        {
-            return Some(test.memory_displacement64());
-        }
-        if test.mnemonic() != Mnemonic::Test
-            || test.op0_kind() != OpKind::Register
-            || test.op1_kind() != OpKind::Register
-            || test.op0_register() != test.op1_register()
-        {
-            return None;
-        }
-        let reg = test.op0_register().full_register();
-        let load = tail[..i].iter().rev().find(|ins| {
-            ins.op_count() > 0 && ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == reg
-        })?;
-        (matches!(load.code(), Code::Mov_r8_rm8 | Code::Movzx_r32_rm8) && frame(load))
-            .then(|| load.memory_displacement64())
-    })?;
-    let mut loaded: HashMap<Register, usize> = HashMap::new();
+fn offsets(image: &Image, props: u8, start: usize, site: usize) -> Option<(usize, usize)> {
     let mut user_id = None;
-    for ins in code.iter().take(160) {
-        let from_props = ins.op_count() > 1
-            && ins.op1_kind() == OpKind::Memory
-            && ins.memory_base() == props
-            && ins.memory_index() == Register::None;
-        match ins.code() {
-            Code::Mov_r8_rm8 | Code::Movzx_r32_rm8 if from_props => {
-                loaded.insert(ins.op0_register().full_register(), ins.memory_displacement64() as usize);
-            }
-            Code::Mov_r64_rm64 if from_props && ins.memory_displacement64() >= 0x100 => {
-                user_id.get_or_insert(ins.memory_displacement64() as usize);
-            }
-            Code::Mov_rm8_r8 if frame(ins) && ins.memory_displacement64() == slot => {
-                return Some((user_id?, *loaded.get(&ins.op1_register().full_register())?));
-            }
-            _ if ins.op_count() > 0
-                && ins.op0_kind() == OpKind::Register
-                && ins.op0_register().full_register() == props =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn arm64_offsets(image: &Image, start: usize, site: usize) -> Option<(usize, usize)> {
-    let words: Vec<u32> = image
-        .read(start, site.checked_sub(start)?)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|w| u32::from_le_bytes(*w))
-        .collect();
-    let code: Vec<Ins> = words
-        .iter()
-        .enumerate()
-        .map(|(i, &w)| arm64::decode(w, start + i * 4))
-        .collect();
-    let skipped = code.len().saturating_sub(10);
-    let tail = &code[skipped..];
-    let slot = tail.iter().enumerate().rev().find_map(|(i, ins)| {
-        let Ins::Cbz { rt, .. } = *ins else {
-            return None;
-        };
-        tail[..i].iter().rev().find_map(|ins| match *ins {
-            Ins::Load {
-                rt: r,
-                rn: 31 | 29,
-                offset,
+    let mut is_owner = None;
+    flow::walk::<()>(image, start, site, |insn, state| {
+        if let Op::Load { mem, size: 8, .. } = insn.op
+            && let Value::Loaded {
+                from: Holder::Argument(n),
+                offset: offset @ 0x100..,
                 ..
-            } if r == rt => Some(offset),
-            _ => None,
-        })
+            } = state.load(mem, 0, 8)
+            && n == props
+        {
+            user_id.get_or_insert(offset as usize);
+        }
+        if let Some(Test {
+            lhs:
+                Value::Loaded {
+                    from: Holder::Argument(n),
+                    offset,
+                    size: 1,
+                },
+            ..
+        }) = state.test(insn)
+            && n == props
+        {
+            is_owner = Some(offset as usize);
+        }
+        ControlFlow::Continue(())
     });
-    let mut loaded = [None; 32];
-    let mut user_id = None;
-    for (at, ins) in code.iter().enumerate().take(160) {
-        match *ins {
-            Ins::Load {
-                rt,
-                rn: 0,
-                offset,
-                size,
-                simd: false,
-                ..
-            } if rt != 0 => {
-                loaded[rt as usize] = (size == 1).then_some((offset as usize, at));
-                if size == 8 && offset >= 0x100 {
-                    user_id.get_or_insert(offset as usize);
-                }
-            }
-            Ins::Store {
-                rt,
-                rn: 31 | 29,
-                offset,
-                simd: false,
-                ..
-            } if Some(offset) == slot => {
-                return Some((user_id?, loaded[rt as usize]?.0));
-            }
-            Ins::MovReg { rd: 0, .. } | Ins::Add { rd: 0, .. } | Ins::Load { rt: 0, simd: false, .. } => break,
-            _ => {}
-        }
-    }
-    if slot.is_some() {
-        return None;
-    }
-    let flag = tail.iter().enumerate().rev().find_map(|(i, ins)| {
-        let Ins::Cbz { rt: rt @ 19..=28, .. } = *ins else {
-            return None;
-        };
-        let (offset, at) = loaded[rt as usize]?;
-        words
-            .get(at + 1..skipped + i)?
-            .iter()
-            .all(|&word| !arm64::writes_gpr(word, rt))
-            .then_some(offset)
-    })?;
-    Some((user_id?, flag))
+    Some((user_id?, is_owner?))
 }
 
 pub(super) fn member_row_calls(image: &Image) -> Result<Vec<(usize, usize)>, String> {
@@ -195,13 +93,10 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
     let mut order = None;
     for (row, site) in sites {
         let found = match abi {
-            Abi::Arm64 => arm64_offsets(image, row, site).map(|found| (found, false)),
-            Abi::Win64 => x86_offsets(image, Register::RDX, row, site)
+            Abi::Arm64 => offsets(image, 0, row, site).map(|found| (found, false)),
+            Abi::Win64 | Abi::SysV => offsets(image, 1, row, site)
                 .map(|found| (found, false))
-                .or_else(|| x86_offsets(image, Register::RCX, row, site).map(|found| (found, true))),
-            Abi::SysV => x86_offsets(image, Register::RSI, row, site)
-                .map(|found| (found, false))
-                .or_else(|| x86_offsets(image, Register::RDI, row, site).map(|found| (found, true))),
+                .or_else(|| offsets(image, 0, row, site).map(|found| (found, true))),
         }
         .ok_or_else(|| format!("member row {:#x}: is_owner flag not found", row - image.base))?;
         let ((user_id, is_owner), props_first) = found;
@@ -323,21 +218,21 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_force_owner_crown_entry_0",
-    ".globl _eq_force_owner_crown_entry_1",
-    ".globl _eq_force_owner_crown_entry_2",
-    ".globl _eq_force_owner_crown_entry_3",
+    ".globl {eq_force_owner_crown_entry_0}",
+    ".globl {eq_force_owner_crown_entry_1}",
+    ".globl {eq_force_owner_crown_entry_2}",
+    ".globl {eq_force_owner_crown_entry_3}",
     ".p2align 2",
-    "_eq_force_owner_crown_entry_0:",
+    "{eq_force_owner_crown_entry_0}:",
     "    mov x17, #0",
     "    b 1f",
-    "_eq_force_owner_crown_entry_1:",
+    "{eq_force_owner_crown_entry_1}:",
     "    mov x17, #1",
     "    b 1f",
-    "_eq_force_owner_crown_entry_2:",
+    "{eq_force_owner_crown_entry_2}:",
     "    mov x17, #2",
     "    b 1f",
-    "_eq_force_owner_crown_entry_3:",
+    "{eq_force_owner_crown_entry_3}:",
     "    mov x17, #3",
     "1:",
     "    stp x29, x30, [sp, #-112]!",
@@ -348,11 +243,10 @@ core::arch::global_asm!(
     "    stp x6, x7, [sp, #64]",
     "    stp x8, x17, [sp, #80]",
     "    mov x1, x17",
-    "    bl _eq_force_owner_crown_pre",
+    "    bl {eq_force_owner_crown_pre}",
     "    str x0, [sp, #96]",
     "    ldp x8, x17, [sp, #80]",
-    "    adrp x16, {tramps}@PAGE",
-    "    add x16, x16, {tramps}@PAGEOFF",
+    crate::utils::arm64::page_access!("adrp x16, ", "add x16, x16, ", "{tramps}", ""),
     "    ldr x16, [x16, x17, lsl #3]",
     "    ldp x6, x7, [sp, #64]",
     "    ldp x4, x5, [sp, #48]",
@@ -361,11 +255,17 @@ core::arch::global_asm!(
     "    blr x16",
     "    stp x0, x1, [sp, #16]",
     "    ldr x0, [sp, #96]",
-    "    bl _eq_force_owner_crown_post",
+    "    bl {eq_force_owner_crown_post}",
     "    ldp x0, x1, [sp, #16]",
     "    ldp x29, x30, [sp], #112",
     "    ret",
     tramps = sym TRAMPOLINES,
+    eq_force_owner_crown_entry_0 = sym eq_force_owner_crown_entry_0,
+    eq_force_owner_crown_entry_1 = sym eq_force_owner_crown_entry_1,
+    eq_force_owner_crown_entry_2 = sym eq_force_owner_crown_entry_2,
+    eq_force_owner_crown_entry_3 = sym eq_force_owner_crown_entry_3,
+    eq_force_owner_crown_pre = sym eq_force_owner_crown_pre,
+    eq_force_owner_crown_post = sym eq_force_owner_crown_post,
 );
 
 pub fn install(image: &Image) -> String {

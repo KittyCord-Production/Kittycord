@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::Register;
 
+use super::clickable_roles::{AnyVtable, type_id};
 use super::locate::{OUTSIDE_DIRECT_AND_SLOT_CALLS, box_pool_click_field, box_pool_make_mut, functions_referencing};
 use crate::api::{SharedString, settings_model};
 use crate::components::gpui::locate::{Base, field_load};
@@ -90,28 +91,13 @@ struct IconProps {
     flags: u16,
 }
 
-#[repr(C)]
-struct TypeId(u64, u64);
-
-#[repr(C)]
-struct AnyVtable {
-    drop: extern "C" fn(*mut u8),
-    size: usize,
-    align: usize,
-    type_id: extern "C" fn(*const u8) -> TypeId,
-}
-
 extern "C" fn drop_message(_: *mut u8) {}
-
-extern "C" fn message_type(_: *const u8) -> TypeId {
-    TypeId(0x4571_7569_636f_7264, 0x4164_7650_6572_6d73)
-}
 
 static MESSAGE: AnyVtable = AnyVtable {
     drop: drop_message,
     size: 8,
     align: 8,
-    type_id: message_type,
+    type_id: type_id::<0x4164_7650_6572_6d73>,
 };
 
 fn unique(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
@@ -308,7 +294,7 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         b"discord_desktop_channel_list_view::channel_permissions::PermsMsg",
     )?;
     let (make_mut, callers) = box_pool_make_mut(image).ok_or("AdvancedPermissions: no box_pool.rs make_mut")?;
-    let click = box_pool_click_field(image, &callers)
+    let click = box_pool_click_field(image, make_mut, &callers)
         .ok()
         .map(|field| (make_mut, field))
         .or_else(|| locate_click(image, make_mut, &callers).ok());

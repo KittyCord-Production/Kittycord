@@ -15,7 +15,7 @@ use crate::plugin_api::commands;
 use crate::utils::arguments;
 #[cfg(target_arch = "aarch64")]
 use crate::utils::arm64;
-use crate::utils::flow::{self, Value};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Slots};
 use crate::utils::ops::{self, Op, Operand, Target};
@@ -25,6 +25,7 @@ const COMMAND_SIZES: [usize; 2] = [0x238, 0xa0];
 const FIRST_EQUICORD_ID: u8 = 32;
 const MAX_EQUICORD_COMMANDS: usize = 220;
 const STRING: u8 = 3;
+const ATTACHMENT: u8 = 11;
 const UNKNOWN_COMMAND: usize = 0x11;
 const NICHE: usize = 1 << 63;
 
@@ -38,6 +39,8 @@ pub struct Targets {
 static COLLECT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static REWRITE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static EXECUTE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static CONVERT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static KIND_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static TRY_ALLOC_FN: AtomicUsize = AtomicUsize::new(0);
 static TABLE_START: AtomicUsize = AtomicUsize::new(0);
 static TABLE_END: AtomicUsize = AtomicUsize::new(0);
@@ -105,7 +108,7 @@ const MOST_OPTION_SETS: usize = 256;
 /// Names and descriptions Phoenix reads from the command table for as long as it runs.
 static COMMAND_TEXTS: Interner = Interner::new("command names", MOST_COMMAND_TEXTS, MOST_COMMAND_TEXT_BYTES);
 
-// Choices and ATTACHMENT are offered as STRING: Phoenix reads choice sets from its own tables and has no attachment value.
+// Choices are offered as STRING, Phoenix reads choice sets from its own tables.
 /// The options Phoenix shows for `entry`, or `None` when they do not all fit, so a command never loses one.
 fn options_of(entry: &commands::CommandEntry) -> Option<&'static [BuiltInOption]> {
     static SETS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -121,6 +124,7 @@ fn options_of(entry: &commands::CommandEntry) -> Option<&'static [BuiltInOption]
             .map(|option| {
                 let kind = match option.kind {
                     4..=10 if !option.choices => option.kind,
+                    ATTACHMENT if CONVERT_TRAMP.load(Ordering::Acquire) != 0 => ATTACHMENT,
                     _ => STRING,
                 };
                 (option.name.as_str(), option.description.clone(), option.required, kind)
@@ -255,21 +259,21 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_collect_commands_entry",
+    ".globl {eq_collect_commands_entry}",
     ".p2align 2",
-    "_eq_collect_commands_entry:",
+    "{eq_collect_commands_entry}:",
     "    mov x1, x8",
-    "    b _eq_collect_commands_detour",
-    ".globl _eq_call_collect_commands_tramp",
+    "    b {eq_collect_commands_detour}",
+    ".globl {eq_call_collect_commands_tramp}",
     ".p2align 2",
-    "_eq_call_collect_commands_tramp:",
+    "{eq_call_collect_commands_tramp}:",
     "    mov x9, x0",
     "    mov x0, x1",
     "    mov x8, x2",
     "    br x9",
-    ".globl _eq_rewrite_command_entry",
+    ".globl {eq_rewrite_command_entry}",
     ".p2align 2",
-    "_eq_rewrite_command_entry:",
+    "{eq_rewrite_command_entry}:",
     "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
@@ -277,8 +281,7 @@ core::arch::global_asm!(
     "    mov x19, x0",
     "    mov x20, x1",
     "    mov x21, x8",
-    "    adrp x16, {rw_tramp}@PAGE",
-    "    ldr x16, [x16, {rw_tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{rw_tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
@@ -290,6 +293,10 @@ core::arch::global_asm!(
     "    ret",
     rw_tramp = sym REWRITE_TRAMP,
     rw_post = sym eq_rewrite_command_post,
+    eq_collect_commands_entry = sym eq_collect_commands_entry,
+    eq_collect_commands_detour = sym eq_collect_commands_detour,
+    eq_call_collect_commands_tramp = sym eq_call_collect_commands_tramp,
+    eq_rewrite_command_entry = sym eq_rewrite_command_entry,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -394,10 +401,37 @@ fn native_args(name: *const u8, name_len: usize, options: *const [usize; 3]) -> 
     };
     let text =
         |ptr: usize, len: usize| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)) };
+    let entry = commands::all_entries().into_iter().find(|entry| entry.name == name)?;
+    let attachments: Vec<&str> = entry
+        .options
+        .iter()
+        .filter(|option| option.kind == ATTACHMENT)
+        .map(|option| option.name.as_str())
+        .collect();
     let mut full = format!("/{name}");
     let mut args = Vec::with_capacity(elements.len());
     for &[_, name_ptr, name_len, tag, payload, string_len] in elements {
+        let option = text(name_ptr, name_len);
+        let mut arg = serde_json::json!({ "name": option });
         let value = match tag.checked_sub(NICHE) {
+            None if attachments.iter().any(|attachment| *attachment == option) => {
+                let path = std::path::PathBuf::from(&*text(payload, string_len));
+                let filename = path
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                let id = commands::NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed) + 1;
+                arg["upload"] = serde_json::json!({
+                    "id": id,
+                    "filename": filename,
+                    "size": std::fs::metadata(&path).map_or(0, |meta| meta.len()),
+                });
+                let mut uploads = commands::UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+                if uploads.len() >= commands::MOST_UPLOADS {
+                    uploads.remove(0);
+                }
+                uploads.push((id, entry.owner.clone(), path));
+                serde_json::json!(filename)
+            }
             None => serde_json::json!(text(payload, string_len)),
             Some(0) => serde_json::json!(payload as i64),
             Some(1) => serde_json::json!(f64::from_bits(payload as u64)),
@@ -409,7 +443,8 @@ fn native_args(name: *const u8, name_len: usize, options: *const [usize; 3]) -> 
             serde_json::Value::String(value) => format!("{full} {value}"),
             value => format!("{full} {value}"),
         };
-        args.push(serde_json::json!({ "name": text(name_ptr, name_len), "value": value }));
+        arg["value"] = value;
+        args.push(arg);
     }
     Some((full, serde_json::Value::Array(args)))
 }
@@ -441,6 +476,90 @@ extern "C-unwind" fn execute_detour(
     // SAFETY: `UNKNOWN_COMMAND` owns nothing, so the slot is overwritten with the send text action.
     unsafe { *out = [usize::MAX - 1, 0, cap, text, full.len(), 0, 0, 0, 0, 0] };
     commands::set_native_args(full, args);
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl {eq_convert_option_entry}",
+    ".p2align 2",
+    "{eq_convert_option_entry}:",
+    "    mov x5, x4",
+    "    mov x4, x3",
+    "    mov x3, x2",
+    "    mov x2, x1",
+    "    mov x1, x0",
+    "    mov x0, x8",
+    "    b {detour}",
+    ".globl {eq_call_convert_option_tramp}",
+    ".p2align 2",
+    "{eq_call_convert_option_tramp}:",
+    "    mov x9, x0",
+    "    mov x8, x1",
+    "    mov x0, x2",
+    "    mov x1, x3",
+    "    mov x2, x4",
+    "    mov x3, x5",
+    "    mov x4, x6",
+    "    br x9",
+    detour = sym convert_detour,
+    eq_convert_option_entry = sym eq_convert_option_entry,
+    eq_call_convert_option_tramp = sym eq_call_convert_option_tramp,
+);
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    fn eq_convert_option_entry();
+    fn eq_call_convert_option_tramp(
+        tramp: usize,
+        out: *mut [usize; 4],
+        option: *const u8,
+        ptr: *const u8,
+        len: usize,
+        a: usize,
+        b: usize,
+    ) -> *mut [usize; 4];
+}
+
+// The option converter turns a typed value into a TypedOption value and refuses ATTACHMENT. Phoenix's composer puts
+// the picked file's path in the option's text, so the path is passed on as a String.
+extern "C-unwind" fn convert_detour(
+    out: *mut [usize; 4],
+    option: *const u8,
+    ptr: *const u8,
+    len: usize,
+    a: usize,
+    b: usize,
+) -> *mut [usize; 4] {
+    // SAFETY: `option` is Phoenix's option descriptor with its kind byte at `KIND_OFFSET`, `ptr..ptr+len` the typed
+    // UTF-8 value.
+    let path = unsafe {
+        (!option.is_null() && !ptr.is_null() && *option.add(KIND_OFFSET.load(Ordering::Relaxed)) == ATTACHMENT)
+            .then(|| std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).ok())
+            .flatten()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    };
+    if let Some(path) = path
+        && let Some((cap, copy)) = phoenix_string(path)
+    {
+        // SAFETY: `out` is the converter's result slot, `-2` and a String is Ok(String).
+        unsafe { *out = [usize::MAX - 1, cap, copy, path.len()] };
+        return out;
+    }
+    let tramp = CONVERT_TRAMP.load(Ordering::Acquire);
+    // SAFETY: `tramp` is the original converter, taking the result slot in x8.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        eq_call_convert_option_tramp(tramp, out, option, ptr, len, a, b)
+    }
+    // SAFETY: `tramp` is the original converter, `(out, option, ptr, len, a, b)` as plain C arguments.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            extern "C-unwind" fn(*mut [usize; 4], *const u8, *const u8, usize, usize, usize) -> *mut [usize; 4],
+        >(tramp)(out, option, ptr, len, a, b)
+    }
 }
 
 fn swap_in_combined_table(iter: *mut BuiltInIterHead) -> Option<Arc<Vec<BuiltInCommand>>> {
@@ -691,6 +810,80 @@ pub fn locate_executor(image: &Image) -> Result<(usize, usize, usize), String> {
     Ok((rewrite_fn, try_alloc, execute_fn))
 }
 
+/// Locate the option converter built-in commands run each typed value through, and the offset of the option kind it
+/// dispatches on. The executor's caller builds the typed options in the call right before the executor.
+pub fn locate_converter(image: &Image, execute_fn: usize) -> Result<(usize, i64), String> {
+    let runners: BTreeSet<usize> = image
+        .callers(execute_fn)
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    let [runner] = runners.iter().copied().collect::<Vec<_>>()[..] else {
+        return Err(format!(
+            "built-in command runner not unique ({} matches)",
+            runners.len()
+        ));
+    };
+    let calls = image.branches_of(runner, Callees::CODE_CALLS);
+    let builder = calls
+        .iter()
+        .position(|&(_, target)| target == execute_fn)
+        .and_then(|at| at.checked_sub(1))
+        .map(|at| calls[at].1)
+        .ok_or("typed option builder not found before the executor call")?;
+    let (start, end) = image
+        .function_bounds(builder)
+        .ok_or("typed option builder bounds missing")?;
+    let mut targets = BTreeSet::new();
+    flow::walk::<()>(image, start, end, |insn, _| {
+        match insn.op {
+            Op::Call(Target::Direct(target)) => targets.insert(target),
+            Op::Call(Target::Slot(slot)) => image
+                .slot(slot, Slots::InCode)
+                .is_some_and(|target| targets.insert(target)),
+            _ => false,
+        };
+        ControlFlow::Continue(())
+    });
+    let mut found = Vec::new();
+    for target in targets {
+        let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
+            continue;
+        };
+        let code = ops::code(image, start, end);
+        let mut offsets = BTreeSet::new();
+        flow::walk_with_output::<()>(image, start, end, |insn, state| {
+            if let Op::Load { mem, size: 1, .. } = insn.op
+                && let Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset,
+                    ..
+                } = state.load(mem, 0, 1)
+                && let Some(at) = code.iter().position(|other| other.at == insn.at)
+                && code[at + 1..].iter().take(5).any(|other| {
+                    matches!(
+                        other.op,
+                        Op::Compare {
+                            rhs: Operand::Imm(10),
+                            ..
+                        }
+                    )
+                })
+            {
+                offsets.insert(offset);
+            }
+            ControlFlow::Continue(())
+        });
+        if let [offset] = offsets.into_iter().collect::<Vec<_>>()[..] {
+            found.push((target, offset));
+        }
+    }
+    let [converter] = found[..] else {
+        return Err(format!("option converter not unique ({} matches)", found.len()));
+    };
+    Ok(converter)
+}
+
 pub fn install(image: &Image) -> String {
     let targets = match locate(image) {
         Ok(found) => found,
@@ -742,6 +935,29 @@ pub fn install(image: &Image) -> String {
                     }
                 }
             };
+            let convert_status = match locate_converter(image, execute_fn) {
+                _ if EXECUTE_TRAMP.load(Ordering::Acquire) == 0 => "attachments need the executor".to_owned(),
+                Err(err) => format!("attachments skipped: {err}"),
+                Ok((convert_fn, kind_offset)) => match arguments::forwards(image, convert_fn, 6) {
+                    Err(refusal) => refusal.describe("option converter"),
+                    Ok(()) => {
+                        KIND_OFFSET.store(kind_offset as usize, Ordering::Relaxed);
+                        #[cfg(target_arch = "aarch64")]
+                        let convert_detour = eq_convert_option_entry as *const () as usize;
+                        #[cfg(target_arch = "x86_64")]
+                        let convert_detour = convert_detour as *const () as usize;
+                        // SAFETY: `convert_fn` takes `(out, option, ptr, len, two more)`, the result slot in x8 on
+                        // arm64 and first on x86, which the detour and its entry keep.
+                        match unsafe { Hook::install(convert_fn, convert_detour, &CONVERT_TRAMP) } {
+                            Ok(h) => {
+                                std::mem::forget(h);
+                                format!("option converter hooked at {:#x}", convert_fn - image.base)
+                            }
+                            Err(err) => format!("option converter hook skipped: {err}"),
+                        }
+                    }
+                },
+            };
             #[cfg(target_arch = "aarch64")]
             let rewrite_detour = eq_rewrite_command_entry as *const () as usize;
             #[cfg(target_arch = "x86_64")]
@@ -752,12 +968,14 @@ pub fn install(image: &Image) -> String {
                 Ok(h) => {
                     std::mem::forget(h);
                     format!(
-                        "{collect_status}; rewriter hooked at {:#x} (alloc={:#x}); {execute_status}",
+                        "{collect_status}; rewriter hooked at {:#x} (alloc={:#x}); {execute_status}; {convert_status}",
                         rewrite_fn - image.base,
                         try_alloc - image.base
                     )
                 }
-                Err(err) => format!("{collect_status}; rewriter hook skipped: {err}; {execute_status}"),
+                Err(err) => {
+                    format!("{collect_status}; rewriter hook skipped: {err}; {execute_status}; {convert_status}")
+                }
             }
         }
         Err(err) => format!("{collect_status}; executor locate skipped: {err}"),
@@ -768,7 +986,7 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::image::testing::load;
-    use crate::utils::pins::{Address, Pins};
+    use crate::utils::pins::{Address, Offset, Pins};
 
     #[test]
     fn locates_builtin_slash_command_collector() {
@@ -804,6 +1022,22 @@ mod tests {
             pins.pin("function", Address(rewrite_fn - image.base));
             pins.pin("try_alloc", Address(try_alloc - image.base));
             pins.pin("execute", Address(execute_fn - image.base));
+        }
+    }
+
+    #[test]
+    fn locates_builtin_option_converter() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let (_, _, execute_fn) = locate_executor(&image).expect("rewrite_built_in_command executor should resolve");
+            let (convert_fn, kind_offset) =
+                locate_converter(&image, execute_fn).expect("option converter should resolve");
+            arguments::forwards(&image, convert_fn, 6).expect("converter forwards its arguments");
+            let mut pins = Pins::open(&image, "commands.converter");
+            pins.pin("function", Address(convert_fn - image.base));
+            pins.pin("kind_offset", Offset(kind_offset as usize));
         }
     }
 }

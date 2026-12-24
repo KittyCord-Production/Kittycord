@@ -1,11 +1,7 @@
 import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { getDebugInfo } from "@utils/native";
+import { getDebugInfo, openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-
-const FORMATS_KEY = "formats";
-const LEGACY_FORMAT_KEY = "cozyFormat";
 
 let previewCompact = false;
 
@@ -56,18 +52,12 @@ const MONTHS_FULL = ["January", "February", "March", "April", "May", "June", "Ju
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function getFormats(): TimestampFormats {
-    const saved = Storage.get<Partial<TimestampFormats> | null>(FORMATS_KEY, null);
-    const legacy = Storage.get<string | null>(LEGACY_FORMAT_KEY, null);
-    return {
-        ...DEFAULT_FORMATS,
-        ...(legacy && !saved?.cozyFormat ? { cozyFormat: legacy } : {}),
-        ...(saved && typeof saved === "object" ? saved : {}),
-    };
-}
-
-function saveFormats(next: TimestampFormats): void {
-    Storage.set(FORMATS_KEY, next as unknown as Equicord.Json);
-    Storage.set(LEGACY_FORMAT_KEY, next.cozyFormat);
+    const saved = settings.store.formats;
+    const fmts = { ...DEFAULT_FORMATS };
+    for (const key of Object.keys(fmts) as (keyof TimestampFormats)[]) {
+        if (saved?.[key]) fmts[key] = saved[key]!;
+    }
+    return fmts;
 }
 
 function pad2(n: number): string {
@@ -83,29 +73,27 @@ function shouldFloorRelative(): boolean {
 }
 
 function formatRelative(date: Date, now = new Date()): string {
-    const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
-    const future = diffSec < 0;
-    const abs = Math.abs(diffSec);
-    const roundFn = shouldFloorRelative() ? Math.floor : Math.round;
-    let unit: string;
-    if (abs < 60) {
-        unit = abs === 1 ? "a second" : `${abs} seconds`;
-    } else if (abs < 3600) {
-        const m = Math.max(1, Math.floor(abs / 60));
-        unit = m === 1 ? "a minute" : `${m} minutes`;
-    } else if (abs < 86400) {
-        const h = Math.max(1, roundFn(abs / 3600));
-        unit = h === 1 ? "an hour" : `${h} hours`;
-    } else if (abs < 2_592_000) {
-        const d = Math.max(1, roundFn(abs / 86400));
-        unit = d === 1 ? "a day" : `${d} days`;
-    } else if (abs < 31_536_000) {
-        const mo = Math.max(1, roundFn(abs / 2_592_000));
-        unit = mo === 1 ? "a month" : `${mo} months`;
-    } else {
-        const y = Math.max(1, roundFn(abs / 31_536_000));
-        unit = y === 1 ? "a year" : `${y} years`;
-    }
+    const ms = now.getTime() - date.getTime();
+    const future = ms < 0;
+    const abs = Math.abs(ms);
+    const round = shouldFloorRelative() ? Math.floor : Math.round;
+    const seconds = round(abs / 1000);
+    const minutes = round(abs / 60_000);
+    const hours = round(abs / 3_600_000);
+    const days = round(abs / 86_400_000);
+    const months = round(abs / 86_400_000 * 4800 / 146097);
+    const years = round(abs / 86_400_000 * 400 / 146097);
+    const unit = seconds < 60 ? `${seconds} seconds`
+        : minutes <= 1 ? "a minute"
+            : minutes < 60 ? `${minutes} minutes`
+                : hours <= 1 ? "an hour"
+                    : hours < 22 ? `${hours} hours`
+                        : days <= 1 ? "a day"
+                            : days < 26 ? `${days} days`
+                                : months <= 1 ? "a month"
+                                    : months < 11 ? `${months} months`
+                                        : years <= 1 ? "a year"
+                                            : `${years} years`;
     return future ? `in ${unit}` : `${unit} ago`;
 }
 
@@ -222,40 +210,35 @@ function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ari
 const settings = definePluginSettings({
     formats: {
         type: OptionType.COMPONENT,
+        default: {} as Partial<TimestampFormats>,
         description: "Customize the timestamp formats",
         render(): Equicord.UiNode {
-            const fmts = getFormats();
+            const saved = settings.store.formats ?? {};
             const now = Date.now();
             const mode: "cozy" | "compact" = previewCompact ? "compact" : "cozy";
+            const demo = [
+                { offset: TIME_FORMATS[7].offset, text: `Click me to switch to ${previewCompact ? "cozy" : "compact"} mode` },
+                { offset: TIME_FORMATS[6].offset, text: "This message was sent in the last week" },
+                { offset: TIME_FORMATS[5].offset, text: "Hover over timestamps to see tooltip formats" },
+                { offset: 0, text: "Edit the formats below to see them live update here" },
+            ];
             const children: Equicord.UiNode[] = [
                 {
                     type: "card",
                     gap: 4,
                     padding: 10,
                     bordered: true,
-                    children: [
-                        { type: "heading", title: `Live Preview (${mode} mode)`, description: "Supports Moment.js tokens plus [calendar] and [relative]" },
-                        { type: "text", text: `Today: ${renderTimestamp(new Date(now), mode)}`, color: "text" },
-                        { type: "text", text: `Yesterday: ${renderTimestamp(new Date(now - 86_400_000), mode)}`, color: "muted" },
-                        { type: "text", text: `Last week: ${renderTimestamp(new Date(now - 86_400_000 * 6), mode)}`, color: "muted" },
-                        { type: "text", text: `Older: ${renderTimestamp(new Date(now - 86_400_000 * 31), mode)}`, color: "muted" },
-                        { type: "text", text: `Tooltip: ${renderTimestamp(new Date(now), "tooltip")}`, color: "muted" },
-                        {
-                            type: "row",
-                            gap: 8,
-                            children: [
-                                {
-                                    type: "button",
-                                    id: "ct-toggle-mode",
-                                    label: `Switch to ${previewCompact ? "Cozy" : "Compact"} Mode`,
-                                    icon: "icons/Eye.svg",
-                                    variant: "secondary",
-                                    size: "small",
-                                    action: "toggle-mode",
-                                },
-                            ],
-                        },
-                    ],
+                    action: "toggle-mode",
+                    children: demo.map(({ offset, text }) => ({
+                        type: "row" as const,
+                        gap: 8,
+                        align: "center" as const,
+                        children: [
+                            { type: "text" as const, text: renderTimestamp(new Date(now + offset), mode), color: "muted" },
+                            { type: "info_icon" as const, tooltip: renderTimestamp(new Date(now + offset), "tooltip") },
+                            { type: "text" as const, text, color: "text" },
+                        ],
+                    })),
                 },
             ];
 
@@ -267,12 +250,11 @@ const settings = definePluginSettings({
                     );
                 }
                 children.push(
-                    { type: "text", text: `${meta.name} — ${meta.description}`, weight: 600 },
+                    { type: "heading", title: meta.name, description: meta.description },
                     {
                         type: "input",
                         id: `ct-${meta.key}`,
-                        value: fmts[meta.key],
-                        placeholder: meta.default,
+                        value: saved[meta.key] || meta.default,
                         action: `set:${meta.key}`,
                     },
                 );
@@ -285,20 +267,10 @@ const settings = definePluginSettings({
                 previewCompact = !previewCompact;
                 return;
             }
-            if (action === "set-format" && typeof value === "string") {
-                const fmts = getFormats();
-                fmts.cozyFormat = value.trim() || DEFAULT_FORMATS.cozyFormat;
-                saveFormats(fmts);
-                return;
-            }
-            if (action.startsWith("set:") && typeof value === "string") {
-                const key = action.slice(4) as keyof TimestampFormats;
-                if (key in DEFAULT_FORMATS) {
-                    const fmts = getFormats();
-                    fmts[key] = value.trim() || DEFAULT_FORMATS[key];
-                    saveFormats(fmts);
-                }
-            }
+            if (!action.startsWith("set:") || typeof value !== "string") return;
+            const key = action.slice(4) as keyof TimestampFormats;
+            if (!(key in DEFAULT_FORMATS)) return;
+            settings.store.formats = { ...settings.store.formats, [key]: value };
         },
     },
 });
@@ -309,6 +281,20 @@ definePlugin({
     tags: ["Appearance", "Customisation"],
     authors: [Devs.Rini, EquicordDevs.nvhhr, EquicordDevs.Suffocate, Devs.Obsidian],
     settings,
+    settingsAboutComponent: () => ({
+        type: "card",
+        gap: 8,
+        padding: 8,
+        bordered: true,
+        children: [
+            { type: "heading", title: "How to use:" },
+            { type: "row", children: [{ type: "button", id: "ct-moment-docs", label: "Moment.js formatting documentation", size: "small", action: "moment-docs" }] },
+            { type: "text", text: "Additionally you can use these in your inputs:\n[calendar] enables dynamic date formatting such as \"Today\" or \"Yesterday\".\n[relative] gives you times such as \"4 hours ago\"." },
+        ],
+    }),
+    onAboutAction(action: string) {
+        if (action === "moment-docs") openExternal?.("https://momentjs.com/docs/#/displaying/format/");
+    },
 
     stop() {
         previewCompact = false;

@@ -1,21 +1,20 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
     permanentlyIgnoredUsers: {
         type: OptionType.STRING,
-        description: "User or DM channel IDs (comma + space) who should be permanently ignored",
+        description: "User IDs (comma + space) who should be permanetly ignored",
+        restartNeeded: true,
         default: "",
     },
 });
 
 type Call = { channel_id: string; ringing?: string[]; ongoing_rings?: string[]; };
 const temporary = new Set<string>();
-const removers: (() => void)[] = [];
 let self: string | undefined;
 
 function permanent(): Set<string> {
@@ -94,6 +93,31 @@ function dmChannelOrUser(event: Pick<Equicord.UiClickEvent, "target" | "channelI
     return undefined;
 }
 
+const ContextMenuPatch: NavContextMenuPatchCallback = (children, context) => {
+    const id = dmChannelOrUser(context, context.navId as "user-context" | "gdm-context");
+    if (!id) return;
+    children.push([
+        {
+            id: "vc-ignore-calls-temp",
+            label: "Temporarily Ignore Calls",
+            checked: temporary.has(id),
+            onClick() {
+                if (!temporary.delete(id)) temporary.add(id);
+            },
+        },
+        {
+            id: "vc-ignore-calls-perm",
+            label: "Permanently Ignore Calls",
+            checked: permanent().has(id),
+            onClick() {
+                const list = permanent();
+                if (!list.delete(id)) list.add(id);
+                settings.store.permanentlyIgnoredUsers = [...list].join(", ");
+            },
+        },
+    ]);
+};
+
 definePlugin({
     name: "IgnoreCalls",
     description: "Allows you to ignore calls from specific users or dm groups.",
@@ -101,48 +125,17 @@ definePlugin({
     tags: ["Voice"],
     settings,
 
+    contextMenus: {
+        "user-context": ContextMenuPatch,
+        "gdm-context": ContextMenuPatch,
+    },
+
     start() {
         const me = UserStore.getCurrentUser();
         if (me?.id) self = String(me.id);
-        for (const navId of ["user-context", "gdm-context"] as const) {
-            for (const item of [
-                { duration: "temporary" as const, id: "vc-ignore-calls-temp", label: "Temporarily Ignore Calls" },
-                { duration: "permanent" as const, id: "vc-ignore-calls-perm", label: "Permanently Ignore Calls" },
-            ]) {
-                removers.push(addContextMenuItem(navId, {
-                    id: item.id,
-                    label: item.label,
-                    icon: "icons/HeadphonesSlash.svg",
-                    render(context) {
-                        const id = dmChannelOrUser(context, navId);
-                        return id ? { checked: (item.duration === "permanent" ? permanent() : temporary).has(id) } : null;
-                    },
-                    onClick(event) {
-                        const id = dmChannelOrUser(event, navId);
-                        if (!id) {
-                            showToast?.("No DM or group DM channel found.", "warning");
-                            return;
-                        }
-                        const list = item.duration === "permanent" ? permanent() : temporary;
-                        const ignored = !list.delete(id);
-                        if (ignored) list.add(id);
-                        if (item.duration === "permanent") {
-                            settings.store.permanentlyIgnoredUsers = [...list].join(", ");
-                        }
-                        showToast?.(
-                            ignored
-                                ? `${item.duration === "permanent" ? "Permanently" : "Temporarily"} ignoring calls for this channel.`
-                                : "Stopped ignoring calls for this channel.",
-                            "info",
-                        );
-                    },
-                }));
-            }
-        }
     },
 
     stop() {
-        for (const remove of removers.splice(0)) remove();
         temporary.clear();
         self = undefined;
     },

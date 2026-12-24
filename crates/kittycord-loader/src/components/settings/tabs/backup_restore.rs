@@ -70,6 +70,8 @@ const OFN_OVERWRITEPROMPT: u32 = 0x2;
 #[cfg(windows)]
 const OFN_NOCHANGEDIR: u32 = 0x8;
 #[cfg(windows)]
+const OFN_ALLOWMULTISELECT: u32 = 0x200;
+#[cfg(windows)]
 const OFN_PATHMUSTEXIST: u32 = 0x800;
 #[cfg(windows)]
 const OFN_FILEMUSTEXIST: u32 = 0x1000;
@@ -158,6 +160,175 @@ pub(crate) fn pick_json_path(default_name: Option<&str>) -> Option<PathBuf> {
     let output = std::process::Command::new("/usr/bin/osascript")
         .env_remove("DYLD_INSERT_LIBRARIES")
         .args(["-e", &script])
+        .output()
+        .ok()?;
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    (output.status.success() && !path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path.to_vec())))
+}
+
+#[cfg(windows)]
+pub(crate) fn pick_paths(extensions: &[String], multiple: bool) -> Vec<PathBuf> {
+    let patterns = if extensions.is_empty() {
+        "*.*".to_owned()
+    } else {
+        extensions
+            .iter()
+            .map(|ext| format!("*.{ext}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    let filter: Vec<u16> = format!("Files\0{patterns}\0\0").encode_utf16().collect();
+    let mut file = vec![0u16; 1 << 16];
+    // SAFETY: all-zero is a valid OPENFILENAMEW (null pointers, no flags).
+    let mut dialog: OpenFileName = unsafe { std::mem::zeroed() };
+    dialog.size = size_of::<OpenFileName>() as u32;
+    dialog.filter = filter.as_ptr();
+    dialog.file = file.as_mut_ptr();
+    dialog.max_file = file.len() as u32;
+    dialog.flags = OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_PATHMUSTEXIST
+        | OFN_FILEMUSTEXIST
+        | if multiple { OFN_ALLOWMULTISELECT } else { 0 };
+    // SAFETY: every buffer the dialog points at outlives the modal call.
+    let picked = unsafe {
+        CoInitializeEx(std::ptr::null_mut(), 0x2);
+        GetOpenFileNameW(&mut dialog)
+    };
+    if picked == 0 {
+        return Vec::new();
+    }
+    let end = file.windows(2).position(|pair| pair == [0, 0]).unwrap_or(file.len());
+    let mut parts = file[..end]
+        .split(|&unit| unit == 0)
+        .map(|part| PathBuf::from(OsString::from_wide(part)));
+    let Some(first) = parts.next() else { return Vec::new() };
+    let rest: Vec<PathBuf> = parts.map(|name| first.join(name)).collect();
+    if rest.is_empty() { vec![first] } else { rest }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_paths(extensions: &[String], multiple: bool) -> Vec<PathBuf> {
+    let mut dialog = std::process::Command::new("zenity");
+    dialog
+        .env_remove("LD_PRELOAD")
+        .args(["--file-selection", "--separator=\n"]);
+    if !extensions.is_empty() {
+        let patterns = extensions
+            .iter()
+            .map(|ext| format!("*.{ext}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        dialog.arg(format!("--file-filter=Files | {patterns}"));
+    }
+    if multiple {
+        dialog.arg("--multiple");
+    }
+    let Ok(output) = dialog.output() else { return Vec::new() };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(OsString::from_vec(path.to_vec())))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pick_paths(extensions: &[String], multiple: bool) -> Vec<PathBuf> {
+    let types = if extensions.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = extensions.iter().map(|ext| format!("\"{ext}\"")).collect();
+        format!(" of type {{{}}}", quoted.join(", "))
+    };
+    let script = format!(
+        "set picked to (choose file{types}{}) as list\nset out to \"\"\nrepeat with f in picked\nset out to out & POSIX path of f & linefeed\nend repeat\nreturn out",
+        if multiple {
+            " with multiple selections allowed"
+        } else {
+            ""
+        }
+    );
+    let Ok(output) = std::process::Command::new("/usr/bin/osascript")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .args(["-e", &script])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(OsString::from_vec(path.to_vec())))
+        .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn save_path(default_name: &str) -> Option<PathBuf> {
+    let extension = std::path::Path::new(default_name)
+        .extension()
+        .map_or_else(String::new, |ext| ext.to_string_lossy().into_owned());
+    let filter: Vec<u16> = if extension.is_empty() {
+        "Files\0*.*\0\0".to_owned()
+    } else {
+        format!("Files\0*.{extension}\0\0")
+    }
+    .encode_utf16()
+    .collect();
+    let default_ext: Vec<u16> = extension.encode_utf16().chain([0]).collect();
+    let mut file = [0u16; 1024];
+    for (slot, unit) in file[..1023].iter_mut().zip(default_name.encode_utf16()) {
+        *slot = unit;
+    }
+    // SAFETY: all-zero is a valid OPENFILENAMEW (null pointers, no flags).
+    let mut dialog: OpenFileName = unsafe { std::mem::zeroed() };
+    dialog.size = size_of::<OpenFileName>() as u32;
+    dialog.filter = filter.as_ptr();
+    dialog.file = file.as_mut_ptr();
+    dialog.max_file = file.len() as u32;
+    dialog.default_ext = if extension.is_empty() {
+        std::ptr::null()
+    } else {
+        default_ext.as_ptr()
+    };
+    dialog.flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    // SAFETY: every buffer the dialog points at outlives the modal call.
+    let picked = unsafe {
+        CoInitializeEx(std::ptr::null_mut(), 0x2);
+        GetSaveFileNameW(&mut dialog)
+    };
+    let len = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
+    (picked != 0).then(|| PathBuf::from(OsString::from_wide(&file[..len])))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn save_path(default_name: &str) -> Option<PathBuf> {
+    let output = std::process::Command::new("zenity")
+        .env_remove("LD_PRELOAD")
+        .args(["--file-selection", "--save", "--confirm-overwrite"])
+        .arg(format!("--filename={default_name}"))
+        .output()
+        .ok()?;
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    (output.status.success() && !path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path.to_vec())))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn save_path(default_name: &str) -> Option<PathBuf> {
+    let escaped = default_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .args([
+            "-e",
+            &format!("POSIX path of (choose file name default name \"{escaped}\")"),
+        ])
         .output()
         .ok()?;
     let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);

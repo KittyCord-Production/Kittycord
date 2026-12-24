@@ -1,5 +1,5 @@
 import { definePluginSettings } from "@api/Settings";
-import { getUserSetting, onUserSettingsChange } from "@api/UserSettings";
+import { getUserSettingLazy } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import { openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -12,10 +12,10 @@ const SteamStatus = {
     None: "none",
 } as const;
 
-type SteamStatusValue = (typeof SteamStatus)[keyof typeof SteamStatus];
-
-let lastSynced = "";
-let stopSettingsListener: (() => void) | null = null;
+const Status = getUserSettingLazy<string>("status", "status");
+const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame");
+let lastStatus: string;
+let lastShowGame: boolean;
 
 const settings = definePluginSettings({
     onlineStatus: {
@@ -69,30 +69,9 @@ const settings = definePluginSettings({
     },
 });
 
-function mapDiscordStatus(discordStatus: string): SteamStatusValue | "" {
-    switch (discordStatus) {
-        case "online": return settings.store.onlineStatus as SteamStatusValue;
-        case "idle": return settings.store.idleStatus as SteamStatusValue;
-        case "dnd": return settings.store.dndStatus as SteamStatusValue;
-        case "invisible": return settings.store.invisibleStatus as SteamStatusValue;
-        default: return "";
-    }
-}
-
-function syncToSteam(discordStatus: string, showCurrentGame?: boolean): void {
-    const activityHidden = showCurrentGame === false
-        || (showCurrentGame === undefined && getUserSetting<boolean>("show_current_game", true) === false);
-
-    let target: SteamStatusValue | "";
-    if (settings.store.goInvisibleIfActivityIsHidden && activityHidden) {
-        target = SteamStatus.Invisible;
-    } else {
-        target = mapDiscordStatus(discordStatus);
-    }
-
-    if (!target || target === SteamStatus.None || target === lastSynced) return;
-    lastSynced = target;
-    openExternal?.(`steam://friends/status/${target}`);
+function rememberStatus() {
+    lastStatus = Status.getSetting();
+    lastShowGame = ShowCurrentGame.getSetting();
 }
 
 definePlugin({
@@ -102,35 +81,20 @@ definePlugin({
     authors: [Devs.niko],
     settings,
 
-    start() {
-        stopSettingsListener = onUserSettingsChange(data => {
-            if (!data || typeof data !== "object") return;
-            const status = typeof data.status === "string" ? data.status : getUserSetting<string>("status", "");
-            const showGame = typeof data.show_current_game === "boolean" ? data.show_current_game : undefined;
-            if (status || showGame !== undefined) {
-                syncToSteam(status, showGame);
-            }
-        });
-    },
-
-    stop() {
-        stopSettingsListener?.();
-        stopSettingsListener = null;
-        lastSynced = "";
-    },
+    start: rememberStatus,
 
     gateway: {
-        SESSIONS_REPLACE(data: { status?: string }[] | { sessions?: { status?: string }[] }) {
-            const sessions = Array.isArray(data) ? data : data?.sessions;
-            const st = Array.isArray(sessions) && typeof sessions[0]?.status === "string" ? sessions[0].status : "";
-            if (st) syncToSteam(st);
-        },
-    },
-
-    gatewaySend: {
-        PRESENCE_UPDATE(d: Record<string, any>) {
-            const st = typeof d?.status === "string" ? d.status : "";
-            if (st) syncToSteam(st);
+        READY: rememberStatus,
+        USER_SETTINGS_PROTO_UPDATE() {
+            const previousStatus = lastStatus;
+            const previousShowGame = lastShowGame;
+            rememberStatus();
+            if (lastStatus === previousStatus && lastShowGame === previousShowGame) return;
+            if (lastStatus !== "online" && lastStatus !== "idle" && lastStatus !== "invisible" && lastStatus !== "dnd") return;
+            const target = settings.store.goInvisibleIfActivityIsHidden && lastShowGame === false
+                ? SteamStatus.Invisible
+                : settings.store[`${lastStatus}Status`];
+            if (target !== SteamStatus.None) openExternal?.(`steam://friends/status/${target}`);
         },
     },
 });

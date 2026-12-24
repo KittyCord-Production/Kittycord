@@ -1,5 +1,5 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
-import { addMessageAccessoryButton } from "@api/MessageAccessories";
+import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -54,8 +54,6 @@ const MUSIC_URL_RE = new RegExp(MATCH_REGEXES.map(r => r.source).join("|"), "g")
 
 const linkCache = new Map<string, SongLinkResult>();
 const inFlight = new Map<string, Promise<SongLinkResult | null>>();
-const accessoryDisposers = new Map<string, () => void>();
-const MAX_ACCESSORIES = 50;
 let running = false;
 
 function currentCountry(): string {
@@ -152,107 +150,6 @@ function formatMessage(data: SongLinkResult): string | null {
     }
     parts.push(lines.join("\n"));
     return parts.join("\n");
-}
-
-function attachAccessory(messageId: string, results: SongLinkResult[]) {
-    if (!running) return;
-    const cfg = getServices();
-    const deduped: SongLinkResult[] = [];
-    const seen = new Set<string>();
-    for (const res of results) {
-        const key = res.title && res.artist ? `${res.title}\0${res.artist}` : res.pageUrl;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        deduped.push(res);
-    }
-    if (!deduped.length) return;
-
-    const urlMap = new Map<string, string>();
-    const cards: Equicord.UiNode[] = [];
-
-    deduped.forEach((item, idx) => {
-        const buttons: Equicord.UiNode[] = [];
-        for (const [serviceKey, link] of Object.entries(item.links)) {
-            if (cfg[serviceKey]?.enabled === false) continue;
-            const provider = PROVIDERS[serviceKey];
-            const target = cfg[serviceKey]?.openInNative && provider?.native && link.nativeUri
-                ? link.nativeUri
-                : link.url;
-            const id = `open:${idx}:${serviceKey}`;
-            urlMap.set(id, target);
-            buttons.push({
-                type: "button",
-                id,
-                label: provider?.name ?? serviceKey,
-                icon: serviceKey === "spotify" ? "icons/SpotifyNeutral.svg" : "icons/LinkExternalSmall.svg",
-                variant: "secondary",
-                size: "small",
-                action: id,
-            });
-        }
-        if (!buttons.length) return;
-
-        const title = item.title
-            ? `${item.title}${item.artist ? ` - ${item.artist}` : ""}`
-            : "SongLink";
-
-        cards.push({
-            type: "card",
-            gap: 6,
-            padding: 8,
-            bordered: true,
-            children: [
-                {
-                    type: "row",
-                    gap: 6,
-                    children: [
-                        { type: "icon", icon: "icons/Headphones.svg", size: 16, color: "brand" },
-                        { type: "text", text: title, weight: 600 },
-                    ],
-                },
-                {
-                    type: "row",
-                    gap: 6,
-                    wrap: true,
-                    children: buttons,
-                },
-            ],
-        });
-    });
-
-    if (!cards.length) return;
-
-    const existing = accessoryDisposers.get(messageId);
-    if (existing) {
-        existing();
-        accessoryDisposers.delete(messageId);
-    }
-    while (accessoryDisposers.size >= MAX_ACCESSORIES) {
-        const oldest = accessoryDisposers.keys().next().value;
-        if (!oldest) break;
-        accessoryDisposers.get(oldest)?.();
-        accessoryDisposers.delete(oldest);
-    }
-
-    const first = deduped[0];
-    const primaryTitle = first.title
-        ? `${first.title}${first.artist ? ` - ${first.artist}` : ""}`
-        : "SongLink";
-    const node: Equicord.UiNode = cards.length === 1
-        ? cards[0]
-        : { type: "stack", gap: 6, children: cards };
-
-    const dispose = addMessageAccessoryButton(`songlink-${messageId}`, {
-        icon: "icons/Headphones.svg",
-        label: primaryTitle,
-        tooltip: "Open on other streaming platforms",
-        node,
-        onClick(ev) {
-            const target = ev.action ? urlMap.get(ev.action) : first.pageUrl;
-            if (target) openExternal?.(target);
-        },
-    }, messageId);
-    accessoryDisposers.set(messageId, dispose);
 }
 
 function handleResolveCommand(channelId: string, url: string) {
@@ -363,14 +260,87 @@ definePlugin({
 
     start() {
         running = true;
+        addMessageAccessory("SongLink", async ({ message: msg }, show) => {
+            if (typeof msg.content !== "string") return null;
+            const matches = [...new Set<string>(msg.content.match(MUSIC_URL_RE) ?? [])];
+            if (!matches.length) return null;
+
+            const missing = matches.filter(url => !linkCache.has(cacheKey(url)));
+            if (missing.length) {
+                show("Loading song link...");
+                await Promise.allSettled(missing.map(fetchSongLink));
+                if (!running) return null;
+            }
+
+            const cfg = getServices();
+            const seen = new Set<string>();
+            const cards: Equicord.UiNode[] = [];
+
+            for (const url of matches) {
+                const item = linkCache.get(cacheKey(url));
+                if (!item) continue;
+                const key = item.title && item.artist ? `${item.title}\0${item.artist}` : item.pageUrl;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                const buttons: Equicord.UiNode[] = [];
+                for (const serviceKey of Object.keys(item.links)) {
+                    if (!cfg[serviceKey]?.enabled || !Object.hasOwn(PROVIDERS, serviceKey)) continue;
+                    buttons.push({
+                        type: "button",
+                        id: `open:${serviceKey}`,
+                        label: PROVIDERS[serviceKey].name,
+                        image: `equicord/songlink/${serviceKey}.png`,
+                        variant: "secondary",
+                        size: "small",
+                        action: `${serviceKey} ${url}`,
+                    });
+                }
+                if (!buttons.length) continue;
+
+                const title = item.title
+                    ? `${item.title}${item.artist ? ` - ${item.artist}` : ""}`
+                    : "SongLink";
+
+                cards.push({
+                    type: "card",
+                    gap: 6,
+                    padding: 8,
+                    bordered: true,
+                    children: [
+                        {
+                            type: "row",
+                            gap: 6,
+                            children: [
+                                { type: "icon", icon: "icons/Headphones.svg", size: 16, color: "brand" },
+                                { type: "text", text: title, weight: 600 },
+                            ],
+                        },
+                        ...buttons.filter((_, i) => i % 4 === 0).map((_, i) => ({
+                            type: "row" as const,
+                            gap: 10,
+                            children: buttons.slice(i * 4, i * 4 + 4),
+                        })),
+                    ],
+                });
+            }
+
+            return cards.length ? { type: "stack", gap: 6, children: cards } : null;
+        }, undefined, event => {
+            const [serviceKey, url] = (event.action ?? "").split(" ");
+            const link = linkCache.get(cacheKey(url))?.links[serviceKey];
+            if (!link) return;
+            openExternal?.(getServices()[serviceKey]?.openInNative && PROVIDERS[serviceKey]?.native && link.nativeUri
+                ? link.nativeUri
+                : link.url);
+        });
     },
 
     stop() {
         running = false;
         linkCache.clear();
         inFlight.clear();
-        for (const dispose of accessoryDisposers.values()) dispose();
-        accessoryDisposers.clear();
+        removeMessageAccessory("SongLink");
     },
 
     commands: [
@@ -391,31 +361,4 @@ definePlugin({
             },
         },
     ],
-
-    gateway: {
-        MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.content !== "string" || typeof msg?.id !== "string") return;
-            const matches = [...new Set(msg.content.match(MUSIC_URL_RE) ?? [])];
-            if (!matches.length) return;
-            Promise.all(matches.map(u => fetchSongLink(u).catch(() => null)))
-                .then(results => {
-                    if (!running) return;
-                    const resolved = results.filter((r): r is SongLinkResult => r !== null);
-                    if (resolved.length) attachAccessory(msg.id, resolved);
-                })
-                .catch(() => {});
-        },
-        MESSAGE_UPDATE(msg: Record<string, any>) {
-            if (typeof msg?.content !== "string" || typeof msg?.id !== "string") return;
-            const matches = [...new Set(msg.content.match(MUSIC_URL_RE) ?? [])];
-            if (!matches.length) return;
-            Promise.all(matches.map(u => fetchSongLink(u).catch(() => null)))
-                .then(results => {
-                    if (!running) return;
-                    const resolved = results.filter((r): r is SongLinkResult => r !== null);
-                    if (resolved.length) attachAccessory(msg.id, resolved);
-                })
-                .catch(() => {});
-        },
-    },
 });

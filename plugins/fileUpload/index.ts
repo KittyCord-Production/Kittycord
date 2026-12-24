@@ -1,10 +1,10 @@
-import { addContextMenuItem, updateContextMenuItem } from "@api/ContextMenu";
-import { pickJson } from "@api/Files";
+import { findGroupChildrenByChildId } from "@api/ContextMenu";
+import { pickFiles, pickJson } from "@api/Files";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore } from "@api/Stores";
-import { copyToClipboard, readClipboard } from "@utils/clipboard";
+import { ChannelStore, MessageStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
+import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
@@ -166,11 +166,14 @@ function finalizeUrl(rawUrl: string): string {
             }
         }
     }
-    return settings.store.autoFormat ? `<${url}>` : url;
+    return url;
 }
 
-async function tryUploadUrlViaService(service: string, sourceUrl: string): Promise<string> {
-    if (service === "sharex") {
+type UploadSource = string | { name: string; bytes: Uint8Array };
+
+async function tryUploadViaService(service: string, source: UploadSource): Promise<string> {
+    if (service === "sharex" && typeof source === "string") {
+        const sourceUrl = source;
         const cfg = parseShareXConfig(settings.store.sharexConfig || "");
         const bodyType = (cfg.Body || "").toLowerCase();
         if (bodyType !== "json") {
@@ -209,18 +212,36 @@ async function tryUploadUrlViaService(service: string, sourceUrl: string): Promi
         ? "https://litterbox.catbox.moe/resources/internals/api.php"
         : "https://catbox.moe/user/api.php";
 
-    const params = new URLSearchParams({ reqtype: "urlupload", url: sourceUrl });
-    if (useLitterbox) {
-        params.set("time", String(settings.store.litterboxExpiry || "24h"));
-    } else if (settings.store.catboxUserhash) {
-        params.set("userhash", settings.store.catboxUserhash);
-    }
+    const fields = new URLSearchParams();
+    if (useLitterbox) fields.set("time", String(settings.store.litterboxExpiry || "24h"));
+    else if (settings.store.catboxUserhash) fields.set("userhash", settings.store.catboxUserhash);
 
-    const res = await fetch(toProxiedUrl(endpoint), {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: params.toString(),
-    });
+    let body: string | Uint8Array;
+    let contentType: string;
+    if (typeof source === "string") {
+        fields.set("reqtype", "urlupload");
+        fields.set("url", source);
+        contentType = "application/x-www-form-urlencoded";
+        body = fields.toString();
+    } else {
+        fields.set("reqtype", "fileupload");
+        const boundary = `----Kittycord${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+        const encoder = new TextEncoder();
+        const filename = settings.store.preserveOriginalFilename ? source.name : `upload.${getUrlExtension(source.name) ?? "bin"}`;
+        const name = filename.replace(/["\r\n]/g, "_");
+        let header = "";
+        fields.forEach((value, key) => {
+            header += `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`;
+        });
+        const prefix = encoder.encode(header + `--${boundary}\r\nContent-Disposition: form-data; name="fileToUpload"; filename="${name}"\r\nContent-Type: application/octet-stream\r\n\r\n`);
+        const suffix = encoder.encode(`\r\n--${boundary}--\r\n`);
+        body = new Uint8Array(prefix.length + source.bytes.length + suffix.length);
+        body.set(prefix);
+        body.set(source.bytes, prefix.length);
+        body.set(suffix, prefix.length + source.bytes.length);
+        contentType = `multipart/form-data; boundary=${boundary}`;
+    }
+    const res = await fetch(toProxiedUrl(endpoint), { method: "POST", headers: { "Content-Type": contentType }, body });
     const cleaned = (await res.text()).trim();
     if (!res.ok || !cleaned.startsWith("https://")) {
         throw new Error(cleaned.slice(0, 80) || `HTTP ${res.status}`);
@@ -228,17 +249,22 @@ async function tryUploadUrlViaService(service: string, sourceUrl: string): Promi
     return cleaned;
 }
 
-async function uploadRemoteUrl(sourceUrl: string): Promise<string | null> {
-    if (!/^https:\/\/\S+$/i.test(sourceUrl)) {
+async function upload(source: UploadSource): Promise<string | null> {
+    const channelId = SelectedChannelStore.getChannelId();
+    if (typeof source === "string" && !/^https:\/\/\S+$/i.test(source)) {
         showToast?.("FileUpload: provide a valid https:// URL to upload.", "warning");
         return null;
     }
-    if (!isAllowedUrlFileType(sourceUrl)) {
+    if (!isAllowedUrlFileType(typeof source === "string" ? source : source.name)) {
         showToast?.("File type not allowed by current filter", "critical");
         return null;
     }
 
     const selected = String(settings.store.serviceType || "catbox");
+    if (typeof source !== "string" && selected !== "catbox" && selected !== "litterbox") {
+        showToast?.("Choose Catbox or Litterbox to upload a local file.", "critical");
+        return null;
+    }
     const isImplemented = selected === "catbox" || selected === "litterbox" || selected === "sharex";
 
     const candidates: string[] = [];
@@ -265,29 +291,31 @@ async function uploadRemoteUrl(sourceUrl: string): Promise<string | null> {
 
     let lastError = "unknown error";
     for (const svc of candidates) {
+        let out: string;
         try {
-            const rawResult = await tryUploadUrlViaService(svc, sourceUrl);
-            const out = finalizeUrl(rawResult);
-            if (settings.store.autoCopy) {
-                copyToClipboard?.(out);
-                showToast?.("Upload successful, URL copied to clipboard", "success");
-            } else {
-                showToast?.(`Upload successful: ${out}`, "success");
-            }
-            return out;
+            out = finalizeUrl(await tryUploadViaService(svc, source));
         } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
+            continue;
         }
+        if (settings.store.autoCopy) {
+            try {
+                copyToClipboard?.(out);
+                showToast?.("Upload successful, URL copied to clipboard", "success");
+            } catch {
+                showToast?.("Upload successful, but failed to copy URL", "warning");
+            }
+        } else {
+            showToast?.("Upload successful", "success");
+        }
+        if (settings.store.autoSend && channelId && channelId === SelectedChannelStore.getChannelId()) {
+            insertTextIntoChatInputBox(settings.store.autoFormat ? `<${out}>` : out);
+        }
+        return out;
     }
 
     showToast?.(`FileUpload: upload failed (${lastError})`, "critical");
     return null;
-}
-
-function updateUiLabels(): void {
-    const svc = getServiceLabel();
-    updateContextMenuItem("message", "file-upload", { label: `Upload to ${svc}` });
-    updateContextMenuItem("image-context", "file-upload", { label: `Upload to ${svc}` });
 }
 
 const settings = definePluginSettings({
@@ -297,7 +325,6 @@ const settings = definePluginSettings({
         default: "catbox",
         options: SERVICE_OPTIONS,
         hidden: true,
-        onChange: updateUiLabels,
     },
     serviceUrl: { type: OptionType.STRING, description: "Zipline service URL", default: "", hidden: true },
     ziplineToken: { type: OptionType.STRING, description: "Zipline auth token", default: "", hidden: true },
@@ -596,7 +623,6 @@ const settings = definePluginSettings({
         onAction(action: string, value?: string) {
             if (action === "set-service" && value) {
                 settings.store.serviceType = value as any;
-                updateUiLabels();
             } else if (action === "set-url" && typeof value === "string") settings.store.serviceUrl = value.trim();
             else if (action === "set-zipline-token" && typeof value === "string") settings.store.ziplineToken = value.trim();
             else if (action === "set-folder-id" && typeof value === "string") settings.store.folderId = value.trim();
@@ -677,74 +703,31 @@ const settings = definePluginSettings({
     },
 });
 
-const cleanups: (() => void)[] = [];
 
-async function handleContextUpload(event: Equicord.UiClickEvent): Promise<void> {
-    if (event.value && /^https:\/\/\S+$/i.test(event.value.trim())) {
-        await uploadRemoteUrl(event.value.trim());
+async function handleContextUpload(event: Equicord.UiClickEvent, attachmentId?: string): Promise<void> {
+    if (!attachmentId && event.value && /^https:\/\/\S+$/i.test(event.value.trim())) {
+        await upload(event.value.trim());
         return;
     }
     const msg = await getContextMessage(event);
-    const url = msg?.attachments?.[0]?.url
-        ?? msg?.embeds?.[0]?.image?.url
-        ?? msg?.embeds?.[0]?.video?.url
-        ?? msg?.embeds?.[0]?.thumbnail?.url;
+    const url = attachmentId
+        ? msg?.attachments?.find((a: any) => String(a.id) === attachmentId)?.url
+        : msg?.attachments?.[0]?.url
+            ?? msg?.embeds?.[0]?.image?.url
+            ?? msg?.embeds?.[0]?.video?.url
+            ?? msg?.embeds?.[0]?.thumbnail?.url;
     if (typeof url === "string" && /^https:\/\/\S+$/i.test(url)) {
-        await uploadRemoteUrl(url);
+        await upload(url);
         return;
     }
     showToast?.("FileUpload: no media URL found in context.", "warning");
 }
 
-function handleChatButtonClick(event: Equicord.UiClickEvent): void {
+async function handleChatButtonClick(event: Equicord.UiClickEvent): Promise<void> {
     const channel = event.channelId ? ChannelStore.getChannel(event.channelId) : undefined;
     if (channel?.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
-    const clip = (readClipboard?.() || "").trim();
-    const isUrl = /^https:\/\/\S+$/i.test(clip);
-    const serviceLabel = getServiceLabel();
-
-    if (isUrl) {
-        const hostNote = settings.store.serviceType === "litterbox"
-            ? `Litterbox (${settings.store.litterboxExpiry})`
-            : settings.store.serviceType === "sharex"
-                ? "ShareX Custom Uploader"
-                : settings.store.serviceType === "catbox"
-                    ? "Catbox"
-                    : serviceLabel;
-        confirmAction({
-            title: "FileUpload — Re-host Clipboard URL",
-            body: `Upload this URL via ${hostNote}?\n\n${clip}\n\nSelected service: ${serviceLabel}${settings.store.serviceUrl ? ` (${settings.store.serviceUrl})` : ""}`,
-            confirmText: "Upload URL",
-            onConfirm() {
-                void uploadRemoteUrl(clip);
-            },
-        });
-        return;
-    }
-
-    const summary = [
-        `Service: ${serviceLabel}`,
-        `Endpoint: ${settings.store.serviceUrl || "(default)"}`,
-        `Bypass Discord Upload: ${settings.store.bypassDiscordUpload ? "ON" : "OFF"}`,
-        `Auto-Copy URL: ${settings.store.autoCopy ? "ON" : "OFF"}`,
-        `Strip Query Params: ${settings.store.stripQueryParams ? "ON" : "OFF"}`,
-        `Embed Proxy: ${settings.store.embedProxyEnabled ? settings.store.embedProxyService : "OFF"}`,
-        `Fallbacks: ${settings.store.disableFallbacks ? "disabled" : settings.store.fallbackOrder}`,
-        "",
-        "Tip: copy an https:// file URL to your clipboard and click FileUpload again to re-host it.",
-    ].join("\n");
-    confirmAction({
-        title: "FileUpload Configuration",
-        body: summary,
-        confirmText: settings.store.bypassDiscordUpload ? "Disable Bypass" : "Enable Bypass",
-        onConfirm() {
-            settings.store.bypassDiscordUpload = !settings.store.bypassDiscordUpload;
-            showToast?.(
-                `FileUpload: Discord upload bypass ${settings.store.bypassDiscordUpload ? "enabled" : "disabled"}`,
-                "info",
-            );
-        },
-    });
+    const file = (await pickFiles({ accept: "*/*" }))?.[0];
+    if (file) await upload(file);
 }
 
 definePlugin({
@@ -754,35 +737,25 @@ definePlugin({
     authors: [Devs.creations, EquicordDevs.keircn, Devs.ScattrdBlade],
     settings,
 
-    start() {
-        const svc = getServiceLabel();
-        cleanups.push(
-            addContextMenuItem("message", {
-                icon: "icons/Upload.svg",
-                id: "file-upload",
-                label: `Upload to ${svc}`,
-                onClick: handleContextUpload,
-            }),
-            addContextMenuItem("image-context", {
-                icon: "icons/Upload.svg",
-                id: "file-upload",
-                label: `Upload to ${svc}`,
-                onClick: handleContextUpload,
-            }),
-            addContextMenuItem("channel-attach", {
-                icon: "icons/LinkExternalSmall.svg",
-                id: "file-upload-manual",
-                label: "Upload to Host",
-                render({ channelId }) {
-                    const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
-                    return channel?.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel) ? null : {};
-                },
-                onClick: handleChatButtonClick,
-            }),
-        );
-    },
-
-    stop() {
-        while (cleanups.length) cleanups.pop()?.();
+    contextMenus: {
+        "message": (children, { channelId, messageId, attachmentId }) => {
+            const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+            if (msg && !msg.attachments?.length && !msg.embeds?.length) return;
+            const row = { id: "file-upload", label: `Upload to ${getServiceLabel()}`, onClick: (event: Equicord.UiClickEvent) => handleContextUpload(event, attachmentId) };
+            const group = findGroupChildrenByChildId(["open-native-link", "copy-link"], children);
+            if (group) group.push(row);
+            else children.push([row]);
+        },
+        "image-context": (children, { attachmentId }) => {
+            children.push([{ id: "file-upload", label: `Upload to ${getServiceLabel()}`, onClick: (event: Equicord.UiClickEvent) => handleContextUpload(event, attachmentId) }]);
+        },
+        "channel-attach": (children, { channelId }) => {
+            const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
+            if (channel?.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
+            const row = { id: "file-upload-manual", label: "Upload to Host", onClick: handleChatButtonClick };
+            const group = children[0];
+            if (Array.isArray(group)) group.splice(1, 0, row);
+            else children.push([row]);
+        },
     },
 });

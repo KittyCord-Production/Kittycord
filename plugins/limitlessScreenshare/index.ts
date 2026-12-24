@@ -192,7 +192,6 @@ const settings = definePluginSettings({
         onChange(enabled: boolean) {
             if (enabled && settings.store.maxResolution % 10 !== 0) {
                 settings.store.maxResolution = Math.max(10, Math.round(settings.store.maxResolution / 10) * 10);
-                showToast?.("Rounded Max Resolution to the nearest 10p", "info");
             }
         },
     },

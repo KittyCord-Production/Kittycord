@@ -1,18 +1,21 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::Mnemonic;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry};
 use crate::plugin_api::extensions;
 use crate::plugin_api::notifications;
 use crate::plugins::natives;
 use crate::utils::arm64::{self, Ins};
+use crate::utils::flow;
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
+use crate::utils::ops::{Op, Target as CallTarget};
 
 const WORKSPACE: &str = "discord_desktop_workspace::workspace::Workspace";
 const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link_as::{{closure}}";
@@ -23,11 +26,11 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDLE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
 #[repr(C)]
-struct Vtable {
-    drop: usize,
-    size: usize,
-    align: usize,
-    call: [*const c_void; 3],
+pub(crate) struct Vtable {
+    pub(crate) drop: usize,
+    pub(crate) size: usize,
+    pub(crate) align: usize,
+    pub(crate) call: [*const c_void; 3],
 }
 
 // SAFETY: the vtable contains only immutable function pointers and layout data.
@@ -67,12 +70,40 @@ fn caller_functions(image: &Image, function: usize) -> Vec<usize> {
 
 fn locate(image: &Image) -> Result<Found, String> {
     let mut opens: Vec<usize> = Vec::new();
-    for mut function in functions_referencing(image, LINK) {
+    let mut links = functions_referencing(image, LINK);
+    let explicit_mode = links.is_empty();
+    if explicit_mode {
+        links = functions_referencing(image,b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link_as::{{closure}}");
+    }
+    for mut function in links {
         while let [caller] = caller_functions(image, function)[..] {
             function = caller;
         }
+        if explicit_mode {
+            x86_entry(image, function, 9)?;
+            for wrapper in caller_functions(image, function) {
+                let Some((_, end)) = image.function_bounds(wrapper) else {
+                    continue;
+                };
+                if flow::walk(image, wrapper, end, |ins, state| {
+                    if let Op::Call(CallTarget::Direct(target)) = ins.op {
+                        return ControlFlow::Break(
+                            target == function
+                                && state.argument(6) == flow::Value::Constant(0)
+                                && state.argument(7) == flow::Value::Argument(6),
+                        );
+                    }
+                    ControlFlow::Continue(())
+                }) == Some(true)
+                {
+                    opens.push(x86_entry(image, wrapper, 8)?);
+                }
+            }
+            continue;
+        }
         opens.push(function);
     }
+    opens.sort_unstable();
     opens.dedup();
     let [open] = opens[..] else {
         return Err(format!("open_channel_link not unique ({} matches)", opens.len()));
@@ -150,7 +181,10 @@ pub unsafe fn remember(entity: *const u64, name: *const u8, len: usize, data: *c
     }
 }
 
-#[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn update_entity() -> Option<usize> {
+    Some(UPDATE.load(Ordering::Relaxed)).filter(|&update| update != 0)
+}
+
 pub(crate) fn workspace_accessory_id() -> u64 {
     HANDLE.lock().unwrap_or_else(|error| error.into_inner())[0]
 }
@@ -165,6 +199,13 @@ extern "C-unwind" fn show_detour(workspace: *mut c_void, channel: u64, tag: u64,
     // SAFETY: set before the entry is patched.
     let original: Show = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     original(workspace, channel, tag, message, cx);
+    if extensions::is_snowflake(channel) {
+        let guild = crate::api::state::channel_guild_id(channel).filter(|&guild| extensions::is_snowflake(guild));
+        crate::bridge::dispatch_event(
+            "equicord:channel-select",
+            json!({ "channelId": channel.to_string(), "guildId": guild.map(|guild| guild.to_string()) }),
+        );
+    }
 }
 
 unsafe extern "C-unwind" fn in_workspace(

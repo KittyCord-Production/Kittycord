@@ -1,13 +1,18 @@
 import { addContextMenuItem } from "@api/ContextMenu";
+import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { addMessagePopoverButton } from "@api/MessagePopover";
 import { RestAPI } from "@api/RestAPI";
 import { migratePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
 
 const cleanups: (() => void)[] = [];
+let shift = false;
+
+function trackShift(event: KeyboardEvent): void {
+    if (event.key === "Shift") shift = event.type === "keydown";
+}
 
 function buildRepeatPayload(channelId: string, target: Record<string, any>, asReply: boolean): Record<string, any> | null {
     let content = typeof target.content === "string" ? target.content : "";
@@ -74,19 +79,22 @@ definePlugin({
             if (!channelId) return;
             const target = await getContextMessage(event);
             const body = target ? buildRepeatPayload(channelId, target, !!event.shiftKey) : null;
-            if (!body) {
-                showToast?.("RepeatMessages: nothing repeatable on this message", "warning");
-                return;
-            }
-            void RestAPI.post({ url: `/channels/${channelId}/messages`, body })
-                .catch(() => showToast?.("RepeatMessages: failed to send", "danger"));
+            if (!body) return;
+            void RestAPI.post({ url: `/channels/${channelId}/messages`, body }).catch(() => {});
         };
+        addKeyListener("keydown", trackShift, { passive: true });
+        addKeyListener("keyup", trackShift, { passive: true });
         cleanups.push(
+            () => {
+                removeKeyListener("keydown", trackShift);
+                removeKeyListener("keyup", trackShift);
+            },
             addContextMenuItem("message", {
                 icon: "icons/Retry.svg",
                 id: "vc-repeat",
                 label: "Repeat",
                 after: "Reply",
+                render: () => ({ label: shift ? "Repeat and Reply" : "Repeat" }),
                 onClick: repeatTarget,
             }),
             addMessagePopoverButton("repeat-message", {

@@ -1,14 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iced_x86::{Mnemonic, OpKind, Register};
+use iced_x86::{Mnemonic, OpKind};
 
-use super::locate::{OUTSIDE_CALLS, external_callees_of, functions_referencing, read_u32, x86_code, x86_entry};
+use super::locate::{OUTSIDE_CALLS, functions_referencing, read_u32, x86_code, x86_entry};
 use crate::api::settings_model;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Ins};
+use crate::utils::flow::{self, Returns, State, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Image, Slots};
+use crate::utils::ops::{self, Flags, Insn, Mem, Op, Operand, Reg, Target};
 
 static NO_MOSAIC_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NO_MOSAIC_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -57,97 +60,6 @@ enum HostCall {
     Dealloc,
 }
 
-fn x86_host_calls(image: &Image, abi: Abi, start: usize, end: usize) -> Vec<(HostCall, usize)> {
-    let args = match abi {
-        Abi::Win64 => [Register::RCX, Register::RDX, Register::R8],
-        Abi::SysV | Abi::Arm64 => [Register::RDI, Register::RSI, Register::RDX],
-    };
-    let mut known: BTreeMap<Register, u64> = BTreeMap::new();
-    let mut pushed = None;
-    let mut out = Vec::new();
-    for ins in x86_code(image, start, end) {
-        let written =
-            (ins.op_count() > 0 && ins.op0_kind() == OpKind::Register).then(|| ins.op0_register().full_register());
-        match ins.mnemonic() {
-            Mnemonic::Push if ins.op0_kind() != OpKind::Register => {
-                pushed = Some(ins.immediate(0));
-                continue;
-            }
-            Mnemonic::Pop => {
-                if let (Some(reg), Some(value)) = (written, pushed) {
-                    known.insert(reg, value);
-                }
-            }
-            Mnemonic::Mov if ins.op1_kind() == OpKind::Register => {
-                let value = known.get(&ins.op1_register().full_register()).copied();
-                if let Some(reg) = written {
-                    match value {
-                        Some(value) => known.insert(reg, value),
-                        None => known.remove(&reg),
-                    };
-                }
-            }
-            Mnemonic::Mov
-                if matches!(
-                    ins.op1_kind(),
-                    OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
-                ) =>
-            {
-                if let Some(reg) = written {
-                    known.insert(reg, ins.immediate(1));
-                }
-            }
-            Mnemonic::Call => {
-                let target = image.branch_target(&ins, Slots::InImage);
-                let value = |reg: Register| known.get(&reg).copied();
-                if let Some(target) = target {
-                    if value(args[0]) == Some(ALIGN as u64) && value(args[1]).is_some() {
-                        out.push((HostCall::Alloc, target));
-                    } else if value(args[2]) == Some(ALIGN as u64) && value(args[1]).is_some() {
-                        out.push((HostCall::Dealloc, target));
-                    }
-                }
-                known.clear();
-            }
-            _ => {
-                if let Some(reg) = written {
-                    known.remove(&reg);
-                }
-            }
-        }
-        pushed = None;
-    }
-    out
-}
-
-fn arm64_host_call(image: &Image, thunk: usize) -> Option<(HostCall, usize)> {
-    let mut known = BTreeMap::new();
-    let mut pc = thunk;
-    for _ in 0..6 {
-        match arm64::decode(read_u32(image, pc)?, pc) {
-            Ins::B(target) => {
-                let value = |reg: u8| known.get(&reg).copied();
-                if value(0) == Some(ALIGN) && value(1).is_some() {
-                    return Some((HostCall::Alloc, target));
-                }
-                if value(2) == Some(ALIGN) && value(1).is_some() {
-                    return Some((HostCall::Dealloc, target));
-                }
-                pc = target;
-                continue;
-            }
-            Ins::Load { rt, rn, .. } if rt == rn => {}
-            Ins::Mov { rd, imm } if imm <= u16::MAX as u64 => {
-                known.insert(rd, imm as usize);
-            }
-            Ins::Nop => {}
-            _ => return None,
-        }
-        pc += 4;
-    }
-    None
-}
-
 pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
     let notices = functions_referencing(image, b"clip-message-notice");
     if notices.is_empty() {
@@ -159,21 +71,20 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
             return false;
         };
         if image.arm64 {
-            let words: Vec<Ins> = (start..end)
+            let row_height = u64::from(173.0f32.to_bits());
+            return (start..end)
                 .step_by(4)
                 .filter_map(|pc| Some(arm64::decode(read_u32(image, pc)?, pc)))
-                .collect();
-            return words.windows(10).any(|w| {
-                matches!(
-                    w[0],
-                    Ins::Add {
-                        rd: 31,
-                        imm: -4,
-                        flags: true,
-                        ..
+                .any(|ins| matches!(ins, Ins::Mov { imm, .. } if imm == row_height))
+                && flow::walk(image, start, end, |insn, state| match insn.flags {
+                    Flags::Compared(compared)
+                        if state.operand(compared.lhs) == Value::Argument(1) && compared.rhs == Operand::Imm(4) =>
+                    {
+                        ControlFlow::Break(())
                     }
-                ) && w[1..].iter().any(|ins| matches!(ins, Ins::Br(_)))
-            });
+                    _ => ControlFlow::Continue(()),
+                })
+                .is_some();
         }
         let body = x86_code(image, start, end);
         body.windows(8).any(|w| {
@@ -212,26 +123,47 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
     let (start, end) = image
         .function_bounds(layout_mosaic)
         .ok_or("layout_mosaic has no bounds")?;
-    let calls: Vec<(HostCall, usize)> = if image.arm64 {
-        external_callees_of(image, layout_mosaic)
-            .into_iter()
-            .filter_map(|thunk| arm64_host_call(image, thunk))
-            .collect()
-    } else {
-        let abi = arguments::abi(image).map_err(|refusal| refusal.describe("layout_mosaic"))?;
-        let mut calls = x86_host_calls(image, abi, start, end);
-        // Windows keeps the cleanup that frees the rows in funclets right after the function.
-        let mut at = end;
-        while let Some((funclet, next)) = image.function_bounds(at).filter(|&(s, _)| s == at).filter(|&(s, _)| {
-            x86_code(image, s, s + 5)
-                .first()
-                .is_some_and(|ins| ins.memory_base() == Register::RSP && ins.op1_register() == Register::RDX)
-        }) {
-            calls.extend(x86_host_calls(image, abi, funclet, next));
-            at = next;
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("layout_mosaic"))?;
+    // Windows keeps the cleanup that frees the rows in funclets right after the function.
+    let (mut funclets, mut at) = (Vec::new(), end);
+    while abi == Abi::Win64
+        && let Some(funclet) = image.function_bounds(at).filter(|&(s, _)| s == at)
+        && let Some(first) = ops::code(image, at, at + 16).first().copied()
+        && let Op::Store {
+            src: Operand::Reg(spilled),
+            mem: Mem {
+                base: Some(Reg::SP), ..
+            },
+            ..
+        } = first.op
+        && spilled == flow::argument_registers(abi)[1]
+    {
+        funclets.push(funclet);
+        at = funclet.1;
+    }
+    let mut calls = Vec::new();
+    let visit = |insn: &Insn, state: &State| {
+        let target = match insn.op {
+            Op::Call(Target::Direct(target)) => Some(target),
+            Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InImage),
+            _ => None,
+        };
+        if let Some(target) = target
+            && let (first, Value::Constant(second)) = (state.argument(0), state.argument(1))
+        {
+            if matches!(first, Value::Constant(size) if size > ALIGN as u64) && second == ALIGN as u64 {
+                calls.push((HostCall::Alloc, target));
+            } else if state.argument(2) == Value::Constant(ALIGN as u64) {
+                calls.push((HostCall::Dealloc, target));
+            }
         }
-        calls
+        ControlFlow::<()>::Continue(())
     };
+    if image.arm64 {
+        flow::walk_outlined(image, Returns::InRegister, start, end, visit);
+    } else {
+        flow::walk_funclets(image, Returns::InRegister, (start, end), &funclets, visit);
+    }
     let unique = |kind: HostCall| -> Vec<usize> {
         calls
             .iter()
@@ -277,13 +209,13 @@ fn single_rows(
         return false;
     }
 
-    // SAFETY: both were read from layout_mosaic's own calls to Phoenix's allocator, (align, size) and (ptr, size, align).
+    // SAFETY: both were read from layout_mosaic's own calls to Phoenix's allocator, (size, align) and (ptr, size, align).
     let host_alloc: extern "C-unwind" fn(usize, usize) -> *mut u8 = unsafe { std::mem::transmute(alloc_addr) };
     // SAFETY: as above.
     let host_dealloc: extern "C-unwind" fn(*mut u8, usize, usize) = unsafe { std::mem::transmute(dealloc_addr) };
     let row_size = core::mem::size_of::<MosaicRow>();
     let out_bytes = len * row_size;
-    let out_ptr = host_alloc(ALIGN, out_bytes) as *mut MosaicRow;
+    let out_ptr = host_alloc(out_bytes, ALIGN) as *mut MosaicRow;
     if out_ptr.is_null() {
         return false;
     }
@@ -343,19 +275,22 @@ fn single_rows(
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_no_mosaic_entry",
+    ".globl {eq_no_mosaic_entry}",
     ".p2align 2",
-    "_eq_no_mosaic_entry:",
+    "{eq_no_mosaic_entry}:",
     "    mov x2, x8",
-    "    b _eq_no_mosaic_detour",
-    ".globl _eq_call_no_mosaic_tramp",
+    "    b {eq_no_mosaic_detour}",
+    ".globl {eq_call_no_mosaic_tramp}",
     ".p2align 2",
-    "_eq_call_no_mosaic_tramp:",
+    "{eq_call_no_mosaic_tramp}:",
     "    mov x16, x0",
     "    mov x8, x1",
     "    mov x0, x2",
     "    mov x1, x3",
     "    br x16",
+    eq_no_mosaic_entry = sym eq_no_mosaic_entry,
+    eq_no_mosaic_detour = sym eq_no_mosaic_detour,
+    eq_call_no_mosaic_tramp = sym eq_call_no_mosaic_tramp,
 );
 
 #[cfg(target_arch = "aarch64")]

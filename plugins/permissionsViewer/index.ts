@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addProfileSection } from "@api/ProfileSections";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -142,13 +142,10 @@ function sortRoles(roles: Role[]): Role[] {
 
 function sortPermissionOverwrites(overwrites: Overwrite[], roles: Role[]): Overwrite[] {
     const positions = new Map(roles.map(role => [role.id, role.position]));
-    const lowestFirst = Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.LowestRole;
     return [...overwrites].sort((a, b) => {
         if (a.type !== b.type) return a.type - b.type;
         if (a.type === 0 && b.type === 0) {
-            const posA = positions.get(a.id) ?? -Infinity;
-            const posB = positions.get(b.id) ?? -Infinity;
-            return lowestFirst ? posA - posB : posB - posA;
+            return (positions.get(b.id) ?? -Infinity) - (positions.get(a.id) ?? -Infinity);
         }
         return 0;
     });
@@ -181,15 +178,15 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
             } else {
                 rowChildren.push({ type: "avatar", userId: entry.id, name: entry.name, size: 20 });
             }
-            const displayLabel = entry.kind === "owner" ? "@owner 👑" : truncate(entry.name, 20);
             rowChildren.push({
                 type: "text",
-                text: displayLabel,
+                text: entry.kind === "owner" ? "@owner" : truncate(entry.name, 20),
                 size: 14,
                 weight: isActive ? 600 : 400,
                 color: "text",
-                flexGrow: 1,
+                flexGrow: entry.kind === "owner" ? 0 : 1,
             });
+            if (entry.kind === "owner") rowChildren.push({ type: "icon", icon: "icons/Crown.svg", size: 18 });
             return {
                 type: "row",
                 align: "center",
@@ -231,17 +228,6 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
                     { type: "perm_icon", state },
                     { type: "text", text: spec.title, size: 14, color: "text", flexGrow: 1 },
                     { type: "info_icon", id: `perm-${bitIdx}`, tooltip: spec.description },
-                ],
-            });
-        }
-
-        if (permRows.length === 0) {
-            permRows.push({
-                type: "stack",
-                align: "center",
-                paddingY: 36,
-                children: [
-                    { type: "text", text: "No explicit permission overrides.", size: 14, color: "muted" },
                 ],
             });
         }
@@ -292,7 +278,74 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
     });
 }
 
-async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "channel" | "user") {
+function openUserPermissionsModal(memberRoles: Role[], isOwner: boolean, entries: PermissionEntry[], header: string): void {
+    const buildBody = (): Equicord.UiNode => {
+        const highestFirst = Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.HighestRole;
+        const userRoles = sortRoles(memberRoles);
+        const granted: { title: string; roleName: string; colorHex: string; position: number; }[] = [];
+        if (isOwner) granted.push({ title: "Server Owner", roleName: "Owner", colorHex: "#99aab5", position: Infinity });
+        for (const bitIdx of PERMISSION_BITS) {
+            const bit = 1n << BigInt(bitIdx);
+            const role = userRoles.find(r => (bits(r.permissions) & bit) === bit);
+            if (role) granted.push({ title: PERMISSION_SPECS[bitIdx].title, roleName: role.name, colorHex: roleColorHex(role.color), position: role.position });
+        }
+        granted.sort((a, b) => b.position - a.position);
+
+        return {
+            type: "stack",
+            gap: 12,
+            children: [
+                {
+                    type: "row",
+                    justify: "end",
+                    gap: 8,
+                    children: [
+                        { type: "button", id: "pv-sort", label: "", tooltip: `Sorting by ${highestFirst ? "Highest Role" : "Lowest Role"}`, icon: highestFirst ? "icons/ArrowSmallUp.svg" : "icons/ArrowSmallDown.svg", variant: "secondary", size: "small", action: "sort" },
+                        { type: "button", id: "pv-details", label: "", tooltip: "Role Details", icon: "icons/MoreHorizontal.svg", variant: "secondary", size: "small", action: "details" },
+                    ],
+                },
+                {
+                    type: "row",
+                    wrap: true,
+                    gap: 4,
+                    children: granted.map(({ title, roleName, colorHex }) => ({
+                        type: "row",
+                        align: "center",
+                        gap: 4,
+                        paddingX: 6,
+                        paddingY: 2,
+                        radius: 4,
+                        border: true,
+                        children: [
+                            { type: "dot", color: colorHex, size: 12 },
+                            { type: "text", text: title, size: 12, weight: 500, color: "text" },
+                            { type: "info_icon", tooltip: `Granted By ${roleName}` },
+                        ],
+                    })),
+                },
+            ],
+        };
+    };
+
+    const modal = openModal({
+        title: "Permissions",
+        size: "md",
+        body: buildBody(),
+        onAction(action) {
+            if (action === "sort") {
+                settings.store.permissionsSortOrder = Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.HighestRole
+                    ? PermissionsSortOrder.LowestRole
+                    : PermissionsSortOrder.HighestRole;
+                modal.update({ body: buildBody() });
+            } else if (action === "details") {
+                modal.close();
+                openRolesAndUsersPermissionsModal(entries, header);
+            }
+        },
+    });
+}
+
+async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "channel" | "user" | "profile") {
     const channel = event.channelId
         ? ChannelStore.getChannel(event.channelId) ?? await RestAPI.get(`/channels/${event.channelId}`).then(res => res.body).catch(() => undefined)
         : undefined;
@@ -306,7 +359,7 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
     const guild = cachedGuild?.roles?.length
         ? cachedGuild
         : await RestAPI.get(`/guilds/${guildId}`).then(res => res.body).catch(() => cachedGuild);
-    const roles = sortRoles(Array.isArray(guild?.roles) ? guild.roles : []);
+    const roles: Role[] = Array.isArray(guild?.roles) ? [...guild.roles].sort((a: Role, b: Role) => b.position - a.position) : [];
     const isThread = channel?.type === 10 || channel?.type === 11 || channel?.type === 12;
     const permissionChannel = isThread && channel?.parent_id
         ? ChannelStore.getChannel(channel.parent_id)
@@ -348,7 +401,7 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         return;
     }
 
-    if (scope === "user") {
+    if (scope === "user" || scope === "profile") {
         const userId = event.userId;
         if (!userId) return;
         const cachedMember = guild?.members?.find((member: any) => member?.user?.id === userId || member?.user_id === userId);
@@ -373,7 +426,7 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         const assigned = new Set<string>(member?.roles ?? []);
         const memberRoles = roles.filter(role => role.id === guildId || assigned.has(role.id));
         const user = UserStore.getUser(userId) ?? member?.user;
-        const header = member?.nick || user?.global_name || user?.username || userId;
+        const header = member?.nick || user?.username || userId;
         const entries: PermissionEntry[] = memberRoles.map(role => ({
             kind: "role",
             id: role.id,
@@ -390,7 +443,8 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
                 permissions: ALL_PERMISSIONS,
             });
         }
-        openRolesAndUsersPermissionsModal(entries, header);
+        if (scope === "profile") openUserPermissionsModal(memberRoles, isOwner, entries, header);
+        else openRolesAndUsersPermissionsModal(entries, header);
         return;
     }
 
@@ -405,6 +459,25 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
     openRolesAndUsersPermissionsModal(entries, guild?.name || guildId);
 }
 
+function makeContextMenuPatch(childId: string | string[], scope: "guild" | "channel" | "user"): NavContextMenuPatchCallback {
+    return (children, context) => {
+        const { channelId, guildId, userId } = context;
+        if (scope === "guild" && !guildId) return;
+        if (scope === "user" && (!userId || !guildId)) return;
+        if (scope === "channel" && (!channelId || !guildId && ChannelStore.getChannel(channelId))) return;
+        const item = {
+            id: "perm-viewer-permissions",
+            label: "View Permissions",
+            onClick: (event: Equicord.UiClickEvent) => void showPermissions({ ...event, ...context }, scope),
+        };
+        const group = findGroupChildrenByChildId(childId, children);
+        if (group) group.push(item);
+        else children.splice(-1, 0, [item]);
+    };
+}
+
+const guildContextMenuPatch = makeContextMenuPatch("privacy", "guild");
+
 definePlugin({
     name: "PermissionsViewer",
     description: "View the permissions a user or channel has, and the roles of a server",
@@ -413,41 +486,22 @@ definePlugin({
     isVencord: true,
     settings,
 
+    contextMenus: {
+        "user-context": makeContextMenuPatch("roles", "user"),
+        "channel-context": makeContextMenuPatch(["mute-channel", "unmute-channel"], "channel"),
+        "guild-context": guildContextMenuPatch,
+        "guild-header-popout": guildContextMenuPatch,
+    },
+
     start() {
         cleanups.push(
-            addContextMenuItem("guild-context", {
-                id: "vc-view-guild-perms",
-                label: "View Permissions",
-                after: ["Privacy Settings", "Edit Server Profile", "Notification Settings"],
-                requires: "guild",
-                onClick: event => void showPermissions(event, "guild"),
-            }),
-            addContextMenuItem("guild-header-popout", {
-                id: "vc-view-guild-header-perms",
-                label: "View Permissions",
-                after: ["Privacy Settings", "Edit Server Profile", "Notification Settings"],
-                requires: "guild",
-                onClick: event => void showPermissions(event, "guild"),
-            }),
-            addContextMenuItem("channel-context", {
-                id: "vc-view-channel-perms",
-                label: "View Permissions",
-                after: ["Notification Settings", "Mute Channel", "Unmute Channel"],
-                render: ({ channelId, guildId }) => channelId && (guildId || !ChannelStore.getChannel(channelId)) ? {} : null,
-                onClick: event => void showPermissions(event, "channel"),
-            }),
-            addContextMenuItem("user-context", {
-                id: "vc-view-user-perms",
-                label: "View Permissions",
-                after: ["Roles", "Change Nickname", "Message"],
-                render: ({ userId, guildId }) => userId && guildId ? {} : null,
-                onClick: event => void showPermissions(event, "user"),
-            }),
             addProfileSection("vc-profile-view-perms", {
+                location: "roles",
+                iconOnly: true,
                 icon: "icons/Shield.svg",
                 label: "View Permissions",
                 tooltip: "View Permissions",
-                onClick: event => void showPermissions(event, "user"),
+                onClick: event => void showPermissions(event, "profile"),
             }),
         );
     },

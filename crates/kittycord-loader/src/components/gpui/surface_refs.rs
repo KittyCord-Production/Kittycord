@@ -52,6 +52,8 @@ struct Frame {
     focus: Option<FocusFrame>,
     targets: Option<TargetFrame>,
     own: HashSet<usize>,
+    generated: HashMap<usize, std::rc::Rc<super::surface_css::GeneratedStyle>>,
+    generated_drawables: HashSet<usize>,
 }
 
 struct Window {
@@ -221,7 +223,36 @@ impl Frame {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn generated_style(identity: usize) -> Option<std::rc::Rc<super::surface_css::GeneratedStyle>> {
+    CURRENT.with_borrow(|current| current.as_ref()?.generated.get(&identity).cloned())
+}
+
+pub(super) fn register_generated(identity: usize, drawable: usize, style: super::surface_css::GeneratedStyle) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(frame) = current {
+            frame.own.insert(identity);
+            frame.generated.insert(identity, std::rc::Rc::new(style));
+            frame.generated_drawables.insert(drawable);
+        }
+    });
+}
+
+pub(super) fn is_generated(drawable: usize) -> bool {
+    CURRENT.with_borrow(|current| {
+        current
+            .as_ref()
+            .is_some_and(|frame| frame.generated_drawables.contains(&drawable))
+    })
+}
+
+pub(super) fn css_zoom() -> f32 {
+    let Some(window) = CURRENT.with_borrow(|frame| frame.as_ref().map(|f| f.window)) else {
+        return 1.0;
+    };
+    // SAFETY: the frame borrows the Window until draw returns.
+    unsafe { super::surface_scene::css_zoom(window) }.unwrap_or_else(super::locate::zoom)
+}
+
 pub(super) fn drawing() -> bool {
     CURRENT.with_borrow(Option::is_some)
 }

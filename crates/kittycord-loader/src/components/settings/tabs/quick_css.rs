@@ -30,6 +30,13 @@ pub(super) fn open() {
     }
 }
 
+pub(super) fn customize() {
+    match editor_url() {
+        Ok(url) => open_target(OsStr::new(&format!("{url}#themes"))),
+        Err(error) => notifications::show_with_kind(format!("Could not open theme settings: {error}"), 3),
+    }
+}
+
 fn editor_url() -> Result<String, String> {
     let mut current = CURRENT_URL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(url) = current.as_ref() {
@@ -103,10 +110,24 @@ fn version(css: &str) -> String {
     format!("\"{:016x}\"", hash.finish())
 }
 
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use crate::components::gpui::surface_css::diagnostics;
+#[cfg(not(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
+fn diagnostics(_: &str) -> Vec<(u32, String)> {
+    Vec::new()
+}
+
 fn state() -> Page {
     let css = styles::get_quick_css();
     let body = json!({
         "version": version(&css),
+        "issues":diagnostics(&css),
         "css": css,
         "light": styles::host_light_mode(),
         "enabled": settings_model::get("useQuickCss"),
@@ -144,7 +165,13 @@ fn save(request: &mut Request) -> Page {
         #[cfg(windows)]
         crate::components::gpui::redraw_workspace();
     }
-    response(200, TEXT, version(&css).into_bytes())
+    response(
+        200,
+        "application/json",
+        json!({"version":version(&css),"issues":diagnostics(&css)})
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 fn serve(request: &mut Request, address: &str, origin: &str, prefix: &str) -> Page {
@@ -162,6 +189,26 @@ fn serve(request: &mut Request, address: &str, origin: &str, prefix: &str) -> Pa
         (&Method::Get, "css-worker.js") => response(200, SCRIPT, &asset!("css-worker.js")[..]),
         (&Method::Get, "LICENSE") => response(200, TEXT, &asset!("LICENSE")[..]),
         (&Method::Get, "ThirdPartyNotices.txt") => response(200, TEXT, &asset!("ThirdPartyNotices.txt")[..]),
+        (&Method::Get, "options") => response(
+            200,
+            "application/json",
+            styles::options::options().to_string().into_bytes(),
+        ),
+        (&Method::Put, "options") if header(request, "Origin") == Some(origin) => {
+            if request.body_length().is_none_or(|v| v > 16384) {
+                return error(413, "Theme setting too large.");
+            }
+            if serde_json::from_reader(request.as_reader().take(16385))
+                .ok()
+                .and_then(|v| styles::options::change(&v))
+                .is_none()
+            {
+                return error(400, "Invalid theme setting. Check the theme or icon pack.");
+            }
+            #[cfg(windows)]
+            crate::components::gpui::redraw_workspace();
+            response(200, TEXT, "Saved".as_bytes())
+        }
         (&Method::Get, "state") => state(),
         (&Method::Put, "state") if header(request, "Origin") == Some(origin) => save(request),
         (&Method::Put, "state") => error(403, "Open the QuickCSS editor from Kittycord."),

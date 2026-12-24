@@ -2,7 +2,6 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { readClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const remoteAuth = "/users/@me/remote-auth";
@@ -37,10 +36,7 @@ function cancelHandshake(token: string) {
 async function beginSession(input: string) {
     if (!active || pending) return;
     const fingerprint = tokenRegex.exec(input.trim())?.[1];
-    if (!fingerprint) {
-        showToast?.("Paste a login QR link from discord.com (https://discord.com/ra/...).", "warning");
-        return;
-    }
+    if (!fingerprint) return;
 
     cancelSession();
     const request = generation;
@@ -63,7 +59,6 @@ async function beginSession(input: string) {
     } catch {
         if (active && generation === request) {
             verifyState = "not_found";
-            showToast?.("Could not start Discord QR login. Generate a fresh QR code and try again.", "warning");
         }
     } finally {
         if (generation === request) pending = false;
@@ -85,13 +80,11 @@ async function approveSession() {
         });
         if (active && generation === request) {
             verifyState = "logged_in";
-            showToast?.("Discord QR login approved.", "success");
         }
     } catch {
         cancelHandshake(token);
         if (active && generation === request) {
             verifyState = "not_found";
-            showToast?.("Discord QR login failed or expired.", "warning");
         }
     } finally {
         if (generation === request) pending = false;
@@ -209,10 +202,7 @@ const settings = definePluginSettings({
             if (action === "review") void beginSession(link);
             if (action === "paste") {
                 const clip = readClipboard?.()?.trim() ?? "";
-                if (!clip) {
-                    showToast?.("Clipboard is empty.", "warning");
-                    return;
-                }
+                if (!clip) return;
                 link = clip;
                 void beginSession(clip);
             }

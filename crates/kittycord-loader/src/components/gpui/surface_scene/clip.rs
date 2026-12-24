@@ -17,13 +17,6 @@ impl MaskStack {
         self.pointer
     }
 
-    #[cfg(test)]
-    pub(in crate::components::gpui) fn resolve(image: &Image) -> Option<Self> {
-        let replay = super::Replay::locate(image)?;
-        let sprites = super::sprite::SpritePaint::locate(image, replay.entry)?;
-        Self::locate(image, sprites.insertion)
-    }
-
     pub(super) unsafe fn viewport_size(self, window: usize) -> Option<[f32; 2]> {
         // SAFETY: the caller borrows the live Window and locate verified the viewport field.
         let size = unsafe { ((window + self.viewport) as *const [f32; 2]).read_unaligned() };
@@ -32,20 +25,21 @@ impl MaskStack {
             .then_some(size)
     }
 
-    pub(super) fn locate(image: &Image, insertion: usize) -> Option<Self> {
+    pub(in crate::components::gpui) fn resolve(image: &Image) -> Option<Self> {
         let roots = image
             .find("window root".as_bytes())
             .into_iter()
             .flat_map(|label| image.lea_refs(label))
             .filter_map(|reference| image.function_start(reference));
-        let entries: BTreeSet<_> = roots
-            .chain(
-                image
-                    .callers(insertion)
-                    .into_iter()
-                    .filter_map(|reference| image.function_start(reference)),
-            )
-            .collect();
+        let windows = ["gpui-pre/src/window.rs", "gpui/src/window.rs"]
+            .into_iter()
+            .flat_map(|file| image.functions_in_file(file.as_bytes()))
+            .map(|(start, _)| start);
+        let mut entries = BTreeSet::new();
+        for entry in roots.chain(windows) {
+            entries.insert(entry);
+            entries.extend(image.callees(entry, crate::utils::image::Callees::CALLS));
+        }
         let mut masks = BTreeSet::new();
         for entry in entries {
             if image.arm64 {
@@ -305,31 +299,38 @@ fn arm_masks<'a>(image: &'a Image, code: &'a [(usize, Ins)]) -> impl Iterator<It
             return None;
         }
         let fallback = code.binary_search_by_key(&empty, |(pc, _)| *pc).ok()?;
-        let fields: Vec<i64> = code[fallback..]
-            .windows(2)
-            .take(8)
-            .filter_map(|ops| match *ops {
-                [
-                    (_, Ins::Mov { rd: offset, imm }),
-                    (
-                        _,
-                        Ins::AddReg {
-                            rd, rn, rm, sub: false, ..
-                        },
-                    ),
-                ] if rn == window && rm == offset && rd == offset => i64::try_from(imm).ok(),
-                [
-                    (
-                        _,
-                        Ins::Add {
-                            rn, imm, flags: false, ..
-                        },
-                    ),
+        let mut base = window;
+        let mut page = 0;
+        let mut fields = Vec::new();
+        for ops in code[fallback..].windows(2).take(8) {
+            match (ops[0].1, ops[1].1) {
+                (
+                    Ins::Mov { rd: offset, imm },
+                    Ins::AddReg {
+                        rd, rn, rm, sub: false, ..
+                    },
+                ) if rn == window && rm == offset && rd == offset => fields.push(i64::try_from(imm).ok()?),
+                (
+                    Ins::Add {
+                        rd,
+                        rn,
+                        imm,
+                        flags: false,
+                    },
                     _,
-                ] if rn == window => Some(imm),
-                _ => None,
-            })
-            .collect();
+                ) if rn == window && imm >= 4096 && imm % 4096 == 0 => {
+                    base = rd;
+                    page = imm;
+                }
+                (
+                    Ins::Add {
+                        rn, imm, flags: false, ..
+                    },
+                    _,
+                ) if rn == base => fields.push(page + imm),
+                _ => {}
+            }
+        }
         let viewport = *fields.iter().find(|&&x| fields.contains(&(x + 4)))?;
         Some(MaskStack {
             pointer: usize::try_from(pointer).ok()?,

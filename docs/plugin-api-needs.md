@@ -24,21 +24,18 @@ Covers the 120 reference plugins that have no webpack patches. Their ports match
 
 ### Context menus
 
-- Row label color (only default, brand, danger): lastActive
-- The clicked role, emoji, sticker, image or activity in the menu context: showRolesInChat, betterRoleContext, expressionManager, copyEmojiMarkdown
-- Text selection: replaceGoogleSearch
+- Verify LastActive label color (`#aa6746`) on channel, thread and user menus, including hover.
+- Verify activity and role settings targets, expressions without a dynamic Copy ID row and images without a Copy Attachment ID row: showRolesInChat, betterRoleContext, expressionManager, copyEmojiMarkdown
 
 ### Input
 
-- Whether a text input has focus (binds without a modifier are ignored): randomVoice, channelTabs number keys; key events are Windows only. Still blocked for other reasons: keyboardNavigation, quickThemeSwitcher, toggleVideoBind, quickReply, f8break
-- Mouse up and aux click events (the `base` surface only has mouse down): noMiddleClickPaste; messageClickActions also needs message targets
-- Wheel events (idle activity): idleAutoRestart
+- On macOS, Windows arm64 and Linux arm64, key events are passive only. randomVoice and channelTabs need cancellable keydown and text focus on these platforms. keyboardNavigation, quickThemeSwitcher, quickReply and f8break have other blockers.
+- Message targets on mouse up and aux click events: messageClickActions
 
 ### Composer
 
-- Read the draft and its uploads: previewMessage, draftNavigator
-- Insert or replace text from a modal or menu: sendTimestamps, quickMention, triviaAI, voiceChatUtils
-- Pending reply: spotifyShareCommands, customCommands, quickReply
+- Read the uploads waiting in the composer: previewMessage
+- Read, set and clear the reply target and mention toggle before sending: quickReply
 - Async `onBeforeMessageSend` (the port cancels and resends): translate
 - Drop a cancelled send without leaving a failed message: messageBurst
 
@@ -46,46 +43,23 @@ Covers the 120 reference plugins that have no webpack patches. Their ports match
 
 - Add an attachment to the composer: petpet, quoter, sekaiStickers, remix, gifMaker
 - Replace files on upload, drop or paste: autoZipper
-- File picker that returns bytes: addAttachments, customSounds
-- Save binary files and zips: downloadAllAttachments, guildPickerDumper, gifMaker
-- Canvas, image decode, GIF encode: petpet, quoter, sekaiStickers, remix, gifMaker
+- Custom fonts and arbitrary rotation for quoter and sekaiStickers. Brush paths, cropping and pointer input for remix. Google Fonts, speech bubbles and video frames for gifMaker.
 
 ### Voice
 
-- Self mute and deafen state and actions: micLoopbackTester, randomVoice, orbolayBridge
-- Video toggle: toggleVideoBind
-- Speaking events: orbolayBridge
 - followVoiceUser and voiceRejoin join with gateway op 4, untested against Phoenix's voice connection
 
 ### Client state and actions
 
-- Streamer mode state and toggle: streamerModeOnStream, orbolayBridge
 - Open the Quick Switcher: serverSearch
-- Relative timestamp rounding: dontRoundMyTimestamps
-- Local activity (op 3 replaces all activities): richPresence
-- Frecency `favoriteGifs`: saveFavoriteGIFs
-- User and member profile store: copyProfileColors
-- Messages already on screen in the message store (`getMessage` and `getMessages` came back empty for #general in a live run): unsuppressEmbeds, triviaAI, translate and other menu rows that check message content
-- Channel select event, messages loaded event: messageFetchTimer, recentDMSwitcher
-- List every plugin with its setting definitions: newPluginsManager
 - OAuth2 authorize modal: reviewDB, themeLibrary, streaks
 
 ### UI
 
-- Settings tab entries and opening one from the toolbox: iconViewer, startupTimings, themeLibrary
-- Settings nodes: password input, needs a masked mode on Phoenix's text field (triviaAI), color picker popout (the color node is a swatch and hex field), draggable slider (the slider node is marker buttons), about slot (followVoiceUser, musicRichPresence), typed values for COMPONENT settings (vcNarrator, keyboardNavigation), expandable section and multiline input (customCommands), plugin card (newPluginsManager), checkbox in confirm (translate)
-- Modal nodes: code block (viewRaw), image (biggerStreamPreview, serverInfo), rendered markdown (sendTimestamps)
-- Badge style, badge context menu, invite modal: friendshipRanks, globalBadges
-- Toast position, opacity, image and onClick: toastNotifications
-- Full window overlay with cursor position: snowfall, cursorBuddy, partyMode
-- `chatBarButtonWrapper`: hideChatButtons
-- Dynamic toolbox labels: idleAutoRestart
-- Async re-render of accessories and image icons on buttons: songLink
-
-### Audio
-
-- PCM mixing and pitch shift: animalese
-- Discord's soundpack list: customSounds
+- Navigate the full settings window from the toolbox. IconViewer and ThemeLibrary open their tabs in a GPUI modal. How to open an Kittycord page through `user_settings::OpenUserSettings` remains unverified.
+- Allow text selection in viewRaw code blocks.
+- Verify live overlay rendering for snowfall, cursorBuddy and partyMode on Windows arm64, Linux arm64 and Intel Mac. Check cursor alignment, idle redraw and click-through.
+- Verify hideChatButtons on Linux and Windows arm64 in a running client. Both passed offline composer checks. Verify other native actions before suppressing the toggle.
 
 ## Not ported
 

@@ -179,7 +179,7 @@ function attachToneAccessory(msg: Record<string, any>): void {
             text: summary,
             tooltip: summary,
             onClick() {
-                const lines = found.map(t => `• ${prefix}${t.code} — ${t.meaning}`);
+                const lines = found.map(t => `• ${prefix}${t.code} - ${t.meaning}`);
                 showAlert("Tone Indicators in Message", lines.join("\n"));
             },
         },

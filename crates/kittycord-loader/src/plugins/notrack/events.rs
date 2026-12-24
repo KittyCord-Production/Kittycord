@@ -121,8 +121,8 @@ extern "C-unwind" fn track_detour(
 // Stack arguments sit above `sp`, so tail-branching after updating `x0` keeps all 13 arguments intact.
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_track_entry",
-    "_eq_track_entry:",
+    ".globl {eq_track_entry}",
+    "{eq_track_entry}:",
     "stp x29, x30, [sp, #-96]!",
     "mov x29, sp",
     "stp x0, x1, [sp, #16]",
@@ -131,7 +131,7 @@ core::arch::global_asm!(
     "stp x6, x7, [sp, #64]",
     "str x8, [sp, #80]",
     "add x0, sp, #16",
-    "bl _eq_track_prepare",
+    "bl {eq_track_prepare}",
     "mov x9, x0",
     "ldr x8, [sp, #80]",
     "ldp x6, x7, [sp, #64]",
@@ -140,6 +140,8 @@ core::arch::global_asm!(
     "ldp x0, x1, [sp, #16]",
     "ldp x29, x30, [sp], #96",
     "br x9",
+    eq_track_entry = sym eq_track_entry,
+    eq_track_prepare = sym eq_track_prepare,
 );
 
 #[cfg(target_arch = "aarch64")]

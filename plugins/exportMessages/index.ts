@@ -1,4 +1,3 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import { saveJson } from "@api/Files";
 import { addHeaderBarButton } from "@api/HeaderBar";
 import { showNotification } from "@api/Notifications";
@@ -19,7 +18,6 @@ interface ContactEntry {
 
 const contacts = new Map<string, ContactEntry>();
 
-let removeMessageMenu: (() => void) | null = null;
 let removeContactsBtn: (() => void) | null = null;
 
 function formatTag(username: string, discriminator?: string): string {
@@ -160,28 +158,26 @@ definePlugin({
     authors: [EquicordDevs.veygax, EquicordDevs.dat_insanity],
     tags: ["Chat", "Utility"],
     settings,
+    contextMenus: {
+        "message": (children, context) => {
+            if (!context.messageId) return;
+            children.push([{
+                id: "export-message",
+                label: "Export Message",
+                async onClick() {
+                    const msg = await getContextMessage(context);
+                    if (msg) await exportSingleMessage(msg);
+                },
+            }]);
+        },
+    },
 
     start() {
         hydrateContactsFromStores();
         syncExportContactsButton(Boolean(settings.store.exportContacts));
-        removeMessageMenu = addContextMenuItem("message", {
-            icon: "icons/File.svg",
-            id: "export-message",
-            label: "Export Message",
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                if (!msg) {
-                    showToast?.("ExportMessages: could not load message.", "warning");
-                    return;
-                }
-                await exportSingleMessage(msg);
-            },
-        });
     },
 
     stop() {
-        removeMessageMenu?.();
-        removeMessageMenu = null;
         removeContactsBtn?.();
         removeContactsBtn = null;
         contacts.clear();

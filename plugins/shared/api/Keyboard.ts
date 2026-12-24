@@ -9,6 +9,7 @@ export interface KeyboardEvent {
     readonly shiftKey: boolean;
     readonly metaKey: boolean;
     readonly repeat: boolean;
+    readonly textInputFocused: boolean | null;
     readonly defaultPrevented: boolean;
     preventDefault(): void;
 }
@@ -77,6 +78,7 @@ function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive:
         shiftKey: data.shift,
         metaKey: data.meta,
         repeat: !!data.repeat,
+        textInputFocused: data.textInputFocused ?? null,
         get defaultPrevented() {
             return prevented;
         },

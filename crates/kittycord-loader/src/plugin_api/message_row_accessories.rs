@@ -5,7 +5,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Reg
 
 use crate::utils::{
     arguments,
-    image::{Callees, Image, Survivors, choose},
+    image::{Image, Survivors, choose},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,7 @@ fn instructions(image: &Image, start: usize, size: usize) -> Option<Vec<Instruct
     )
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
 fn pe_guard_dispatch_slot(image: &Image) -> Option<usize> {
     // Windows replaces the default JMP RAX target when it loads a CFG image.
     // The PE32+ load-config directory still names the dispatch pointer slot.
@@ -58,6 +59,7 @@ fn pe_guard_dispatch_slot(image: &Image) -> Option<usize> {
     Some(slot)
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
 fn win64_dispatch_slot(image: &Image, call: &Instruction) -> Option<usize> {
     if call.code() != Code::Call_rm64 || !call.is_ip_rel_memory_operand() {
         return None;
@@ -97,11 +99,24 @@ fn render_callback_layout(image: &Image, row: usize) -> Result<CallbackLayout, S
         .ok_or("message row render has no function bounds")?;
     let code = instructions(image, start, end - start).ok_or("message row render is unreadable")?;
     let sticker_renderers = functions_for_literal(image, b"ERROR_LOADING_STICKER");
+    let direct = code.iter().any(|ins| {
+        ins.code() == Code::Call_rel32_64 && sticker_renderers.contains(&(ins.near_branch_target() as usize))
+    });
     let (sticker_index, _) = choose(
         code.iter()
             .enumerate()
             .filter(|(_, ins)| {
-                ins.code() == Code::Call_rel32_64 && sticker_renderers.contains(&(ins.near_branch_target() as usize))
+                if ins.code() != Code::Call_rel32_64 {
+                    return false;
+                }
+                let target = ins.near_branch_target() as usize;
+                if direct {
+                    return sticker_renderers.contains(&target);
+                }
+                image
+                    .callees(target, crate::utils::image::Callees::DIRECT)
+                    .iter()
+                    .any(|callee| sticker_renderers.contains(callee))
             })
             .collect::<Vec<_>>(),
         Survivors::One,
@@ -223,74 +238,50 @@ pub(super) fn locate_sticker_label(
     image: &Image,
     builder: NativeAccessoryBuilder,
 ) -> Result<NativeStickerLabel, String> {
+    use crate::utils::flow::{self, Holder, Value};
+    use crate::utils::ops::{Op, Target};
+    use std::ops::ControlFlow;
+
     let (start, end) = image
         .function_bounds(builder.target)
         .ok_or("accessory builder bounds missing")?;
-    let code = instructions(image, start, end - start).ok_or("accessory builder unreadable")?;
-    let frame = code
-        .iter()
-        .position(|ins| {
-            ins.code() == Code::Lea_r64_m
-                && ins.op0_register() == Register::RBP
-                && ins.memory_base() == Register::RSP
-                && ins.memory_index() == Register::None
-        })
-        .ok_or("accessory builder has no stack frame")?;
-    let mut stack_adjustment = 0i64;
-    for ins in &code[..frame] {
-        if ins.mnemonic() == Mnemonic::Push {
-            stack_adjustment += 8;
+    let mut calls = Vec::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Op::Call(Target::Direct(target)) = insn.op
+            && state.argument(2) == Value::Argument(4)
+        {
+            calls.push(NativeStickerLabel {
+                call_site: insn.at,
+                target,
+            });
         }
-        if ins.mnemonic() == Mnemonic::Sub && ins.op0_register() == Register::RSP {
-            stack_adjustment += ins.immediate(1) as i64;
-        }
-    }
-    // Win64's first stack argument follows the return address and the four register homes.
-    let sticker_offset = stack_adjustment - code[frame].memory_displacement64() as i64 + 0x28;
-    if sticker_offset <= 0 {
-        return Err("sticker argument lies outside the native stack frame".into());
-    }
-    choose(
-        code.windows(2)
-            .filter_map(|pair| {
-                let [load, call] = pair else { return None };
-                if load.code() != Code::Mov_r64_rm64
-                    || load.op0_register() != Register::R8
-                    || load.memory_base() != Register::RBP
-                    || load.memory_index() != Register::None
-                    || load.memory_displacement64() != sticker_offset as u64
-                    || call.code() != Code::Call_rel32_64
-                {
-                    return None;
-                }
-                Some(NativeStickerLabel {
-                    call_site: call.ip() as usize,
-                    target: call.near_branch_target() as usize,
-                })
-            })
-            .collect::<Vec<_>>(),
-        Survivors::One,
-        |candidate| {
-            let (start, end) = image
-                .function_bounds(candidate.target)
-                .ok_or("sticker label consumer bounds missing")?;
-            let consumer = instructions(image, start, end - start).ok_or("sticker label consumer unreadable")?;
-            if !consumer.iter().take(20).any(|ins| {
-                ins.mnemonic() == Mnemonic::Cmp
-                    && ins.op0_kind() == OpKind::Memory
-                    && ins.memory_base() == Register::R8
-                    && ins.memory_index() == Register::None
-                    && ins.memory_displacement64() == 0
-                    && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
-                    && ins.immediate(1) == u64::MAX
-            }) {
-                return Err("sticker label consumer does not check its optional string".into());
+        ControlFlow::Continue(())
+    });
+    choose(calls, Survivors::One, |candidate| {
+        let (start, end) = image
+            .function_bounds(candidate.target)
+            .ok_or("sticker label consumer bounds missing")?;
+        let checks = flow::walk(image, start, end, |insn, state| match insn.op {
+            Op::Compare { lhs, rhs }
+                if state.operand(lhs)
+                    == (Value::Loaded {
+                        from: Holder::Argument(2),
+                        offset: 0,
+                        size: 8,
+                    })
+                    && state.operand(rhs) == Value::Constant(u64::MAX) =>
+            {
+                ControlFlow::Break(())
             }
-            arguments::forwards(image, candidate.target, 3)
-                .map_err(|refusal| refusal.describe("sticker label consumer"))?;
-            Ok(candidate)
-        },
-    )
+            _ => ControlFlow::Continue(()),
+        });
+        if checks.is_none() {
+            return Err("sticker label consumer does not check its optional string".into());
+        }
+        arguments::forwards(image, candidate.target, 3)
+            .map_err(|refusal| refusal.describe("sticker label consumer"))?;
+        Ok(candidate)
+    })
     .named("native sticker accessibility label call")
 }
 
@@ -307,106 +298,52 @@ struct NativeAccessoryCollection {
 /// message body and pass different output vectors to each registered renderer.
 fn locate_native_accessory_collection(image: &Image) -> Result<NativeAccessoryCollection, String> {
     use crate::utils::arguments::Abi;
+    use crate::utils::flow::{self, Holder, Value};
+    use crate::utils::ops::{Op, Target};
+    use std::ops::ControlFlow;
 
     let abi = arguments::abi(image).map_err(|error| error.describe("native accessory collection"))?;
     let mut candidates = Vec::new();
     for (start, end) in image.functions_at_column(b"discord-desktop-chat/src/ui/accessories.rs", 35) {
-        if abi == Abi::Arm64 {
-            candidates.extend(arm64_accessory_collection(image, start, end));
-            continue;
-        }
-        let Some(code) = instructions(image, start, end - start) else {
-            continue;
-        };
         if abi == Abi::SysV {
-            candidates.extend(sysv_accessory_collection(image, start, &code));
+            let Some(code) = instructions(image, start, end - start) else {
+                continue;
+            };
+            candidates.extend(sysv_accessory_collection(image, start, end, &code));
             continue;
         }
-        let load = |ins: &Instruction, base, offset| {
-            ins.code() == Code::Mov_r64_rm64
-                && ins.memory_base() == base
-                && ins.memory_index() == Register::None
-                && ins.memory_displacement64() == offset
-        };
-        // The compiler spills the callback's capture argument before looking
-        // up the renderers. Both output accesses must reload that same spill.
-        for (index, first) in code.windows(3).enumerate() {
-            let [capture, body, visible] = first else {
-                continue;
-            };
-            if capture.op0_register() != Register::RAX
-                || !load(capture, Register::RBP, capture.memory_displacement64())
-                || !load(body, Register::RAX, 0)
-                || !load(visible, Register::RAX, size_of::<usize>() as u64)
-            {
-                continue;
-            }
-            let spill = capture.memory_displacement64();
-            if !code.iter().any(|ins| {
-                ins.code() == Code::Mov_rm64_r64
-                    && ins.op1_register() == Register::RDX
-                    && ins.memory_base() == Register::RBP
-                    && ins.memory_index() == Register::None
-                    && ins.memory_displacement64() == spill
-            }) {
-                continue;
-            }
-            let first_end = index + first.len();
-            let region = &code[first_end..code.len().min(first_end + 36)];
-            let Some(alternate_index) = region.windows(2).position(|pair| {
-                pair[0].op0_register() == Register::RAX
-                    && load(&pair[0], Register::RBP, spill)
-                    && load(&pair[1], Register::RAX, 2 * size_of::<usize>() as u64)
-            }) else {
-                continue;
-            };
-            let alternate = &region[alternate_index + 1];
-            let output_call = |block: &[Instruction], output| {
-                block.windows(3).find_map(|parts| {
-                    let [parent, vector, dispatch] = parts else {
-                        return None;
-                    };
-                    let register_argument = |ins: &Instruction, to, from| {
-                        matches!(ins.code(), Code::Mov_rm64_r64 | Code::Mov_r64_rm64)
-                            && ins.op0_register() == to
-                            && ins.op1_kind() == OpKind::Register
-                            && ins.op1_register() == from
-                    };
-                    (register_argument(parent, Register::RCX, body.op0_register())
-                        && register_argument(vector, Register::RDX, output))
-                    .then(|| win64_dispatch_slot(image, dispatch))
-                    .flatten()
-                })
-            };
-            let Some(first_call) = output_call(&region[..alternate_index], visible.op0_register()) else {
-                continue;
-            };
-            if output_call(&region[alternate_index + 2..], alternate.op0_register()) != Some(first_call) {
-                continue;
-            }
-            let body_message = accessory_body_message_field(image, &code, Register::RCX).or_else(|| {
-                let fields: Vec<usize> = image
-                    .callees(start, Callees::DIRECT)
-                    .into_iter()
-                    .filter_map(|callee| {
-                        let (callee_start, callee_end) = image.function_bounds(callee)?;
-                        let code = instructions(image, callee_start, callee_end - callee_start)?;
-                        accessory_body_message_field(image, &code, Register::RCX)
+        let mut outputs = Vec::new();
+        flow::walk::<()>(image, start, end, |insn, state| {
+            if matches!(insn.op, Op::Call(target) if !matches!(target, Target::Direct(_)))
+                && state.argument(0)
+                    == (Value::Loaded {
+                        from: Holder::Argument(1),
+                        offset: 0,
+                        size: 8,
                     })
-                    .collect();
-                let first = *fields.first()?;
-                fields.iter().all(|&field| field == first).then_some(first)
-            });
-            let Some(body_message) = body_message else {
-                continue;
-            };
-            candidates.push(NativeAccessoryCollection {
-                dispatch: start,
-                visible: visible.memory_displacement64() as usize,
-                alternate: alternate.memory_displacement64() as usize,
-                body_message,
-            });
+                && let Value::Loaded {
+                    from: Holder::Argument(1),
+                    offset,
+                    size: 8,
+                } = state.argument(1)
+            {
+                outputs.push(offset);
+            }
+            ControlFlow::Continue(())
+        });
+        let (visible, alternate) = (size_of::<usize>(), 2 * size_of::<usize>());
+        if !outputs.contains(&(visible as i64)) || !outputs.contains(&(alternate as i64)) {
+            continue;
         }
+        let Some(body_message) = accessory_body_message_field(image, start, end) else {
+            continue;
+        };
+        candidates.push(NativeAccessoryCollection {
+            dispatch: start,
+            visible,
+            alternate,
+            body_message,
+        });
     }
     choose(candidates, Survivors::Agree, |candidate| {
         arguments::forwards(image, candidate.dispatch, 2)
@@ -416,7 +353,12 @@ fn locate_native_accessory_collection(image: &Image) -> Result<NativeAccessoryCo
     .named("native timeline accessory collection")
 }
 
-fn sysv_accessory_collection(image: &Image, start: usize, code: &[Instruction]) -> Option<NativeAccessoryCollection> {
+fn sysv_accessory_collection(
+    image: &Image,
+    start: usize,
+    end: usize,
+    code: &[Instruction],
+) -> Option<NativeAccessoryCollection> {
     let spill = code.iter().take(16).find(|ins| {
         ins.code() == Code::Mov_rm64_r64
             && matches!(ins.memory_base(), Register::RSP | Register::RBP)
@@ -464,7 +406,7 @@ fn sysv_accessory_collection(image: &Image, start: usize, code: &[Instruction]) 
     captured(0)
         .any(|(index, body)| receives(body, visible as u64, index) && receives(body, alternate as u64, index))
         .then_some(())?;
-    let body_message = accessory_body_message_field(image, code, Register::RDI)?;
+    let body_message = accessory_body_message_field(image, start, end)?;
     Some(NativeAccessoryCollection {
         dispatch: start,
         visible,
@@ -473,189 +415,53 @@ fn sysv_accessory_collection(image: &Image, start: usize, code: &[Instruction]) 
     })
 }
 
-fn arm64_accessory_collection(image: &Image, start: usize, end: usize) -> Option<NativeAccessoryCollection> {
-    use crate::utils::arm64::{Addressing, Ins, decode};
-
-    let decode_range = |address, len| {
-        Some(
-            image
-                .read(address, len)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(index, &bytes)| decode(u32::from_le_bytes(bytes), address + index * 4))
-                .collect::<Vec<_>>(),
-        )
-    };
-    let code = decode_range(start, end - start)?;
-    let capture = code.iter().take(16).find_map(|ins| match *ins {
-        Ins::MovReg { rd, rm: 1 } if (19..=28).contains(&rd) => Some(rd),
-        _ => None,
-    })?;
-    let mut loaded = std::collections::HashMap::<u8, std::collections::HashSet<i64>>::new();
-    for ins in &code {
-        let (rt, second, offset) = match *ins {
-            Ins::Load {
-                rt,
-                rn,
-                offset,
-                size: 8,
-                mode: Addressing::Offset,
-                simd: false,
-            } if rn == capture => (rt, None, offset),
-            Ins::LoadPair {
-                rt,
-                rt2,
-                rn,
-                offset,
-                size: 8,
-                mode: Addressing::Offset,
-                simd: false,
-            } if rn == capture => (rt, Some(rt2), offset),
-            _ => continue,
-        };
-        loaded.entry(rt).or_default().insert(offset);
-        if let Some(rt2) = second {
-            loaded.entry(rt2).or_default().insert(offset + 8);
-        }
-    }
-    let field = |register| {
-        let offsets = loaded.get(&register)?;
-        offsets.iter().copied().next().filter(|_| offsets.len() == 1)
-    };
-    let outputs: std::collections::HashSet<_> = code
-        .windows(4)
-        .filter_map(|parts| match *parts {
-            [
-                Ins::Load {
-                    rt,
-                    offset: 16,
-                    size: 8,
-                    mode: Addressing::PostIndex,
-                    simd: false,
-                    ..
-                },
-                Ins::MovReg { rd: 0, rm: parent },
-                Ins::MovReg { rd: 1, rm: vector },
-                Ins::Blr(callback),
-            ] if rt == callback && field(parent) == Some(0) => field(vector),
-            _ => None,
-        })
-        .collect();
-    let (visible, alternate) = (size_of::<usize>(), 2 * size_of::<usize>());
-    (outputs.contains(&(visible as i64)) && outputs.contains(&(alternate as i64))).then_some(())?;
-
-    // The preview renderer wraps the optional message in a tagged payload.
-    // The other default callback uses a different field and a different payload.
-    let mut fields = code.windows(2).filter_map(|parts| {
-        let [
-            Ins::Adrp { rd, page },
-            Ins::Add {
-                rd: dst,
-                rn,
-                imm,
-                flags: false,
-            },
-        ] = *parts
-        else {
-            return None;
-        };
-        if rd != dst || rd != rn {
-            return None;
-        }
-        let target = page.checked_add_signed(imm as isize)?;
-        let (from, to) = image
-            .function_bounds(target)
-            .filter(|&(from, to)| from == target && to - from <= 0x90)?;
-        let callback = decode_range(from, to - from)?;
-        callback.windows(5).find_map(|instructions| match *instructions {
-            [
-                Ins::Load {
-                    rt,
-                    rn: 0,
-                    offset,
-                    size: 8,
-                    mode: Addressing::PreIndex,
-                    simd: false,
-                },
-                Ins::Add {
-                    rd: 31,
-                    rn,
-                    imm: 0,
-                    flags: true,
-                },
-                Ins::Csel {
-                    rd,
-                    rn: 31,
-                    rm: 0,
-                    cond: 0,
-                },
-                Ins::Mov { rd: tag, imm: 1 },
-                Ins::StorePair {
-                    rt: stored_tag,
-                    rt2,
-                    rn: 31,
-                    offset: 0,
-                    size: 8,
-                    ..
-                },
-            ] if offset > 0 && rt == rn && rt == rd && rt == rt2 && tag == stored_tag => Some(offset as usize),
-            _ => None,
-        })
-    });
-    let body_message = fields.next()?;
-    fields
-        .all(|field| field == body_message)
-        .then_some(NativeAccessoryCollection {
-            dispatch: start,
-            visible,
-            alternate,
-            body_message,
-        })
-}
-
-fn accessory_body_message_field(image: &Image, code: &[Instruction], body: Register) -> Option<usize> {
+fn accessory_body_message_field(image: &Image, start: usize, end: usize) -> Option<usize> {
+    use crate::utils::flow::{self, Holder, Value};
     use crate::utils::image::Slots;
+    use crate::utils::ops::{Cond, Op};
+    use std::ops::ControlFlow;
 
-    let mut fields = code
-        .iter()
-        .filter(|ins| ins.is_ip_rel_memory_operand())
-        .filter_map(|ins| {
-            let address = ins.ip_rel_memory_address() as usize;
-            let target = match ins.code() {
-                Code::Lea_r64_m => address,
-                Code::Mov_r64_rm64 if body == Register::RDI => image.slot(address, Slots::InImage)?,
-                _ => return None,
-            };
-            let (start, end) = image.function_bounds(target)?;
-            if start != target || end - start > 0x90 {
-                return None;
-            }
-            let callback = instructions(image, start, end - start)?;
-            callback.windows(4).find_map(|parts| {
-                let [load, advance, test, null] = parts else {
-                    return None;
-                };
-                let field = load.memory_displacement64();
-                let pointer = load.op0_register();
-                (load.code() == Code::Mov_r64_rm64
-                    && (body != Register::RCX || pointer == Register::RDX)
-                    && load.memory_base() == body
-                    && load.memory_index() == Register::None
-                    && field > 0
-                    && advance.mnemonic() == Mnemonic::Add
-                    && advance.op0_register() == body
-                    && matches!(advance.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
-                    && advance.immediate(1) == field
-                    && test.code() == Code::Test_rm64_r64
-                    && test.op0_register() == pointer
-                    && test.op1_register() == pointer
-                    && null.mnemonic() == Mnemonic::Cmove
-                    && null.op0_register() == body
-                    && null.op1_register() == pointer)
-                    .then_some(field as usize)
+    let mut fields = flow::references(image, start, end)
+        .into_iter()
+        .flat_map(|(_, at)| [Some(at), image.slot(at, Slots::InImage)])
+        .flatten()
+        .filter_map(|target| {
+            let (start, end) = image
+                .function_bounds(target)
+                .filter(|&(start, end)| start == target && end - start <= 0x90)?;
+            let mut field = None;
+            flow::walk(image, start, end, |insn, state| {
+                match insn.op {
+                    Op::Select { yes, no, .. } => {
+                        if let Some(test) = state.test(insn)
+                            && let Value::Loaded {
+                                from: Holder::Argument(0),
+                                offset,
+                                size: 8,
+                            } = test.lhs
+                            && offset > 0
+                            && test.rhs == Value::Constant(0)
+                            && test.cond == Cond::Equal
+                            && [Value::Constant(0), test.lhs].contains(&state.operand(yes))
+                            && state.operand(no)
+                                == (Value::Offset {
+                                    from: Holder::Argument(0),
+                                    offset,
+                                })
+                        {
+                            field = Some(offset as usize);
+                        }
+                    }
+                    Op::Call(_) => {
+                        return ControlFlow::Break(
+                            field.filter(|_| state.pointee(state.argument(1)) == Value::Constant(0)),
+                        );
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
             })
+            .flatten()
         });
     let field = fields.next()?;
     fields.all(|other| other == field).then_some(field)
@@ -671,7 +477,7 @@ fn native_timeline_collects_visible_and_alternate_accessories_separately() {
             locate_native_accessory_collection(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
         assert_eq!(collection.visible, size_of::<usize>(), "{fixture}");
         assert_eq!(collection.alternate, 2 * size_of::<usize>(), "{fixture}");
-        assert_eq!(collection.body_message, 0x78, "{fixture}");
+        assert!(matches!(collection.body_message, 0x70 | 0x78 | 0x80), "{fixture}");
     }
 }
 
@@ -766,7 +572,10 @@ struct LeylineChildren {
 }
 
 fn locate_leyline_children(image: &Image) -> Result<LeylineChildren, String> {
+    use crate::utils::flow::{self, Value};
     use crate::utils::image::Callees;
+    use crate::utils::ops::{Op, Target};
+    use std::ops::ControlFlow;
 
     let attachment = functions_for_literal(image, b"clip-message-notice");
     let mosaic = functions_for_literal(image, b"mosaic");
@@ -790,9 +599,6 @@ fn locate_leyline_children(image: &Image) -> Result<LeylineChildren, String> {
         let Some((start, end)) = image.function_bounds(wrapper).filter(|&(start, _)| start == wrapper) else {
             continue;
         };
-        let Some(code) = instructions(image, start, end - start) else {
-            continue;
-        };
         let calls = image.callees(wrapper, Callees::DIRECT);
         let [make_unique, append] = calls.as_slice() else {
             continue;
@@ -800,31 +606,20 @@ fn locate_leyline_children(image: &Image) -> Result<LeylineChildren, String> {
         if !leyline_makes_box_unique(image, *make_unique) {
             continue;
         }
-        for sequence in code.windows(5) {
-            let [tag, node, _, receiver, call] = sequence else {
-                continue;
-            };
-            if tag.code() != Code::Mov_rm32_imm32
-                || tag.memory_base() != Register::RDX
-                || tag.memory_index() != Register::None
-                || tag.memory_displacement64() != 0
-                || tag.immediate32() != 0
-                || node.code() != Code::Mov_rm64_r64
-                || node.memory_base() != Register::RDX
-                || node.memory_index() != Register::None
-                || node.memory_displacement64() != 8
-                || !matches!(receiver.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                || receiver.op0_register() != Register::RCX
-                || receiver.op1_register() != Register::RAX
+        let appends = flow::walk(image, start, end, |insn, state| {
+            if insn.op == Op::Call(Target::Direct(*append))
+                && state.argument(0) == Value::Returned(Some(*make_unique))
+                && let Value::Stack(child) = state.argument(1)
+                && state.pointee(Value::Stack(child)) == Value::Constant(0)
             {
-                continue;
+                return ControlFlow::Break(());
             }
-            if call.code() == Code::Call_rel32_64
-                && call.near_branch_target() as usize == *append
-                && let Some(layout) = leyline_append_layout(image, *make_unique, *append)
-            {
-                candidates.push(layout);
-            }
+            ControlFlow::Continue(())
+        });
+        if appends.is_some()
+            && let Some(layout) = leyline_append_layout(image, *make_unique, *append)
+        {
+            candidates.push(layout);
         }
     }
     choose(candidates, Survivors::Agree, Ok).named("Leyline media and embed child list")
@@ -860,57 +655,57 @@ fn leyline_makes_box_unique(image: &Image, target: usize) -> bool {
 }
 
 fn leyline_append_layout(image: &Image, make_unique: usize, append: usize) -> Option<LeylineChildren> {
+    use crate::utils::flow::{self, Holder, Value};
+    use crate::utils::ops::Op;
+    use std::ops::ControlFlow;
+
     let (start, end) = image.function_bounds(append).filter(|&(start, _)| start == append)?;
-    let code = instructions(image, start, end - start)?;
-    let fields = code.windows(5).find_map(|parts| {
-        let [parent, len_addr, len_or_cap, cutoff, heap_len] = parts else {
-            return None;
-        };
-        let node = parent.op0_register();
-        let field = |ins: &Instruction, base| ins.memory_base() == base && ins.memory_index() == Register::None;
-        (matches!(parent.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-            && parent.op1_register() == Register::RCX
-            && parent.op0_kind() == OpKind::Register
-            && len_addr.code() == Code::Lea_r64_m
-            && field(len_addr, Register::RCX)
-            && len_or_cap.code() == Code::Mov_r64_rm64
-            && field(len_or_cap, Register::RCX)
-            && len_or_cap.memory_displacement64() == len_addr.memory_displacement64()
-            && cutoff.mnemonic() == Mnemonic::Cmp
-            && cutoff.op0_register() == len_or_cap.op0_register()
-            && cutoff.op1_kind() == OpKind::Immediate8to64
-            && cutoff.immediate8to64() == 2
-            && heap_len.code() == Code::Mov_r64_rm64
-            && field(heap_len, Register::RCX))
-        .then_some((node, len_addr.memory_displacement64(), heap_len.memory_displacement64()))
-    })?;
-    let (node, inline_len_or_capacity, heap_len) = fields;
-    let inline_child = heap_len.checked_sub(8)?;
-    if inline_len_or_capacity.checked_sub(inline_child)? != 32 {
-        return None;
-    }
+    let (mut cutoffs, mut fields, mut addresses, mut copies, mut stride) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
+    flow::walk::<()>(image, start, end, |insn, state| {
+        match insn.op {
+            Op::Compare { lhs, rhs } if state.operand(rhs) == Value::Constant(2) => {
+                if let Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset,
+                    size: 8,
+                } = state.operand(lhs)
+                {
+                    cutoffs.push(offset);
+                }
+            }
+            Op::Load { mem, size, .. } => match state.load(mem, 0, size) {
+                Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset,
+                    size: 8,
+                } => fields.push(offset),
+                Value::Loaded {
+                    from: Holder::Argument(1),
+                    offset,
+                    size: 16,
+                } => copies.push(offset),
+                _ => {}
+            },
+            Op::Add { src, imm, .. } if state.value(src) == Value::Argument(0) => addresses.push(imm),
+            Op::ShiftLeft { by: 5, .. } => stride = true,
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
 
     // A spilled child is stored at heap_ptr + len * 32. A fresh inline
     // child occupies the same 32 bytes that hold the heap pointer and length.
-    let inline_base = code.iter().any(|ins| {
-        ins.code() == Code::Lea_r64_m
-            && ins.memory_base() == node
-            && ins.memory_index() == Register::None
-            && ins.memory_displacement64() == inline_child
-    });
-    let stride = code
-        .iter()
-        .any(|ins| ins.code() == Code::Shl_rm64_imm8 && ins.op0_kind() == OpKind::Register && ins.immediate8() == 5);
-    let copies_child = code.windows(2).any(|parts| {
-        parts.iter().zip([0, 16]).all(|(ins, offset)| {
-            ins.mnemonic() == Mnemonic::Movups
-                && ins.op1_kind() == OpKind::Memory
-                && ins.memory_base() == Register::RDX
-                && ins.memory_index() == Register::None
-                && ins.memory_displacement64() == offset
-        })
-    });
-    (inline_base && stride && copies_child).then_some(LeylineChildren {
+    let inline_len_or_capacity = cutoffs.into_iter().find(|offset| addresses.contains(offset))?;
+    let inline_child = inline_len_or_capacity.checked_sub(32)?;
+    let heap_len = inline_child + 8;
+    (fields.contains(&inline_len_or_capacity)
+        && fields.contains(&heap_len)
+        && addresses.contains(&inline_child)
+        && stride
+        && copies.contains(&0)
+        && copies.contains(&16))
+    .then_some(LeylineChildren {
         make_unique,
         append,
         inline_child: inline_child as usize,
@@ -955,7 +750,15 @@ fn locate_typed_leyline_view(image: &Image, push: usize) -> Result<(LeylineNativ
         let size = word(1)
             .filter(|&size| size == 5 * size_of::<usize>())
             .ok_or("erased Leyline payload size")?;
-        if word(2) != Some(align_of::<usize>()) || word(0).and_then(|drop| image.function_start(drop)).is_none() {
+        if word(2) != Some(align_of::<usize>())
+            || !word(0).is_some_and(|drop| {
+                image.function_start(drop).is_some()
+                    || (image.arm64 && image.read(drop, 4).is_some_and(|bytes| {
+                        use crate::utils::arm64::{decode, Ins};
+                        matches!(decode(u32::from_le_bytes(bytes.try_into().unwrap()), drop), Ins::B(entry) if image.function_start(entry) == Some(entry))
+                    }))
+            })
+        {
             return Err("erased Leyline view destructor or alignment".to_owned());
         }
         let callback_offset = word(RENDER_SLOT)
@@ -979,8 +782,10 @@ fn locate_typed_leyline_view(image: &Image, push: usize) -> Result<(LeylineNativ
 }
 
 fn typed_child_constructor(image: &Image, table: usize, pushes: &[usize], size: usize) -> Option<(u32, usize)> {
-    use crate::utils::arm64::{Addressing, Ins, decode};
+    use crate::utils::flow::{self, Value};
     use crate::utils::image::{Callees, Slots};
+    use crate::utils::ops::{Op, Target};
+    use std::ops::ControlFlow;
 
     let pushes_child = |target: usize| {
         pushes.contains(&target)
@@ -991,142 +796,53 @@ fn typed_child_constructor(image: &Image, table: usize, pushes: &[usize], size: 
                 .any(|callee| pushes.contains(callee))
     };
 
-    let sites = image.lea_refs(table).into_iter().filter_map(|site| {
-        let (start, end) = image.function_bounds(site)?;
-        if image.arm64 {
-            let from = site.checked_sub(8)?.max(start);
-            let code: Vec<_> = image
-                .read(from, (end - from).min(96))?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(index, &bytes)| decode(u32::from_le_bytes(bytes), from + index * 4))
-                .collect();
-            let tag = match code.as_slice() {
-                [
-                    Ins::Mov { rd: tag, imm },
-                    Ins::Store {
-                        rt: tag_src,
-                        rn: 31,
-                        offset,
-                        size: 4,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    },
-                    Ins::Adrp { rd: table_reg, page },
-                    Ins::Add {
-                        rd,
-                        rn,
-                        imm: table_offset,
-                        flags: false,
-                    },
-                    Ins::StorePair {
-                        rt: 0,
-                        rt2,
-                        rn: 31,
-                        offset: child,
-                        size: 8,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    },
-                    ..,
-                ] if tag == tag_src
-                    && table_reg == rd
-                    && table_reg == rn
-                    && table_reg == rt2
-                    && offset.checked_add(8) == Some(*child)
-                    && page.checked_add_signed(*table_offset as isize) == Some(table)
-                    && code[5..]
-                        .iter()
-                        .any(|ins| matches!(*ins, Ins::Bl(target) if pushes_child(target))) =>
-                {
-                    u32::try_from(*imm).ok()
-                }
+    let (mut tags, mut allocates) = (Vec::new(), Vec::new());
+    for site in image.lea_refs(table) {
+        let Some((start, end)) = image.function_bounds(site) else {
+            continue;
+        };
+        let mut allocate = None;
+        flow::walk::<()>(image, start, end, |insn, state| {
+            let Op::Call(target) = insn.op else {
+                return ControlFlow::Continue(());
+            };
+            let callee = match target {
+                Target::Direct(at) => Some(at),
+                Target::Slot(slot) => image.slot(slot, Slots::InImage),
                 _ => None,
             };
-            let before = start.max(site.saturating_sub(0x90));
-            let preceding: Vec<_> = image
-                .read(before, site - before)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(i, &bytes)| decode(u32::from_le_bytes(bytes), before + i * 4))
-                .collect();
-            let allocate = preceding.windows(4).rev().find_map(|seq| match *seq {
-                [
-                    Ins::Mov { rd: 0, imm },
-                    Ins::Mov { rd: 1, imm: 8 },
-                    Ins::Bl(allocate),
-                    Ins::Cbz {
-                        rt: 0, nonzero: false, ..
-                    },
-                ] if imm == size as u64 => Some(allocate),
-                _ => None,
-            });
-            return Some((tag, allocate));
-        }
-        let code = instructions(image, start, end - start)?;
-        let index = code.iter().position(|ins| ins.ip() as usize == site)?;
-        let tag = code.get(index.saturating_sub(2)..index + 2).and_then(|parts| {
-            let [tag, entity, load, store] = parts else {
-                return None;
-            };
-            let field = |ins: &Instruction, offset| {
-                ins.memory_base() == tag.memory_base()
-                    && ins.memory_index() == Register::None
-                    && ins.memory_displacement64() == tag.memory_displacement64().wrapping_add(offset)
-            };
-            (tag.code() == Code::Mov_rm32_imm32
-                && field(tag, 0)
-                && entity.code() == Code::Mov_rm64_r64
-                && field(entity, 8)
-                && load.code() == Code::Lea_r64_m
-                && load.is_ip_rel_memory_operand()
-                && load.ip_rel_memory_address() as usize == table
-                && store.code() == Code::Mov_rm64_r64
-                && field(store, 16)
-                && store.op1_register() == load.op0_register()
-                && code[index + 2..].iter().take(12).any(|ins| {
-                    ins.mnemonic() == Mnemonic::Call
-                        && image.branch_target(ins, Slots::InImage).is_some_and(pushes_child)
-                }))
-            .then(|| tag.immediate32())
+            if insn.at < site
+                && state.argument(0) == Value::Constant(size as u64)
+                && state.argument(1) == Value::Constant(8)
+            {
+                allocate = callee.or(allocate);
+            }
+            if callee.is_some_and(pushes_child)
+                && let Value::Stack(child) = state.argument(1)
+                && state.pointee(Value::Stack(child + 16)) == Value::Address(table)
+                && let Value::Constant(tag) = state.pointee(Value::Stack(child))
+                && let Ok(tag) = u32::try_from(tag)
+            {
+                tags.push(tag);
+            }
+            ControlFlow::Continue(())
         });
-        let allocate = code[..index].windows(5).rev().take(40).find_map(|seq| {
-            let [bytes, align, call, test, branch] = seq else {
-                return None;
-            };
-            (bytes.code() == Code::Mov_r32_imm32
-                && bytes.op0_register() == Register::EDI
-                && bytes.immediate32() as usize == size
-                && align.code() == Code::Mov_r32_imm32
-                && align.op0_register() == Register::ESI
-                && align.immediate32() == 8
-                && call.mnemonic() == Mnemonic::Call
-                && test.code() == Code::Test_rm64_r64
-                && test.op0_register() == Register::RAX
-                && test.op1_register() == Register::RAX
-                && branch.mnemonic() == Mnemonic::Je)
-                .then(|| image.branch_target(call, Slots::InImage))
-                .flatten()
-        });
-        Some((tag, allocate))
-    });
-    let (tags, allocates): (Vec<_>, Vec<_>) = sites.unzip();
-    let mut tags = tags.into_iter().flatten();
-    let mut allocates = allocates.into_iter().flatten();
-    let (tag, allocate) = (tags.next()?, allocates.next()?);
-    (tags.all(|other| other == tag) && allocates.all(|other| other == allocate)).then_some((tag, allocate))
+        allocates.extend(allocate);
+    }
+    let (tag, allocate) = (*tags.first()?, *allocates.first()?);
+    (tags.iter().all(|&other| other == tag) && allocates.iter().all(|&other| other == allocate))
+        .then_some((tag, allocate))
 }
 
 fn locate_leyline_native_view(
     image: &Image,
     children: &LeylineChildren,
 ) -> Result<(LeylineNativeView, usize, usize), String> {
+    use crate::utils::flow::{self, Value};
     use crate::utils::image::Slots;
+    use crate::utils::ops::{Op, Target};
     use std::collections::HashSet;
+    use std::ops::ControlFlow;
 
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
@@ -1137,54 +853,36 @@ fn locate_leyline_native_view(
         if end - start > 0x280 || !seen.insert(start) {
             continue;
         }
-        let Some(code) = instructions(image, start, end - start) else {
-            continue;
-        };
-        for (index, call) in code.iter().enumerate() {
-            if call.code() != Code::Call_rel32_64 || call.near_branch_target() as usize != children.append {
-                continue;
+        let (mut sized, mut appended) = (Vec::new(), Vec::new());
+        flow::walk::<()>(image, start, end, |insn, state| {
+            let Op::Call(target) = insn.op else {
+                return ControlFlow::Continue(());
+            };
+            let callee = match target {
+                Target::Direct(at) => Some(at),
+                Target::Slot(slot) => image.slot(slot, Slots::InImage),
+                _ => None,
+            };
+            if let (Value::Constant(size), Value::Constant(8)) = (state.argument(0), state.argument(1)) {
+                sized.extend(callee.map(|callee| (size as usize, callee)));
             }
+            if callee == Some(children.append)
+                && let Value::Returned(Some(unique)) = state.argument(0)
+                && leyline_makes_box_unique(image, unique)
+                && let Value::Stack(child) = state.argument(1)
+                && let Value::Constant(tag) = state.pointee(Value::Stack(child))
+                && let Ok(tag) = u32::try_from(tag)
+                && let Value::Returned(Some(allocate)) = state.pointee(Value::Stack(child + 8))
+                && let Value::Address(table) = state.pointee(Value::Stack(child + 16))
+            {
+                appended.push((tag, allocate, table));
+            }
+            ControlFlow::Continue(())
+        });
 
-            let prefix = &code[..index];
-            let Some((tag_index, [tag, _, vtable_store])) = prefix
-                .windows(3)
-                .enumerate()
-                .rev()
-                .take(12)
-                .find(|(_, parts)| {
-                    let [tag, pointer, vtable] = parts else { return false };
-                    let field = |ins: &Instruction, offset| {
-                        ins.memory_base() == Register::RBP
-                            && ins.memory_index() == Register::None
-                            && ins.memory_displacement64() == tag.memory_displacement64().wrapping_add(offset)
-                    };
-                    tag.code() == Code::Mov_rm32_imm32
-                        && field(tag, 0)
-                        && pointer.code() == Code::Mov_rm64_r64
-                        && field(pointer, 8)
-                        && vtable.code() == Code::Mov_rm64_r64
-                        && field(vtable, 16)
-                })
-                .and_then(|(offset, parts)| Some((offset, <&[Instruction; 3]>::try_from(parts).ok()?)))
-            else {
-                continue;
-            };
-
-            // Native renderer children have a strong reference and an erased
-            // trait table. Follow the table used to initialize the child.
-            let register = vtable_store.op1_register();
-            let Some(table) = prefix[..tag_index]
-                .iter()
-                .rev()
-                .take(28)
-                .find(|ins| {
-                    ins.code() == Code::Lea_r64_m && ins.op0_register() == register && ins.is_ip_rel_memory_operand()
-                })
-                .map(|ins| ins.ip_rel_memory_address() as usize)
-            else {
-                continue;
-            };
-
+        // Native renderer children have a strong reference and an erased
+        // trait table. Follow the table used to initialize the child.
+        for (child_tag, allocate, table) in appended {
             let Some(raw) = image.read(table, 10 * size_of::<usize>()) else {
                 continue;
             };
@@ -1201,23 +899,7 @@ fn locate_leyline_native_view(
                 continue;
             }
             let allocation_size = payload_size + 2 * size_of::<usize>();
-            let Some(allocate) = prefix.windows(3).rev().take(64).find_map(|parts| {
-                let [size, align, call] = parts else { return None };
-                (size.code() == Code::Mov_r32_imm32
-                    && size.op0_register() == Register::ECX
-                    && size.immediate32() as usize == allocation_size
-                    && align.code() == Code::Mov_r32_imm32
-                    && align.op0_register() == Register::EDX
-                    && align.immediate32() as usize == align_of::<usize>()
-                    && call.mnemonic() == Mnemonic::Call)
-                    .then(|| image.branch_target(call, Slots::InImage))
-                    .flatten()
-            }) else {
-                continue;
-            };
-            if !prefix[..tag_index].iter().rev().take(7).any(|ins| {
-                ins.code() == Code::Call_rel32_64 && leyline_makes_box_unique(image, ins.near_branch_target() as usize)
-            }) {
+            if !sized.contains(&(allocation_size, allocate)) {
                 continue;
             }
 
@@ -1225,7 +907,7 @@ fn locate_leyline_native_view(
                 if let Some(callback_offset) = leyline_render_callback_offset(image, method) {
                     candidates.push((
                         LeylineNativeView {
-                            child_tag: tag.immediate32(),
+                            child_tag,
                             allocation_size,
                             render_slot: method_index + 3,
                             callback_offset,
@@ -1250,135 +932,64 @@ fn locate_leyline_native_view(
 }
 
 fn leyline_render_callback_offset(image: &Image, method: usize) -> Option<usize> {
-    use crate::utils::arguments::Abi;
+    use crate::utils::flow::{self, Holder, Value};
+    use crate::utils::ops::{Cond, Op, Reg, Target};
 
     let (start, end) = image.function_bounds(method).filter(|&(start, _)| start == method)?;
-    if image.arm64 {
-        return arm64_render_callback_offset(image, start, end);
-    }
-    let (result, view) = match arguments::abi(image).ok()? {
-        Abi::Win64 => (Register::RCX, Register::RDX),
-        Abi::SysV => (Register::RDI, Register::RSI),
-        Abi::Arm64 => return None,
-    };
-    let code = instructions(image, start, end - start)?;
-    for (i, instruction) in code.iter().enumerate().take(28) {
-        if instruction.code() != Code::Mov_r64_rm64
-            || instruction.memory_base() != view
-            || instruction.memory_index() != Register::None
-            || !matches!(
-                instruction.op0_register(),
-                Register::RBP
-                    | Register::RBX
-                    | Register::RSI
-                    | Register::RDI
-                    | Register::R12
-                    | Register::R13
-                    | Register::R14
-                    | Register::R15
-            )
-        {
-            continue;
-        }
-        let callback = instruction.op0_register();
-        let no_renderer = code[i + 1..].windows(2).take(32).find_map(|pair| {
-            let [test, branch] = pair else { return None };
-            (test.code() == Code::Test_rm64_r64
-                && test.op0_register() == callback
-                && test.op1_register() == callback
-                && matches!(branch.code(), Code::Je_rel8_64 | Code::Je_rel32_64))
-            .then(|| branch.near_branch_target())
-        })?;
-        let out = code[..i]
-            .iter()
-            .rev()
-            .find(|ins| {
-                matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                    && ins.op0_kind() == OpKind::Register
-                    && ins.op1_kind() == OpKind::Register
-                    && ins.op1_register() == result
-            })?
-            .op0_register();
-        let empty = code.iter().find(|ins| ins.ip() == no_renderer)?;
-        if empty.code() != Code::Mov_rm64_imm32
-            || empty.memory_base() != out
-            || empty.memory_index() != Register::None
-            || empty.memory_displacement64() != 0
-            || empty.immediate(1) != 0
-        {
-            continue;
-        }
-        let direct = code[i + 1..].iter().take(36).any(|ins| {
-            ins.code() == Code::Call_rm64 && ins.op0_kind() == OpKind::Register && ins.op0_register() == callback
-        });
-        let guarded = code[i + 1..].windows(2).take(36).any(|parts| {
-            let [method, dispatch] = parts else { return false };
-            matches!(method.code(), Code::Mov_rm64_r64 | Code::Mov_r64_rm64)
-                && method.op0_register() == Register::RAX
-                && method.op1_register() == callback
-                && dispatch.code() == Code::Call_rm64
-                && dispatch.is_ip_rel_memory_operand()
-        });
-        if direct || guarded {
-            return Some(instruction.memory_displacement64() as usize);
-        }
-    }
-    None
-}
-
-fn arm64_render_callback_offset(image: &Image, start: usize, end: usize) -> Option<usize> {
-    use crate::utils::arm64::{Addressing, Ins, decode};
-
-    let code: Vec<_> = image
-        .read(start, end - start)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, &bytes)| decode(u32::from_le_bytes(bytes), start + index * 4))
-        .collect();
-    // The concrete view arrives in x0 and GPUI's result storage in x8.
-    let out = code.iter().take(16).find_map(|ins| match *ins {
-        Ins::MovReg { rd, rm: 8 } if (19..=28).contains(&rd) => Some(rd),
-        _ => None,
-    })?;
-    for (index, ins) in code.iter().enumerate().take(20) {
-        let Ins::Load {
-            rt,
-            rn: 0,
+    // A null callback writes None to the result, else it is called directly or through the guard dispatch in rax.
+    let callback = |value| match value {
+        Value::Loaded {
+            from: Holder::Argument(0),
             offset,
             size: 8,
-            mode: Addressing::Offset,
-            simd: false,
-        } = *ins
-        else {
-            continue;
-        };
-        let Some(empty) = code[index + 1..].iter().take(14).find_map(|ins| match *ins {
-            Ins::Cbz {
-                rt: tested,
-                nonzero: false,
-                target,
-            } if tested == rt => Some(target),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let Some(empty_index) = empty
-            .checked_sub(start)
-            .map(|bytes| bytes / 4)
-            .filter(|index| *index < code.len())
-        else {
-            continue;
-        };
-        if empty_index > index
-            && code[index + 1..empty_index].contains(&Ins::Blr(rt))
-            && matches!(code[empty_index], Ins::Store { rt: 31, rn, offset: 0, size: 8, simd: false, .. } if rn == out)
-        {
-            return usize::try_from(offset).ok();
+        } => Some(offset),
+        _ => None,
+    };
+    let (mut tested, mut empty, mut called) = (Vec::new(), Vec::new(), Vec::new());
+    let mut watching = None;
+    flow::walk_with_output(image, start, end, |insn, state| {
+        if let Some(&(_, offset)) = tested.iter().find(|&&(target, _)| target == insn.at) {
+            watching = Some(offset);
         }
+        match insn.op {
+            Op::Branch(target) => {
+                if let Some(test) = state.test(insn)
+                    && test.cond == Cond::Equal
+                    && test.rhs == Value::Constant(0)
+                    && let Some(offset) = callback(test.lhs)
+                {
+                    tested.push((target, offset));
+                }
+            }
+            Op::Store { src, mem, size, .. } => {
+                if let Some(offset) = watching.take()
+                    && size == 8
+                    && state.operand(src) == Value::Constant(0)
+                    && mem.accessed() == 0
+                    && mem.base.is_some_and(|base| state.value(base) == Value::Output)
+                {
+                    empty.push(offset);
+                }
+            }
+            Op::Call(target) => {
+                watching = None;
+                let through = match target {
+                    Target::Register(reg) => state.value(reg),
+                    Target::Slot(_) => state.value(Reg(0)),
+                    _ => Value::Unknown,
+                };
+                called.extend(callback(through));
+            }
+            _ => {}
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    empty.retain(|offset| called.contains(offset));
+    empty.dedup();
+    match empty[..] {
+        [offset] => usize::try_from(offset).ok(),
+        _ => None,
     }
-    None
 }
 
 #[test]

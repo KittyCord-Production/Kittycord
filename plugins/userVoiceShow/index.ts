@@ -75,7 +75,7 @@ async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<
         ...(flags.length ? [`Status: ${flags.join(", ")}`] : []),
     ];
     confirmAction({
-        title: `${displayName} — Voice Channel`,
+        title: `${displayName} - Voice Channel`,
         body: lines.join("\n"),
         confirmText: "Join Voice Channel",
         onConfirm() {

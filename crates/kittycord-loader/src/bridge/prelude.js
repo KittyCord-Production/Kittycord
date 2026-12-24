@@ -6,6 +6,13 @@
     const handlers = { before: new Map(), after: new Map() };
     const timers = new Map();
     const requests = new Map();
+    function imageJob(op, items, width = 0, height = 0) {
+        return new Promise((resolve, reject) => {
+            const id = host.requestId();
+            host.image(id, op, items, width, height);
+            requests.set(id, { resolve, reject });
+        });
+    }
     const localWsCallbacks = new Map();
     const contextMenuHandlers = new Map();
     const contextMenuRenders = new Map();
@@ -29,7 +36,7 @@
     const noticeCallbacks = new Map();
     const notificationCallbacks = new Map();
     let notificationsListening = false;
-    const audioProcessors = new Map();
+    const audioProcessorFunctions = {};
     const audioPlayers = new Map();
     const audioRequests = new Map();
     const profileBadges = new Map();
@@ -42,7 +49,6 @@
     let menusListening = false;
     let nextModalId = 1;
     let plugin = null;
-    const responseListeners = [];
 
     const format = value => {
         if (typeof value === "string") return value;
@@ -82,142 +88,7 @@
         };
     };
 
-    const normalizeResponseFilter = filter => {
-        let spec;
-        if (typeof filter === "string") spec = filter.startsWith("/") ? { prefix: filter } : { regex: filter };
-        else if (filter && typeof filter === "object" && !Array.isArray(filter)) {
-            spec = {};
-            for (const key of ["prefix", "regex", "method"]) {
-                const value = filter[key];
-                if (value === undefined || value === null) continue;
-                if (typeof value !== "string") throw new TypeError(`response filter ${key} must be a string`);
-                spec[key] = value;
-            }
-        } else throw new TypeError("expected a response URL prefix or filter object");
-        if (spec.prefix === undefined && spec.regex === undefined) throw new TypeError("a response filter needs a prefix or a regex");
-        if (spec.prefix !== undefined && (!spec.prefix || !spec.prefix.startsWith("/"))) throw new TypeError("a response prefix must start with /");
-        if (spec.method !== undefined) spec.method = spec.method.toUpperCase();
-        if (spec.regex !== undefined) {
-            try {
-                new RegExp(spec.regex);
-            } catch (error) {
-                throw new TypeError(`invalid response regex: ${error.message}`);
-            }
-        }
-        return spec;
-    };
-    const responseMatches = (entry, url, method) =>
-        (entry.method === null || entry.method === String(method).toUpperCase())
-        && (entry.prefix === null || url.startsWith(entry.prefix))
-        && (entry.regex === null || entry.regex.test(url));
-    const responseView = wire => {
-        const headers = {};
-        if (wire.headers && typeof wire.headers === "object") {
-            for (const [name, value] of Object.entries(wire.headers)) {
-                if (typeof value === "string") headers[name.toLowerCase()] = value;
-            }
-        }
-        let body;
-        if (typeof wire.bodyBase64 === "string") body = base64ToBytes(wire.bodyBase64);
-        else if (typeof wire.body === "string") body = wire.body;
-        else body = "";
-        return {
-            url: typeof wire.url === "string" ? wire.url : "",
-            method: typeof wire.method === "string" ? wire.method : "GET",
-            status: typeof wire.status === "number" ? wire.status : 0,
-            headers,
-            contentType: typeof wire.contentType === "string" ? wire.contentType : (headers["content-type"] ?? ""),
-            body,
-        };
-    };
-    const responsePatch = result => {
-        if (result === undefined || result === null) return null;
-        if (typeof result === "string") return { body: result };
-        if (result instanceof ArrayBuffer || ArrayBuffer.isView(result)) return { bytes: result };
-        if (typeof result !== "object") return false;
-        if (typeof result.then === "function") {
-            log.warn("RestAPI.onResponse: a handler returned a promise, its answer is ignored");
-            return null;
-        }
-        const patch = {};
-        if (result.status !== undefined) {
-            if (typeof result.status !== "number" || !Number.isInteger(result.status) || result.status < 100 || result.status > 599) return false;
-            patch.status = result.status;
-        }
-        if (result.headers !== undefined) {
-            if (!result.headers || typeof result.headers !== "object" || Array.isArray(result.headers) || result.headers instanceof ArrayBuffer || ArrayBuffer.isView(result.headers)) return false;
-            const headers = {};
-            for (const [name, value] of Object.entries(result.headers)) {
-                if (typeof value !== "string") return false;
-                headers[name.toLowerCase()] = value;
-            }
-            patch.headers = headers;
-        }
-        if (result.body !== undefined) {
-            if (typeof result.body === "string") patch.body = result.body;
-            else if (result.body instanceof ArrayBuffer || ArrayBuffer.isView(result.body)) patch.bytes = result.body;
-            else return false;
-        }
-        return Object.keys(patch).length ? patch : null;
-    };
-    const applyResponsePatch = (wire, patch, view) => {
-        if (patch.status !== undefined) {
-            wire.status = patch.status;
-            view.status = patch.status;
-        }
-        if (patch.headers !== undefined) {
-            wire.headers = { ...(wire.headers && typeof wire.headers === "object" ? wire.headers : {}), ...patch.headers };
-            Object.assign(view.headers, patch.headers);
-            if (patch.headers["content-type"] !== undefined) {
-                wire.contentType = patch.headers["content-type"];
-                view.contentType = patch.headers["content-type"];
-            }
-        }
-        if (patch.body !== undefined) {
-            wire.body = patch.body;
-            delete wire.bodyBase64;
-            view.body = patch.body;
-        }
-        if (patch.bytes !== undefined) {
-            const bytes = patch.bytes instanceof ArrayBuffer
-                ? new Uint8Array(patch.bytes)
-                : new Uint8Array(patch.bytes.buffer, patch.bytes.byteOffset, patch.bytes.byteLength);
-            wire.bodyBase64 = bytesToBase64(bytes);
-            delete wire.body;
-            view.body = bytes;
-        }
-    };
-    const answerResponseHooks = json => {
-        if (!responseListeners.length) return undefined;
-        const wire = JSON.parse(json);
-        let changed = false;
-        for (const entry of [...responseListeners]) {
-            if (!responseMatches(entry, wire.url, wire.method)) continue;
-            const view = responseView(wire);
-            let result;
-            try {
-                result = entry.handler(view);
-            } catch (error) {
-                log.error("RestAPI.onResponse handler failed:", error instanceof Error ? error.message : String(error));
-                continue;
-            }
-            if (result instanceof Promise) {
-                result.catch(error => log.error("RestAPI.onResponse handler failed:", error instanceof Error ? error.message : String(error)));
-                log.warn("RestAPI.onResponse: a handler returned a promise, its answer is ignored");
-                continue;
-            }
-            const patch = responsePatch(result);
-            if (patch === false) {
-                log.error("RestAPI.onResponse: a handler returned something invalid, the response passes through");
-                continue;
-            }
-            if (patch === null) continue;
-            applyResponsePatch(wire, patch, view);
-            changed = true;
-        }
-        return changed ? JSON.stringify(wire) : undefined;
-    };
-    const badgeFields = ["id", "description", "iconSrc", "link", "position", "key", "name", "detail", "infoLabel", "largeIconSrc", "obtainedAt", "rarity"];
+    const badgeFields = ["id", "description", "iconSrc", "link", "position", "key", "name", "detail", "infoLabel", "largeIconSrc", "obtainedAt", "rarity", "style", "contextMenu"];
     const plainBadge = badge => Object.fromEntries(badgeFields.filter(field => badge?.[field] != null).map(field => [field, badge[field]]));
     const answerBadges = payload => {
         const args = { userId: String(payload?.userId ?? ""), guildId: String(payload?.guildId ?? "") };
@@ -848,7 +719,7 @@
             return def.default ?? (def.options.find(option => option.default) ?? def.options[0])?.value;
         }
         if (def.type === OptionType.CUSTOM) return def.default ?? null;
-        if (def.type === OptionType.COMPONENT) return null;
+        if (def.type === OptionType.COMPONENT) return def.default ?? null;
         if (def.type === OptionType.BIGINT) return def.default !== undefined ? String(def.default) : "0";
         return def.default ?? { string: "", number: 0, boolean: false, slider: 0 }[def.type];
     };
@@ -1032,9 +903,20 @@
         removeChangeListener: (path, callback) => unwatchSettings("path", path, callback),
         removePrefixChangeListener: (path, callback) => unwatchSettings("prefix", path, callback),
         removeGlobalChangeListener: callback => unwatchSettings("global", "", callback),
+        markAsChanged() {
+            for (const watcher of settingWatchers) {
+                if (watcher.kind === "global") guard("setting", () => watcher.callback(PlainSettings, ""));
+            }
+        },
     });
 
     const storedSettings = name => settingsOp("stored", `plugins.${name}`).value;
+    const migrateSettingFromStorage = (key, storageKey, accepts) => {
+        const value = storage.get(storageKey);
+        if (value === undefined || !accepts(value)) return;
+        if (!storedSettings(manifest.name).includes(key) && !host.setSetting(key, JSON.stringify(value), false)) return;
+        storage.delete(storageKey);
+    };
     const moveSetting = (from, fromKey, to, toKey) => {
         if (storedSettings(from).includes(fromKey) && !storedSettings(to).includes(toKey)) {
             settingsOp("move", `plugins.${from}.${fromKey}`, `plugins.${to}.${toKey}`);
@@ -1071,6 +953,12 @@
     };
     const isSettingHidden = (settings, setting) => "hidden" in setting
         && (typeof setting.hidden === "function" ? Boolean(setting.hidden.call(settings)) : Boolean(setting.hidden));
+    const setPluginRunning = (plugin, running) => {
+        const info = pluginInfo(String(plugin?.name ?? plugin));
+        if (!info || info.started === running || (!running && info.required)) return false;
+        writeSetting("set", `plugins.${info.name}.enabled`, running);
+        return true;
+    };
     const PluginManager = Object.freeze({
         plugins: new Proxy({}, {
             get: (_, key) => typeof key === "string" ? pluginInfo(key) ?? undefined : undefined,
@@ -1083,9 +971,12 @@
                 return info ? { enumerable: true, configurable: true, writable: false, value: info } : undefined;
             },
         }),
-        isPluginEnabled: name => settingsOp("get", `plugins.${name}.enabled`).value === true,
+        isPluginEnabled: name => pluginInfo(String(name))?.required === true || settingsOp("get", `plugins.${name}.enabled`).value === true,
         isPluginRequired: name => pluginInfo(String(name))?.required ?? false,
         pluginRequiresRestart: plugin => plugin.requiresRestart === true,
+        startPlugin: plugin => setPluginRunning(plugin, true),
+        stopPlugin: plugin => setPluginRunning(plugin, false),
+        startDependenciesRecursive: () => ({ restartNeeded: false, failures: [] }),
         isSettingHidden,
         isSettingDisabled: (settings, setting) => "disabled" in setting
             && (typeof setting.disabled === "function" ? Boolean(setting.disabled.call(settings)) : Boolean(setting.disabled)),
@@ -1153,9 +1044,6 @@
     const definePlugin = definition => {
         if (plugin) throw new Error("definePlugin was already called");
         plugin = definition;
-        for (const [label, run] of Object.entries(definition.toolboxActions ?? {})) {
-            if (label.trim() && typeof run === "function") toolboxActions.set(label, run);
-        }
         const settings = Object.entries(definition.settings?.def ?? {}).map(([key, def]) => ({
             key,
             label: def.displayName ?? key.replace(/([a-z\d])([A-Z])/g, "$1 $2").replace(/^./, c => c.toUpperCase()),
@@ -1171,7 +1059,7 @@
             restartNeeded: !!def.restartNeeded,
             hidden: typeof def.hidden !== "function" && !!def.hidden,
             // The settings page asks the plugin about these, see settingStates and checkSetting.
-            checked: typeof def.hidden === "function" || !!def.disabled || !!def.isValid || !!def.placeholder || !!def.multiline
+            checked: typeof def.hidden === "function" || !!def.disabled || !!def.isValid || !!def.placeholder || !!def.multiline || def.componentProps?.type === "password"
                 || def.min !== undefined || def.max !== undefined,
         }));
         host.defineSettings(JSON.stringify(settings));
@@ -1209,8 +1097,8 @@
         guilds: () => queryStore("guilds") ?? [],
         channel: id => queryStore("channel", String(id)),
         channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
-        readStates: () => queryStore("readStates") ?? [],
-        unreadChannels: () => queryStore("unreadChannels") ?? [],
+        cachedDmSummaries: () => queryStore("cachedDmSummaries") ?? [],
+        unreadChannels: batch => queryStore("unreadChannels", batch === undefined ? "" : JSON.stringify(batch)) ?? [],
         activeChannelId: () => queryStore("activeChannelId") ?? null,
         windowFocused: () => queryStore("windowFocused") ?? true,
         relationship: userId => queryStore("relationship", String(userId)),
@@ -1221,6 +1109,10 @@
         presence: userId => queryStore("presence", String(userId)),
         messages: (channelId, limit = 50) => queryStore("messages", String(channelId), String(limit)) ?? [],
         message: (channelId, messageId) => queryStore("message", String(channelId), String(messageId)),
+        frecency: () => JSON.parse(host.frecencyOp("get", "")) ?? undefined,
+        loadFrecency: async () => stores.frecency()
+            ?? JSON.parse(host.frecencyOp("set", String((await request("GET")("/users/@me/settings-proto/2")).body?.settings ?? ""))),
+        profile: (userId, guildId) => queryStore("profile", String(userId), guildId ? String(guildId) : ""),
     });
 
     const generateId = () => host.generateId();
@@ -1331,6 +1223,48 @@
 
     const registeredCommands = new Map();
 
+    const DraftType = Object.freeze({
+        ChannelMessage: 0, ThreadSettings: 1, FirstThreadMessage: 2, ApplicationLauncherCommand: 3, Poll: 4, SlashCommand: 5,
+        ForwardContextMessage: 6, InteractionModal: 7, ScheduledMessage: 8,
+    });
+    // Files picked for a command's ATTACHMENT options, by channel, under the option name as upstream's upload id.
+    const commandUploads = new Map();
+    const readUpload = (id, offset) => new Promise((resolve, reject) => {
+        const request = host.requestId();
+        requests.set(request, { resolve, reject, file: "upload" });
+        host.readUpload(request, id, offset);
+    });
+    const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", bmp: "image/bmp" };
+    const cloudUpload = (option, { id, filename, size }) => {
+        const mimeType = imageTypes[filename.split(".").pop().toLowerCase()] ?? "application/octet-stream";
+        const bytes = async () => {
+            let out;
+            for (let offset = 0; !out || offset < out.length;) {
+                const { size, chunk } = await readUpload(id, offset);
+                out ??= new Uint8Array(size);
+                if (!chunk.length) return out.slice(0, offset);
+                out.set(chunk.subarray(0, out.length - offset), offset);
+                offset += chunk.length;
+            }
+            return out;
+        };
+        const file = Object.freeze({
+            name: filename, size, type: mimeType, lastModified: Date.now(),
+            bytes, arrayBuffer: async () => (await bytes()).buffer, text: async () => new (getCodecApis().TextDecoder)().decode(await bytes()),
+        });
+        return Object.freeze({ id: option, filename, size, mimeType, isImage: mimeType.startsWith("image/"), isVideo: false, item: Object.freeze({ file, platform: 1 }) });
+    };
+    const uploadsOf = (channelId, draftType) => draftType === DraftType.SlashCommand ? [...commandUploads.get(String(channelId))?.values() ?? []] : [];
+    const uploads = Object.freeze({
+        getUpload: (channelId, uploadId, draftType) => uploadsOf(channelId, draftType).find(upload => upload.id === uploadId),
+        getUploads: uploadsOf,
+        getFirstUpload: (channelId, draftType) => uploadsOf(channelId, draftType)[0] ?? null,
+        getUploadCount: (channelId, draftType) => uploadsOf(channelId, draftType).length,
+        clearAll: (channelId, draftType) => {
+            if (draftType === DraftType.SlashCommand) commandUploads.delete(String(channelId));
+        },
+    });
+
     const commandFailed = (command, channelId, error) => {
         log.error(`/${command.name}:`, error);
         sendBotMessage(channelId, {
@@ -1360,7 +1294,11 @@
             });
         }
         const channel = stores.channel(message.channelId) ?? { id: message.channelId };
-        const ctx = { channel, guild: channel.guild_id ? stores.guild(channel.guild_id) : undefined };
+        const ctx = {
+            channel,
+            guild: channel.guild_id ? stores.guild(channel.guild_id) : undefined,
+            messageReference: message.messageReference,
+        };
         if (command.predicate && !command.predicate(ctx)) return { cancel: false };
         let target = command;
         let args;
@@ -1371,6 +1309,9 @@
                 if (!sub) throw new Error(`Pick one of ${command.options.map(option => option.name).join(", ")}`);
                 target = { ...command, ...sub, name: `${command.name} ${sub.name}`, rootCommand: command };
                 text = text.slice(name.length).trimStart();
+            }
+            if (native?.some(({ upload }) => upload)) {
+                commandUploads.set(message.channelId, new Map(native.filter(({ upload }) => upload).map(({ name, upload }) => [name, cloudUpload(name, upload)])));
             }
             args = native && target === command
                 ? native.map(({ name, value }) => {
@@ -1472,6 +1413,8 @@
         ApplicationCommandType,
         ApplicationCommandInputType,
         ApplicationCommandOptionType,
+        DraftType,
+        uploads,
         OptionalMessageOption: Object.freeze({
             name: "message", displayName: "message", description: "Your message", displayDescription: "Your message", type: Opt.STRING, required: false,
         }),
@@ -1671,16 +1614,83 @@
         getSurfaceData: surface => Object.freeze(JSON.parse(host.surfaceData(surface))),
     });
 
+    function messageEmojis(message) {
+        const suppliedValid = Array.isArray(message.validNonShortcutEmojis) ? message.validNonShortcutEmojis : null;
+        const suppliedInvalid = Array.isArray(message.invalidEmojis) ? message.invalidEmojis : null;
+        if (suppliedValid && suppliedInvalid) return;
+        const supplied = new Set([...(suppliedValid ?? []), ...(suppliedInvalid ?? [])].map(emoji => String(emoji.id)));
+        const matches = [...String(message.content ?? "").matchAll(/\\[\s\S]|(`+)[\s\S]*?\1|<(a?):(\w+):(\d+)>/g)].filter(match => match[4]);
+        const known = new Map();
+        let resolved = false;
+        if (matches.length) {
+            const ids = new Set(matches.map(match => match[4]));
+            const me = stores.me();
+            const channel = stores.channel(message.channelId);
+            const guilds = stores.guilds();
+            const destination = guilds.find(guild => guild.id === channel?.guild_id);
+            resolved = Boolean(me && channel && (!channel.guild_id || destination));
+            const self = me && destination?.members?.find(member => (member.user?.id ?? member.user_id) === me.id);
+            let external = true;
+            if (self && destination.owner_id !== me.id && destination.roles?.some(role => role.id === destination.id)) {
+                const roles = new Set(self.roles ?? []);
+                const permissions = destination.roles.reduce((bits, role) =>
+                    role.id === destination.id || roles.has(role.id) ? bits | BigInt(role.permissions ?? 0) : bits, 0n);
+                if (!(permissions & 8n)) {
+                    const source = [10, 11, 12].includes(channel.type) ? stores.channel(channel.parent_id) ?? channel : channel;
+                    const overwrites = source.permission_overwrites ?? [];
+                    const bit = 1n << 18n;
+                    external = Boolean(permissions & bit);
+                    for (const group of [
+                        overwrites.filter(ow => ow.id === destination.id),
+                        overwrites.filter(ow => roles.has(ow.id)),
+                        overwrites.filter(ow => ow.id === me.id),
+                    ]) {
+                        if (group.some(ow => BigInt(ow.deny ?? 0) & bit)) external = false;
+                        if (group.some(ow => BigInt(ow.allow ?? 0) & bit)) external = true;
+                    }
+                }
+            }
+            for (const guild of guilds) {
+                for (const emoji of guild.emojis ?? []) {
+                    if (!ids.has(emoji.id)) continue;
+                    const member = me && guild.members?.find(member => (member.user?.id ?? member.user_id) === me.id);
+                    const restricted = emoji.roles?.length && me && !emoji.roles.some(role => member?.roles?.includes(role));
+                    const outside = channel && channel.guild_id !== guild.id;
+                    const premium = !emoji.managed && me && !me.premium_type;
+                    const unavailable = emoji.available === false || restricted || (outside && !external)
+                        || (premium && (emoji.animated || outside));
+                    known.set(emoji.id, { emoji: { ...emoji, guildId: guild.id }, unavailable });
+                }
+            }
+        }
+        const valid = [], invalid = [];
+        for (const [, , animated, name, id] of matches) {
+            if (supplied.has(id)) continue;
+            const { emoji, unavailable } = known.get(id) ?? {};
+            const rejected = suppliedValid || (!suppliedInvalid && (unavailable || (!emoji && resolved)));
+            const list = rejected ? invalid : valid;
+            list.push({ ...emoji, id, name: emoji?.name ?? name, originalName: name, animated: emoji?.animated ?? (animated === "a") });
+        }
+        Object.defineProperties(message, {
+            validNonShortcutEmojis: { value: suppliedValid ?? valid, configurable: true },
+            invalidEmojis: { value: suppliedInvalid ?? invalid, configurable: true },
+        });
+    }
+
     const equicord = Object.freeze({
         name: manifest.name,
         manifest: Object.freeze(manifest),
         OptionType,
         definePlugin,
         definePluginSettings,
+        openSettingsTab: () => host.settingsTab("open"),
+        refreshSettingsTab: () => host.settingsTab("refresh"),
+        iconNames: () => host.iconNames(),
         Settings,
         PlainSettings,
         SettingsStore,
         migratePluginSettings,
+        migrateSettingFromStorage,
         migratePluginSetting,
         migratePluginToSettings,
         migrateSettingToPlugin,
@@ -1730,42 +1740,41 @@
                 if (res === false || res?.cancel) return false;
                 return req;
             }),
-            onResponse(filter, handler) {
-                if (typeof filter === "function") {
-                    const passedFilter = typeof handler === "string" || (handler && typeof handler === "object" && !Array.isArray(handler)) ? handler : "/";
-                    handler = filter;
-                    filter = passedFilter;
-                }
-                if (typeof handler !== "function") throw new TypeError("expected a response handler");
-                const spec = normalizeResponseFilter(filter);
-                const registered = JSON.parse(host.registerResponseFilter(JSON.stringify(spec)));
-                if (registered.error !== undefined) throw new Error(registered.error);
-                const entry = {
-                    prefix: spec.prefix ?? null,
-                    method: spec.method ?? null,
-                    regex: spec.regex === undefined ? null : new RegExp(spec.regex),
-                    handler,
-                    id: registered.id,
-                };
-                responseListeners.push(entry);
-                const stop = listen("before")("equicord:rest-after", () => {});
-                return () => {
-                    const at = responseListeners.indexOf(entry);
-                    if (at >= 0) responseListeners.splice(at, 1);
-                    stop();
-                    host.removeResponseFilter(entry.id);
-                };
-            },
         }),
         native: Object.freeze(native),
+        composer: Object.freeze({
+            getDraft: channelId => native.getDraft?.(String(channelId)) ?? "",
+            getDrafts: () => native.getDrafts?.() ?? [],
+            insertText: text => native.insertText?.(String(text)),
+            setDraft: text => native.setDraft?.(String(text)),
+        }),
         messages: Object.freeze({
             onBeforeSend: handler => listen("before")("equicord:send", message => {
-                if (handler(message.channelId, message)?.cancel) return false;
-                return message;
+                const { channelId, content } = message;
+                messageEmojis(message);
+                const stickerIds = message.stickerIds ?? [];
+                const uploads = message.uploads ?? message.attachments ?? [];
+                const options = { channelId, content, command: null, location: "chat_input", uploads, stickerIds, stickers: stickerIds, messageReference: message.messageReference };
+                const props = { content, uploads, channel: stores.channel(channelId) ?? { id: channelId }, hasStickers: stickerIds.length > 0 };
+                const result = handler(channelId, message, options, props);
+                return result instanceof Promise ? result.then(res => res?.cancel ? false : message) : result?.cancel ? false : message;
             }),
             onBeforeEdit: handler => listen("before")("equicord:edit", message => {
-                if (handler(message.channelId, message.messageId, message)?.cancel) return false;
-                return message;
+                messageEmojis(message);
+                const result = handler(message.channelId, message.messageId, message);
+                return result instanceof Promise ? result.then(res => res?.cancel ? false : message) : result?.cancel ? false : message;
+            }),
+            onClick: handler => listen("before")("equicord:message-click", payload => {
+                const { channelId, messageId, event } = payload;
+                const message = { id: messageId, channel_id: channelId, ...stores.message(channelId, messageId) };
+                handler(message, stores.channel(channelId) ?? { id: channelId }, {
+                    ...event,
+                    target: { messageId, channelId },
+                    get defaultPrevented() { return Boolean(payload.flags & 1); },
+                    preventDefault() { payload.flags |= 1; },
+                    stopPropagation() { payload.flags |= 2; },
+                });
+                return payload;
             }),
             sendBotMessage,
             updateMessage(channelId, messageId, patch = {}) {
@@ -1778,6 +1787,18 @@
                 return user ? JSON.parse(user) : undefined;
             },
         }),
+        images: Object.freeze({
+            decode: bytes => imageJob("decode", [bytes]),
+            async text(width, text, { font = "sans-serif", size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
+                if (typeof text !== "string" || text.length > 2048) throw new RangeError("Invalid image text.");
+                return (await imageJob("text", [{ text, font, size, padding, color, background }], width))[0];
+            },
+            async canvas(width, height, layers = []) {
+                return (await imageJob("canvas", layers, width, height))[0];
+            },
+            encodePng: image => imageJob("png", [image]),
+            encodeGif: frames => imageJob("gif", frames, frames[0]?.width, frames[0]?.height),
+        }),
         files: Object.freeze({
             pickJson() {
                 return new Promise((resolve, reject) => {
@@ -1786,12 +1807,30 @@
                     host.pickFile(id);
                 });
             },
+            pickFiles({ accept = "", multiple = false } = {}) {
+                return new Promise((resolve, reject) => {
+                    const id = host.requestId();
+                    requests.set(id, { resolve, reject, file: "pickFiles" });
+                    host.pickFiles(id, String(accept), Boolean(multiple));
+                });
+            },
             saveJson(defaultName, content) {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
                     requests.set(id, { resolve, reject, file: "save" });
                     host.saveFile(id, String(defaultName), String(content));
                 });
+            },
+            saveBytes(defaultName, bytes) {
+                return new Promise((resolve, reject) => {
+                    const id = host.requestId();
+                    requests.set(id, { resolve, reject, file: "save" });
+                    host.saveBytes(id, String(defaultName), bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+                });
+            },
+            zipSync(files, { level = 6 } = {}) {
+                const entries = Object.entries(files);
+                return host.zip(entries.map(([name]) => name), entries.map(([, bytes]) => bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)), Number(level));
             },
         }),
         dataStore: (() => {
@@ -1930,6 +1969,7 @@
                         noPersist: Boolean(data?.noPersist),
                         permanent: Boolean(data?.permanent),
                         dismissOnClick: data?.dismissOnClick !== false,
+                        toast: data?.toast || undefined,
                     };
                 const id = JSON.parse(host.notificationOp("show", JSON.stringify(payload)));
                 const { onClick, onClose } = typeof data === "string" ? {} : (data ?? {});
@@ -1947,7 +1987,6 @@
                     });
                 }
                 notificationCallbacks.set(id, { onClick, onClose });
-                // A desktop notification never reports that it closed.
                 if (notificationCallbacks.size > 64) notificationCallbacks.delete(notificationCallbacks.keys().next().value);
             },
             openLog() {
@@ -1990,9 +2029,13 @@
                     const ch = stores.channel(ev.channelId);
                     if (ch && ch.guild_id) ev.guildId = ch.guild_id;
                 }
-                if (ev.channelId && ev.messageId && !ev.userId) {
+                if (ev.channelId && ev.messageId && (!ev.userId || !ev.attachmentId)) {
                     const msg = stores.message(ev.channelId, ev.messageId);
-                    if (msg && msg.author && msg.author.id) ev.userId = msg.author.id;
+                    if (!ev.userId && msg?.author?.id) ev.userId = msg.author.id;
+                    if (!ev.attachmentId && msg?.attachments?.length === 1 &&
+                        ["image-context", "attachment-context", "attachment-link-context"].includes(ev.navId ?? ev.target)) {
+                        ev.attachmentId = msg.attachments[0].id;
+                    }
                 }
                 return ev;
             };
@@ -2175,14 +2218,21 @@
                         },
                         channel: stores.channel(channelId),
                     };
-                    const serialized = guard(`messageAccessory:${id}`, () => {
-                        const result = guard(`renderMessageAccessory:${id}`, () => render(props));
-                        return JSON.stringify(toUiNode(result));
-                    });
-                    host.extensionOp("messageAccessoryResult", JSON.stringify({
-                        channelId, messageId, request, id,
-                        node: serialized ? JSON.parse(serialized) : null,
-                    }));
+                    const send = (value, pending = false) => {
+                        const serialized = guard(`messageAccessory:${id}`, () => JSON.stringify(toUiNode(value)));
+                        host.extensionOp("messageAccessoryResult", JSON.stringify({
+                            channelId, messageId, request, id, pending,
+                            node: serialized ? JSON.parse(serialized) : null,
+                        }));
+                    };
+                    let loading;
+                    const result = guard(`renderMessageAccessory:${id}`, () => render(props, node => { loading = node; }));
+                    if (result instanceof Promise) {
+                        send(loading, true);
+                        result.then(value => send(value), () => send(null));
+                    } else {
+                        send(result);
+                    }
                 }
             }
             function forgetAccessoryFactory(id) {
@@ -2275,6 +2325,9 @@
                         stopRenderingDecorations = undefined;
                     }
                     return decorationSlot.remove(key);
+                },
+                refresh(userId) {
+                    host.extensionOp("refreshMessageDecorations", JSON.stringify({ userId }));
                 },
             });
             const popoverSlot = makeSlot("message_popover");
@@ -2386,22 +2439,29 @@
                 },
             });
             const profileSectionFactories = new Map();
+            const profileCollectionFactories = new Map();
             let stopRenderingProfileSections;
             function answerProfileSections({ userId, isSideBar, request, factories }) {
-                for (const [owner, id] of factories) {
+                for (const [owner, id, isCollection] of factories) {
                     if (owner !== manifest.name) continue;
-                    const render = profileSectionFactories.get(id);
+                    const render = (isCollection ? profileCollectionFactories : profileSectionFactories).get(id);
                     if (!render) continue;
                     void (async () => {
                         let node = null;
                         try {
-                            node = JSON.stringify(toUiNode(await render({ userId, isSideBar })));
+                            const props = isCollection ? { user: stores.user(userId) ?? { id: userId }, isSideBar } : { userId, isSideBar };
+                            node = JSON.stringify(toUiNode(await render(props)));
                         } catch (error) {
-                            log.error(`Failed to render profile section: ${id}`, error);
+                            log.error(`Failed to render profile ${isCollection ? "collection" : "section"}: ${id}`, error);
                         }
-                        host.extensionOp("profileSectionResult", JSON.stringify({ userId, isSideBar, request, id, node: node ? JSON.parse(node) : null }));
+                        host.extensionOp("profileSectionResult", JSON.stringify({ userId, isSideBar, isCollection, request, id, node: node ? JSON.parse(node) : null }));
                     })();
                 }
+            }
+            function stopProfileRenderingWhenEmpty() {
+                if (profileSectionFactories.size || profileCollectionFactories.size) return;
+                stopRenderingProfileSections?.();
+                stopRenderingProfileSections = undefined;
             }
             const profileSectionSlot = makeSlot("profile_section");
             const profileSections = Object.freeze({
@@ -2417,11 +2477,23 @@
                 removeProfileSection(id, target) {
                     id = String(id);
                     if (!profileSectionFactories.delete(id)) return profileSectionSlot.remove(id, target);
-                    if (!profileSectionFactories.size) {
-                        stopRenderingProfileSections?.();
-                        stopRenderingProfileSections = undefined;
-                    }
+                    stopProfileRenderingWhenEmpty();
                     return Boolean(JSON.parse(host.extensionOp("removeProfileSection", JSON.stringify({ id }))).ok);
+                },
+            });
+            const profileCollections = Object.freeze({
+                addProfileCollection(id, render, priority = 0) {
+                    id = String(id);
+                    profileCollectionFactories.set(id, render);
+                    stopRenderingProfileSections ??= listen("after")("equicord:render-profile-sections", answerProfileSections);
+                    const encodedPriority = Math.abs(priority) === Infinity ? String(priority) : priority;
+                    host.extensionOp("addProfileSection", JSON.stringify({ id, priority: encodedPriority, isCollection: true }));
+                },
+                removeProfileCollection(id) {
+                    id = String(id);
+                    if (!profileCollectionFactories.delete(id)) return false;
+                    stopProfileRenderingWhenEmpty();
+                    return Boolean(JSON.parse(host.extensionOp("removeProfileSection", JSON.stringify({ id, isCollection: true }))).ok);
                 },
             });
             const bindContextMenu = (key, target, itemId, parentHandler, childHandlers) => {
@@ -2463,6 +2535,13 @@
                 const answers = data.answers[manifest.name] = {};
                 const context = enrichClick({
                     navId: data.navId,
+                    selectedText: data.selectedText,
+                    activityId: data.activityId,
+                    applicationId: data.applicationId,
+                    roleId: data.roleId,
+                    emojiId: data.emojiId,
+                    stickerId: data.stickerId,
+                    attachmentId: data.attachmentId,
                     channelId: data.channelId,
                     guildId: data.guildId,
                     userId: data.userId,
@@ -2492,6 +2571,13 @@
                 if (!patches.size && !globalPatches.size) return;
                 const context = enrichClick({
                     navId: data.navId,
+                    selectedText: data.selectedText,
+                    activityId: data.activityId,
+                    applicationId: data.applicationId,
+                    roleId: data.roleId,
+                    emojiId: data.emojiId,
+                    stickerId: data.stickerId,
+                    attachmentId: data.attachmentId,
                     channelId: data.channelId,
                     guildId: data.guildId,
                     userId: data.userId,
@@ -2660,6 +2746,10 @@
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),
                 userArea: makeSlot("user_area"),
+                overlay: {
+                    viewport: () => JSON.parse(host.overlay("")),
+                    draw: items => host.overlay(JSON.stringify(items)) === "true",
+                },
                 headerBar: (() => {
                     const slot = makeSlot("header_bar");
                     const renderButtons = () => {
@@ -2702,6 +2792,7 @@
                 serverList: makeSlot("server_list"),
                 nicknameIcons,
                 profileSections,
+                profileCollections,
                 modals: Object.freeze({
                     alert(title, body = "") {
                         const opts = typeof title === "object" && title !== null ? title : { title: String(title ?? ""), body: String(body ?? "") };
@@ -2876,7 +2967,7 @@
                     return popped;
                 },
                 dismiss(id) {
-                    const key = String(id?.id ?? id);
+                    const key = String(id?.id ?? id ?? JSON.parse(host.noticeOp("current", "{}"))?.id);
                     const unsub = noticeCallbacks.get(key);
                     if (unsub) {
                         unsub();
@@ -2954,6 +3045,24 @@
                 const body = patch && typeof patch === "object" ? patch : {};
                 host.userSettingsOp("applyPatch", JSON.stringify({ patch: body }));
                 return equicord.RestAPI.patch({ url: "/users/@me/settings", body });
+            },
+            definitions() {
+                return JSON.parse(host.userSettingsOp("definitions", "{}")).value ?? [];
+            },
+            getSetting(group, name) {
+                return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
+            },
+            async updateSetting(group, name, value) {
+                const op = next => JSON.parse(host.userSettingsOp("updateSetting", JSON.stringify({ group: String(group), name: String(name), value: next ?? null })));
+                const old = equicord.userSettings.getSetting(group, name);
+                const res = op(typeof value === "function" ? value(old) : value);
+                if (res.error !== undefined) throw new Error(res.error);
+                try {
+                    await equicord.RestAPI.patch({ url: "/users/@me/settings-proto/1", body: { settings: res.settings } });
+                } catch (e) {
+                    op(old);
+                    throw e;
+                }
             },
             onChange(handler) {
                 const off1 = listen("after")("USER_SETTINGS_UPDATE", data => handler(data, "USER_SETTINGS_UPDATE"));
@@ -3089,18 +3198,21 @@
                     return player;
                 },
                 identifyAudioType: audio => host.audioType(String(audio)),
+                audioProcessorFunctions,
                 defaultAudioNames: () => host.audioNames(),
+                soundpacks: () => host.soundpacks(),
+                getSoundpackMap: pack => host.soundpackMap(String(pack)),
                 addAudioProcessor(key, processor) {
                     if (typeof processor !== "function") throw new TypeError("expected a function");
-                    audioProcessors.set(String(key), processor);
+                    audioProcessorFunctions[String(key)] = processor;
                     processing ??= listen("before")("equicord:audio", data => {
-                        for (const [name, fn] of audioProcessors) guard(`audio processor ${name}`, () => fn(data));
+                        for (const [name, fn] of Object.entries(audioProcessorFunctions)) guard(`audio processor ${name}`, () => fn(data));
                         return data;
                     });
                 },
                 removeAudioProcessor(key) {
-                    audioProcessors.delete(String(key));
-                    if (audioProcessors.size || !processing) return;
+                    delete audioProcessorFunctions[String(key)];
+                    if (Object.keys(audioProcessorFunctions).length || !processing) return;
                     processing();
                     processing = null;
                 },
@@ -3288,7 +3400,14 @@
     defineLazy("Intl", buildIntl);
 
     return {
-        toolboxLabels: () => [...toolboxActions.keys()],
+        toolboxLabels() {
+            const { toolboxActions: source } = plugin ?? {};
+            toolboxActions.clear();
+            for (const [label, run] of Object.entries((typeof source === "function" ? source() : source) ?? {})) {
+                if (label.trim() && typeof run === "function") toolboxActions.set(label, run);
+            }
+            return [...toolboxActions.keys()];
+        },
         toolboxClick: (label) => toolboxActions.get(label)?.(),
         ready: () => plugin !== null,
         refreshSurface,
@@ -3344,6 +3463,7 @@
             }
             if (plugin.onBeforeMessageSend) equicord.messages.onBeforeSend(plugin.onBeforeMessageSend.bind(plugin));
             if (plugin.onBeforeMessageEdit) equicord.messages.onBeforeEdit(plugin.onBeforeMessageEdit.bind(plugin));
+            if (plugin.onMessageClick) equicord.messages.onClick(plugin.onMessageClick.bind(plugin));
             if (plugin.renderMessageAccessory) {
                 equicord.ui.messageAccessories.addMessageAccessory(manifest.name, plugin.renderMessageAccessory.bind(plugin));
             }
@@ -3360,6 +3480,10 @@
             if (plugin.renderProfileSection) {
                 const { render, priority } = plugin.renderProfileSection;
                 equicord.ui.profileSections.addProfileSection(manifest.name, render.bind(plugin), priority);
+            }
+            if (plugin.renderProfileCollection) {
+                const { render, priority } = plugin.renderProfileCollection;
+                equicord.ui.profileCollections.addProfileCollection(manifest.name, render.bind(plugin), priority);
             }
             if (plugin.onBeforeRestRequest) equicord.RestAPI.onBeforeRequest(plugin.onBeforeRestRequest.bind(plugin));
             if (plugin.gatewaySendBefore) {
@@ -3386,6 +3510,7 @@
             if (plugin.renderMemberListDecorator) addMemberListDecorator(manifest.name, plugin.renderMemberListDecorator.bind(plugin));
             const result = plugin.start?.();
             if (result instanceof Promise) result.catch(error => log.error("start:", error));
+            return !!plugin.settingsTab;
         },
         stop() {
             guard("stop", () => plugin.stop?.());
@@ -3400,7 +3525,6 @@
                 for (const event of handlers[kind].keys()) host.unsubscribe(kind, event);
                 handlers[kind].clear();
             }
-            responseListeners.length = 0;
             for (const id of timers.keys()) host.clearTimer(id);
             timers.clear();
             registeredCommands.clear();
@@ -3432,7 +3556,7 @@
             liveSettings.clear();
             settingSeen.clear();
             settingsListening = false;
-            for (const key of [...audioProcessors.keys()]) equicord.audio.removeAudioProcessor(key);
+            for (const key of Object.keys(audioProcessorFunctions)) equicord.audio.removeAudioProcessor(key);
             audioPlayers.clear();
             audioRequests.clear();
             profileBadges.clear();
@@ -3442,15 +3566,17 @@
             decorationAnswers.clear();
             decoratorsListening = false;
         },
-        before(event, json) {
-            if (event === "equicord:rest-after") return answerResponseHooks(json);
+        async before(event, json) {
             let value = JSON.parse(json);
             let changed = false;
             const wildcard = event.startsWith("equicord:out:")
                 ? (event === "equicord:out:*" ? [] : handlers.before.get("equicord:out:*") ?? [])
                 : (event.startsWith("equicord:") ? [] : handlers.before.get("*") ?? []);
             for (const entry of [...handlers.before.get(event) ?? [], ...wildcard]) {
-                const result = guard(event, () => entry.handler(value, event));
+                let result = guard(event, () => entry.handler(value, event));
+                if (result instanceof Promise && (event === "equicord:send" || event === "equicord:edit")) {
+                    result = await result.catch(error => log.error(event, error));
+                }
                 if (result === false) return false;
                 if (result instanceof Promise) {
                     if (!entry.warned) log.warn(`${event}: a before handler returned a promise, its answer is ignored`);
@@ -3476,6 +3602,12 @@
             else host.restartTimer(id, timer.repeat);
             guard("timer", () => timer.fn(...timer.args));
         },
+        imageDone(id, error, result) {
+            const request = requests.get(id);
+            requests.delete(id);
+            if (error) request?.reject(new Error(error));
+            else request?.resolve(result);
+        },
         settled(id, json) {
             const { resolve, reject, url, file, cloud, sql } = requests.get(id) ?? {};
             requests.delete(id);
@@ -3487,6 +3619,10 @@
             if (file) {
                 if (error !== undefined) return reject(new Error(error));
                 if (file === "pick") return resolve(parsed.cancelled ? null : (text ?? null));
+                if (file === "pickFiles") {
+                    return resolve(parsed.cancelled ? null : parsed.files.map(({ name, bytesBase64 }) => ({ name, bytes: base64ToBytes(bytesBase64) })));
+                }
+                if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
                 return resolve(Boolean(parsed.saved));
             }
             if (error !== undefined) return reject(new Error(error));
@@ -3530,7 +3666,7 @@
                 const [hidden, disabled] = [def.hidden, def.disabled].map(flag => typeof flag === "function"
                     ? !!guard(`hidden or disabled ${key}`, () => flag.call(plugin.settings))
                     : !!flag);
-                states[key] = { hidden, disabled, placeholder: def.placeholder, multiline: def.multiline };
+                states[key] = { hidden, disabled, placeholder: def.placeholder, multiline: def.multiline, password: def.componentProps?.type === "password" || undefined };
             }
             return JSON.stringify(states);
         },
@@ -3552,20 +3688,22 @@
             return typeof answer === "string" ? answer : "Invalid input provided";
         },
         renderUi(key) {
-            const def = plugin?.settings?.def[key];
-            if (typeof def?.render !== "function") return null;
-            const tree = guard(`render ${key}`, () => def.render());
+            const def = key === "$tab" ? plugin?.settingsTab : key ? plugin?.settings?.def[key] : plugin;
+            const render = key ? def?.render : def?.settingsAboutComponent;
+            if (typeof render !== "function") return null;
+            const tree = guard(`render ${key || "about"}`, () => render.call(def));
             return tree ? JSON.stringify(tree) : null;
         },
         uiAction(key, action, value) {
-            const def = plugin?.settings?.def[key];
-            if (typeof def?.onAction === "function") {
-                guard(`uiAction ${key}:${action}`, () => def.onAction(action, value));
+            const def = key === "$tab" ? plugin?.settingsTab : key ? plugin?.settings?.def[key] : plugin;
+            const onAction = key ? def?.onAction : def?.onAboutAction;
+            if (typeof onAction === "function") {
+                guard(`uiAction ${key}:${action}`, () => onAction.call(def, action, value));
             }
         },
         tabInfo() {
             const tab = plugin?.settingsTab;
-            if (!tab || typeof tab.render !== "function") return null;
+            if (!tab || typeof tab.render !== "function" || typeof tab.id !== "string") return null;
             return JSON.stringify({
                 id: typeof tab.id === "string" ? tab.id : "",
                 label: typeof tab.label === "string" ? tab.label : "",

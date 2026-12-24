@@ -94,7 +94,7 @@ fn open_source() {
     open(OsStr::new(super::REPO_URL));
 }
 
-fn invite() {
+pub(crate) fn invite() {
     open(OsStr::new(crate::branding::DISCORD));
 }
 
@@ -145,7 +145,7 @@ fn delete_notification(id: &str, _: *mut c_void) {
 
 // Year, month, day, hour and minute of a Unix time in the local zone.
 #[cfg(windows)]
-fn local_time(seconds: u64) -> [u16; 5] {
+pub(crate) fn local_time(seconds: u64) -> [u16; 5] {
     unsafe extern "system" {
         fn FileTimeToSystemTime(file: *const u64, system: *mut [u16; 8]) -> i32;
         fn SystemTimeToTzSpecificLocalTime(zone: *const c_void, utc: *const [u16; 8], local: *mut [u16; 8]) -> i32;
@@ -163,7 +163,7 @@ fn local_time(seconds: u64) -> [u16; 5] {
 }
 
 #[cfg(not(windows))]
-fn local_time(seconds: u64) -> [u16; 5] {
+pub(crate) fn local_time(seconds: u64) -> [u16; 5] {
     unsafe extern "C" {
         fn localtime_r(time: *const i64, out: *mut [i64; 8]) -> *mut c_void;
     }

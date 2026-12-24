@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { ChannelStore, PermissionStore } from "@api/Stores";
 import { EquicordDevs, PermissionsBits } from "@utils/constants";
@@ -6,7 +6,6 @@ import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
-const cleanups: (() => void)[] = [];
 let saving = false;
 
 type SerializedOverwrite = {
@@ -112,32 +111,32 @@ function handleContextMenuClick(event: Equicord.UiClickEvent): void {
     });
 }
 
+const patchCategoryMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
+    const category = getCategory(channelId);
+    if (!category || !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, category)) return;
+    const editIds = ["edit-channel", "edit-category"];
+    const group = findGroupChildrenByChildId(editIds, children);
+    if (!group || group.some(item => item?.id === "vc-duplicate-category")) return;
+    const editIndex = group.findIndex(item => editIds.includes(item?.id ?? ""));
+    group.splice(editIndex + 1, 0, {
+        id: "vc-duplicate-category",
+        label: "Duplicate Category",
+        onClick: handleContextMenuClick,
+    });
+};
+
 definePlugin({
     name: "DuplicateCategory",
     description: "Adds an option to duplicate a category with the same permissions.",
     tags: ["Utility"],
     authors: [EquicordDevs.lethied],
 
-    start() {
-        const menuItem = {
-            icon: "icons/Copy.svg",
-            id: "vc-duplicate-category",
-            label: "Duplicate Category",
-            after: ["Edit Channel", "Edit Category"],
-            render: ({ channelId }: Equicord.ContextMenuContext) => {
-                const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
-                return channel?.type === 4 && PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, channel) ? {} : null;
-            },
-            onClick: handleContextMenuClick,
-        };
-        cleanups.push(
-            addContextMenuItem("channel-context", menuItem),
-            addContextMenuItem("channel-category-context", menuItem),
-        );
+    contextMenus: {
+        "channel-context": patchCategoryMenu,
+        "channel-category-context": patchCategoryMenu,
     },
 
     stop() {
-        while (cleanups.length) cleanups.pop()?.();
         saving = false;
     },
 });

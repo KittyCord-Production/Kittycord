@@ -105,7 +105,7 @@ fn children(path: &str) -> BTreeSet<String> {
             plugin
                 .settings
                 .iter()
-                .filter(|setting| !matches!(setting.default, Literal::Component))
+                .filter(|setting| !matches!(setting.default, Literal::Component(None)))
                 .filter_map(|setting| setting.key.strip_prefix(&prefix))
                 .map(str::to_owned),
         );

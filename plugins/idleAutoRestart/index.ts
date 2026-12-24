@@ -37,6 +37,18 @@ definePlugin({
     authors: [EquicordDevs.SteelTech],
     settings,
 
+    toolboxActions() {
+        return {
+            [settings.store.isEnabled ? "Disable Auto Idle Restart" : "Enable Auto Idle Restart"]() {
+                settings.store.isEnabled = !settings.store.isEnabled;
+            },
+        };
+    },
+
+    gateway: {
+        "equicord:wheel": onActivity,
+    },
+
     start() {
         lastActivity = Date.now();
 

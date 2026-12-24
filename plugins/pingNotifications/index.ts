@@ -272,7 +272,7 @@ definePlugin({
         },
         MESSAGE_CREATE(msg: Record<string, any>) {
             const currentUserId = selfId ?? (typeof UserStore.getCurrentUser()?.id === "string" ? String(UserStore.getCurrentUser()!.id) : null);
-            if (!msg?.channel_id || !currentUserId) return;
+            if (!msg?.channel_id || msg.state === "SENDING" || !currentUserId) return;
             if (msg.author?.id === currentUserId) return;
             if (selfStatus === "dnd") return;
 
@@ -284,8 +284,9 @@ definePlugin({
                     ch = channels.get(msg.channel_id);
                 }
             }
-            const guildId: string | undefined = typeof msg.guild_id === "string" ? msg.guild_id : ch?.guildId;
-            const isDM = !guildId || ch?.type === 1 || ch?.type === 3;
+            if (!ch) return;
+            const guildId: string | undefined = typeof msg.guild_id === "string" ? msg.guild_id : ch.guildId;
+            const isDM = ch.type === 1 || ch.type === 3;
 
             if (isMuted(ch, guildId, msg.channel_id)) return;
             if (settings.store.ignoreMuted && blocked.has(msg.author?.id)) return;
@@ -305,8 +306,8 @@ definePlugin({
 
             if (!shouldNotify) return;
 
-            const authorName = msg.author?.username || "Unknown";
-            const channelName = ch?.name || (isDM ? (ch?.type === 3 ? "Group" : "DM") : "channel");
+            const authorName = UserStore.getUser(msg.author?.id)?.username || msg.author?.username || "Unknown";
+            const channelName = ch.name || (isDM ? "DM" : "Group");
             const body = formatContent(msg);
             const authorId = msg.author?.id ? String(msg.author.id) : "";
             const avatarHash = msg.author?.avatar ?? (authorId ? UserStore.getUser(authorId)?.avatar : undefined);

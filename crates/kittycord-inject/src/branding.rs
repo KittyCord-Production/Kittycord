@@ -4,8 +4,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-const ICON: &[u8] = include_bytes!("../../kittycord-loader/src/assets/kittycord.ico");
-const RECORD: &str = "kittycord-branding.bak";
+use super::brand::{Brand, ICON};
+use super::load_config::{BRANDING_ICON, BRANDING_NAME, BRANDING_RECORD as RECORD};
+
 const MAX_SECTION: usize = 4 << 20;
 const TAG: &[u8; 4] = b"EQB1";
 
@@ -123,8 +124,8 @@ fn unique_offset(haystack: &[u8], data: &[u8]) -> io::Result<usize> {
     }
 }
 
-fn brand_version(resource: &[u8]) -> io::Result<Vec<u8>> {
-    fn walk(bytes: &[u8], at: usize, depth: u8, found: &mut u8) -> Option<(usize, Vec<u8>)> {
+fn brand_version(resource: &[u8], name: &str) -> io::Result<Vec<u8>> {
+    fn walk(bytes: &[u8], at: usize, depth: u8, name: &str, found: &mut u8) -> Option<(usize, Vec<u8>)> {
         let length = le16(bytes, at)? as usize;
         let count = le16(bytes, at + 2)? as usize;
         let kind = le16(bytes, at + 4)?;
@@ -157,7 +158,7 @@ fn brand_version(resource: &[u8]) -> io::Result<Vec<u8>> {
             if kind != 1 {
                 return None;
             }
-            let brand = "Kittycord"
+            let brand = name
                 .encode_utf16()
                 .chain([0])
                 .flat_map(u16::to_le_bytes)
@@ -171,7 +172,7 @@ fn brand_version(resource: &[u8]) -> io::Result<Vec<u8>> {
         let mut child = value_end.next_multiple_of(4);
         while child + 6 <= end {
             node.resize(node.len().next_multiple_of(4), 0);
-            let (child_end, built) = walk(bytes.get(..end)?, child, depth + 1, found)?;
+            let (child_end, built) = walk(bytes.get(..end)?, child, depth + 1, name, found)?;
             node.extend(built);
             child = child_end.next_multiple_of(4);
         }
@@ -181,15 +182,15 @@ fn brand_version(resource: &[u8]) -> io::Result<Vec<u8>> {
     }
 
     let mut found = 0;
-    match walk(resource, 0, 0, &mut found) {
+    match walk(resource, 0, 0, name, &mut found) {
         Some((_, branded)) if found == 3 => Ok(branded),
         _ => Err(invalid("Phoenix version display fields are unavailable")),
     }
 }
 
-fn icon_image(width: u8, height: u8) -> Option<&'static [u8]> {
-    let count = le16(ICON, 4)? as usize;
-    let entry = ICON
+fn icon_image(icon: &[u8], width: u8, height: u8) -> Option<&[u8]> {
+    let count = le16(icon, 4)? as usize;
+    let entry = icon
         .get(6..6 + count * 16)?
         .as_chunks::<16>()
         .0
@@ -197,10 +198,10 @@ fn icon_image(width: u8, height: u8) -> Option<&'static [u8]> {
         .find(|entry| entry[..2] == [width, height])?;
     let len = le32(entry, 8)? as usize;
     let offset = le32(entry, 12)? as usize;
-    ICON.get(offset..offset.checked_add(len)?)
+    icon.get(offset..offset.checked_add(len)?)
 }
 
-fn brand_resources(path: &Path, section: &[u8]) -> io::Result<Vec<u8>> {
+fn brand_resources(path: &Path, section: &[u8], name: &str, icon: &[u8]) -> io::Result<Vec<u8>> {
     let resources = Resources::open(path)?;
     let version = resources.bytes(16, 1)?;
     let group = resources.bytes(14, 1)?;
@@ -230,9 +231,10 @@ fn brand_resources(path: &Path, section: &[u8]) -> io::Result<Vec<u8>> {
     for entry in group[6..].as_chunks::<14>().0 {
         let id = le16(entry, 12).ok_or_else(|| invalid("missing Phoenix icon resource ID"))?;
         let stock = resources.bytes(3, id)?;
-        let image = icon_image(entry[0], entry[1]).ok_or_else(|| invalid("unsupported Phoenix icon dimensions"))?;
+        let image =
+            icon_image(icon, entry[0], entry[1]).ok_or_else(|| invalid("unsupported Phoenix icon dimensions"))?;
         if image.len() > stock.len() {
-            return Err(invalid("Kittycord icon does not fit the Phoenix resource slot"));
+            return Err(invalid("the icon does not fit the Phoenix resource slot"));
         }
         let at = unique_offset(section, stock)?;
         branded[at..at + stock.len()].fill(0);
@@ -242,13 +244,13 @@ fn brand_resources(path: &Path, section: &[u8]) -> io::Result<Vec<u8>> {
             spare = (free, at + stock.len() - free);
         }
     }
-    let renamed = brand_version(version)?;
+    let renamed = brand_version(version, name)?;
     let at = if renamed.len() <= version.len() {
         version_at
     } else if renamed.len() <= spare.1 {
         spare.0
     } else {
-        return Err(invalid("Kittycord version info does not fit the Phoenix resources"));
+        return Err(invalid("the name does not fit the Phoenix resources"));
     };
     branded[version_at..version_at + version.len()].fill(0);
     branded[at..at + renamed.len()].copy_from_slice(&renamed);
@@ -332,7 +334,7 @@ fn replace_section(file: &mut File, offset: u64, bytes: &[u8]) -> io::Result<()>
     file.sync_all()
 }
 
-pub(super) fn install(app: &Path, path: &Path) -> io::Result<bool> {
+pub(super) fn install(app: &Path, path: &Path, brand: &Brand) -> io::Result<bool> {
     let Some((stamp, offset, current)) = resource_section(&mut File::open(path)?)? else {
         return Ok(false);
     };
@@ -345,23 +347,11 @@ pub(super) fn install(app: &Path, path: &Path) -> io::Result<bool> {
         }
         Ok(file)
     };
-    let old = saved(app)?;
-    if let Some(record) = old
-        .as_deref()
-        .and_then(Record::read)
-        .filter(|record| record.stamp == stamp)
-    {
-        if !record.owns(stamp, offset, &current) {
-            return Err(invalid(
-                "Phoenix resources changed since Kittycord branding was backed up",
-            ));
-        }
-        if current != record.branded {
-            replace_section(&mut open()?, offset, record.branded)?;
-        }
-        return Ok(true);
-    }
-    let branded = brand_resources(path, &current)?;
+    let icon = match brand.image {
+        Some(_) => brand.ico().map_err(io::Error::other)?,
+        None => ICON.to_vec(),
+    };
+    let branded = brand_resources(path, &current, &brand.name, &icon)?;
     if branded == current {
         return Ok(true);
     }
@@ -372,6 +362,10 @@ pub(super) fn install(app: &Path, path: &Path) -> io::Result<bool> {
         branded: &branded,
     };
     let mut file = open()?;
+    fs::write(app.join(BRANDING_NAME), brand.name.as_bytes())?;
+    if brand.image.is_some() {
+        fs::write(app.join(BRANDING_ICON), icon)?;
+    }
     record.save(app)?;
     if let Err(error) = replace_section(&mut file, offset, &branded) {
         replace_section(&mut file, offset, &current)?;
@@ -381,6 +375,13 @@ pub(super) fn install(app: &Path, path: &Path) -> io::Result<bool> {
 }
 
 pub(super) fn uninstall(app: &Path, file: &mut File) -> io::Result<()> {
+    for name in [BRANDING_NAME, BRANDING_ICON] {
+        if let Err(err) = fs::remove_file(app.join(name))
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
+    }
     let Some(bytes) = saved(app)? else {
         return Ok(());
     };

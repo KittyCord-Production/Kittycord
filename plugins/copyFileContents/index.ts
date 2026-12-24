@@ -1,16 +1,14 @@
-import { addMessagePopoverButton, updateMessagePopoverButton } from "@api/MessagePopover";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const POPOVER_ID = "copy-file-contents";
 const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|typescript|x-javascript|x-yaml|yaml|toml|x-sh|sql))/i;
 const TEXT_EXT_RE = /\.(?:txt|md|markdown|json|jsonc|js|mjs|cjs|ts|mts|cts|jsx|tsx|rs|py|log|csv|tsv|xml|ya?ml|toml|css|scss|less|html?|sh|bash|zsh|bat|cmd|ps1|c|h|cpp|cc|cxx|hpp|cs|java|kt|kts|go|rb|php|sql|ini|cfg|conf|env|diff|patch|vue|svelte|lua|zig|swift|gradle|properties|gitignore|dockerfile|makefile|lock)$/i;
 const MAX_COPY_BYTES = 5 * 1024 * 1024;
 
-let removePopover: (() => void) | null = null;
+let copiedId: string | undefined;
 let resetTimer: number | undefined;
 let active = false;
 
@@ -37,25 +35,16 @@ function findTextAttachment(msg: Record<string, any> | undefined): any {
     return Array.isArray(snapAtts) ? snapAtts.find(isTextAttachment) : undefined;
 }
 
-function flashCopiedFeedback(): void {
+function flashCopiedFeedback(messageId: string | undefined): void {
     if (!active) return;
     if (resetTimer !== undefined) {
         clearTimeout(resetTimer);
         resetTimer = undefined;
     }
-    updateMessagePopoverButton(POPOVER_ID, {
-        icon: "icons/CheckmarkSmall.svg",
-        tooltip: "Copied!",
-        color: "positive",
-    });
+    copiedId = messageId;
     resetTimer = setTimeout(() => {
         resetTimer = undefined;
-        if (!active) return;
-        updateMessagePopoverButton(POPOVER_ID, {
-            icon: "icons/Copy.svg",
-            tooltip: "Copy File Contents",
-            color: "default",
-        });
+        copiedId = undefined;
     }, 2000);
 }
 
@@ -66,40 +55,43 @@ definePlugin({
     authors: [Devs.Obsidian, Devs.Nuckyz],
     isVencord: true,
 
+    messagePopoverButton: {
+        icon: "icons/Copy.svg",
+        render(message) {
+            const textAtt = findTextAttachment(message);
+            if (message.author && !textAtt) return null;
+            const tooLarge = typeof textAtt?.size === "number" && textAtt.size > MAX_COPY_BYTES;
+            const copied = copiedId === message.id;
+            return {
+                label: "Copy File Contents",
+                icon: copied ? "icons/CheckmarkSmall.svg" : "icons/Copy.svg",
+                tooltipText: copied ? "Copied!" : tooLarge ? "File too large to copy" : "Copy File Contents",
+                disabled: tooLarge,
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
+                    if (!active) return;
+                    const att = findTextAttachment(msg);
+                    const url = resolveAttachmentUrl(att);
+                    if (!url || typeof att.size === "number" && att.size > MAX_COPY_BYTES) return;
+                    void fetch(url)
+                        .then(response => {
+                            if (!response.ok) throw new Error(`Attachment HTTP ${response.status}`);
+                            return response.text();
+                        })
+                        .then(text => {
+                            if (!active) return;
+                            if (!copyToClipboard?.(text)) return;
+                            showToast?.("Copied to clipboard!", "success");
+                            flashCopiedFeedback(event.messageId);
+                        })
+                        .catch(() => { });
+                },
+            };
+        },
+    },
+
     start() {
         active = true;
-        removePopover = addMessagePopoverButton(POPOVER_ID, {
-            icon: "icons/Copy.svg",
-            tooltip: "Copy File Contents",
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                if (!active) return;
-                const att = findTextAttachment(msg);
-                const url = resolveAttachmentUrl(att);
-                if (!url) {
-                    showToast?.("CopyFileContents: no text attachment on message", "info");
-                    return;
-                }
-                if (typeof att.size === "number" && att.size > MAX_COPY_BYTES) {
-                    showToast?.("File too large to copy", "warning");
-                    return;
-                }
-                void fetch(url)
-                    .then(response => {
-                        if (!response.ok) throw new Error(`Attachment HTTP ${response.status}`);
-                        return response.text();
-                    })
-                    .then(text => {
-                        if (!active) return;
-                        if (!copyToClipboard?.(text)) throw new Error("Clipboard unavailable");
-                        flashCopiedFeedback();
-                        showToast?.(`Copied ${text.length} chars from ${att.filename || "file"}`, "success");
-                    })
-                    .catch(() => {
-                        if (active) showToast?.("CopyFileContents: fetch failed", "danger");
-                    });
-            },
-        });
     },
 
     stop() {
@@ -108,7 +100,6 @@ definePlugin({
             clearTimeout(resetTimer);
             resetTimer = undefined;
         }
-        removePopover?.();
-        removePopover = null;
+        copiedId = undefined;
     },
 });

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,11 +17,16 @@ const RETRY_AFTER: Duration = Duration::from_millis(500);
 type RowId = (&'static str, u64, u64);
 type FactoryId = (String, String);
 
+enum Pending {
+    Dispatch,
+    Promise,
+}
+
 #[derive(Default)]
 struct RenderedRow {
     request: u64,
     sent: Option<Instant>,
-    pending: HashSet<FactoryId>,
+    pending: HashMap<FactoryId, Pending>,
     nodes: HashMap<FactoryId, Value>,
     props: Value,
 }
@@ -63,6 +68,28 @@ pub(crate) fn invalidate_slot(slot: &'static str, channel: u64, message: u64) ->
     row.sent = None;
     row.pending.clear();
     true
+}
+
+pub(crate) fn refresh_decorations(author: Option<&str>) {
+    let rows: Vec<RowId> = CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .flat_map(|cache| cache.rows.keys())
+        .filter(|(slot, ..)| *slot == DECORATION)
+        .copied()
+        .collect();
+    let mut redraw = false;
+    for (slot, channel, message) in rows {
+        if author.is_none()
+            || crate::api::state::message_author(&channel.to_string(), &message.to_string()).as_deref() == author
+        {
+            redraw |= invalidate_slot(slot, channel, message);
+        }
+    }
+    if redraw {
+        super::message_decorations::request_redraw();
+    }
 }
 
 pub(crate) struct AccessoryChild {
@@ -139,6 +166,13 @@ pub(crate) fn resolve_nodes_with(
             "equicord:render-message-decorations"
         };
         crate::bridge::dispatch_event(event, request);
+        #[cfg(all(
+            not(test),
+            any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+        ))]
+        if slot == DECORATION {
+            crate::api::state::hydrate_accessory_history(channel, message);
+        }
     }
     resolved.into_iter().flatten().collect()
 }
@@ -177,9 +211,9 @@ fn render<T>(
         row.sent = None;
     }
     // GPUI never waits on QuickJS. The previous result stays visible while a new one is pending.
-    let needs_request = row
-        .sent
-        .is_none_or(|sent| !row.pending.is_empty() && sent.elapsed() >= RETRY_AFTER);
+    let needs_request = row.sent.is_none_or(|sent| {
+        row.pending.values().any(|state| matches!(state, Pending::Dispatch)) && sent.elapsed() >= RETRY_AFTER
+    });
     let request = needs_request.then(|| {
         row.request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         row.sent = Some(Instant::now());
@@ -188,7 +222,7 @@ fn render<T>(
             .filter(|entry| is_factory(entry))
             .map(factory_id)
             .collect();
-        row.pending = factories.iter().cloned().collect();
+        row.pending = factories.iter().cloned().map(|id| (id, Pending::Dispatch)).collect();
         let mut request = json!({
             "channelId": channel.to_string(),
             "messageId": message.to_string(),
@@ -228,7 +262,15 @@ pub(crate) fn accept(slot: &'static str, owner: &str, payload: &Value) -> bool {
     else {
         return false;
     };
-    if row.request != request || !row.pending.remove(&id) {
+    if row.request != request {
+        return false;
+    }
+    if payload["pending"] == true {
+        let Some(waiting) = row.pending.get_mut(&id) else {
+            return false;
+        };
+        *waiting = Pending::Promise;
+    } else if row.pending.remove(&id).is_none() {
         return false;
     }
     let node = &payload["node"];

@@ -14,15 +14,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use super::read_states::ReadStates;
+
 const MAX_USERS: usize = 4096;
 const MAX_PRESENCES: usize = 2048;
 const MAX_CHANNELS_TRACKED: usize = 128;
 const MAX_MESSAGES_PER_CHANNEL: usize = 100;
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+const MAX_PHOENIX_MESSAGES: usize = 256;
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const MAX_HISTORY_MESSAGES: usize = 256;
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const HISTORY_READ_INTERVAL: Duration = Duration::from_secs(4);
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const MAX_HISTORY_REQUESTS: usize = 128;
 const MAX_GUILD_MEMBERS: usize = 200;
 const MAX_MESSAGE_OVERRIDES: usize = 4096;
@@ -115,7 +118,7 @@ struct ClientState {
     guilds: HashMap<String, Box<str>>,
     guild_owners: HashMap<u64, u64>,
     channels: HashMap<String, (Option<String>, Box<str>)>,
-    read_states: HashMap<String, Box<str>>,
+    read_states: ReadStates,
     relationships: HashMap<String, (Option<u64>, Box<str>)>,
     voice_states: HashMap<String, (String, Box<str>)>,
     presences: HashMap<String, Box<str>>,
@@ -124,21 +127,21 @@ struct ClientState {
     message_channel_order: VecDeque<String>,
     history: VecDeque<(String, CachedMessage)>,
     history_read: Option<HistoryRead>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     history_read_started: Option<Instant>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     history_queue: VecDeque<(u64, u64)>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     history_worker: Option<Instant>,
 }
 
 struct HistoryRead {
     channel: String,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     started: Instant,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     message: u64,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     changed: HashMap<String, Option<Map<String, Value>>>,
     stale: bool,
 }
@@ -179,7 +182,7 @@ impl Default for ClientState {
             guilds: HashMap::new(),
             guild_owners: HashMap::new(),
             channels: HashMap::new(),
-            read_states: HashMap::new(),
+            read_states: ReadStates::default(),
             relationships: HashMap::new(),
             voice_states: HashMap::new(),
             presences: HashMap::new(),
@@ -188,11 +191,11 @@ impl Default for ClientState {
             message_channel_order: VecDeque::new(),
             history: VecDeque::new(),
             history_read: None,
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
             history_read_started: None,
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
             history_queue: VecDeque::new(),
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
             history_worker: None,
         }
     }
@@ -225,7 +228,7 @@ impl ClientState {
         self.messages.remove(channel);
         self.message_channel_order.retain(|id| id != channel);
         self.history.retain(|(id, _)| id != channel);
-        #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
         if let Ok(channel) = channel.parse::<u64>() {
             self.history_queue.retain(|&(id, _)| id != channel);
         }
@@ -233,7 +236,7 @@ impl ClientState {
     }
 
     fn update_history_read(&mut self, channel: &str, message: &str, fields: Option<&Map<String, Value>>) {
-        #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
         {
             if fields.is_none()
                 && let (Ok(channel), Ok(message)) = (channel.parse::<u64>(), message.parse::<u64>())
@@ -268,7 +271,7 @@ impl ClientState {
                 read.changed.insert(message.to_owned(), None);
             }
         }
-        #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test)))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux", test)))]
         let _ = (channel, message, fields);
     }
 
@@ -313,41 +316,6 @@ fn join_json_array<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     out
 }
 
-fn snowflake(value: &Value) -> Option<u64> {
-    value.as_str().and_then(|id| id.parse().ok()).or_else(|| value.as_u64())
-}
-
-fn advance_read_state(state: &mut ClientState, channel: &str, message: u64) {
-    let acknowledged = state
-        .read_states
-        .get(channel)
-        .and_then(|current| current.parse::<u64>().ok())
-        .unwrap_or(0);
-    if message > acknowledged {
-        state
-            .read_states
-            .insert(channel.to_owned(), message.to_string().into_boxed_str());
-    }
-}
-
-fn advance_channel_last_message(state: &mut ClientState, channel: &str, message: u64) {
-    let Some((_, raw)) = state.channels.get_mut(channel) else {
-        return;
-    };
-    let Ok(mut entry) = serde_json::from_str::<Value>(raw) else {
-        return;
-    };
-    if entry
-        .get("last_message_id")
-        .and_then(snowflake)
-        .is_some_and(|current| current >= message)
-    {
-        return;
-    }
-    entry["last_message_id"] = Value::String(message.to_string());
-    *raw = compact(&entry);
-}
-
 pub fn interested(event: &str) -> bool {
     matches!(
         event,
@@ -360,6 +328,7 @@ pub fn interested(event: &str) -> bool {
             | "GUILD_CREATE"
             | "GUILD_UPDATE"
             | "GUILD_DELETE"
+            | "GUILD_EMOJIS_UPDATE"
             | "GUILD_ROLE_CREATE"
             | "GUILD_ROLE_UPDATE"
             | "GUILD_ROLE_DELETE"
@@ -368,10 +337,15 @@ pub fn interested(event: &str) -> bool {
             | "CHANNEL_CREATE"
             | "CHANNEL_UPDATE"
             | "CHANNEL_DELETE"
+            | "CHANNEL_UNREAD_UPDATE"
+            | "PASSIVE_UPDATE_V1"
+            | "PASSIVE_UPDATE_V2"
             | "THREAD_CREATE"
             | "THREAD_UPDATE"
             | "THREAD_DELETE"
             | "THREAD_LIST_SYNC"
+            | "THREAD_MEMBER_UPDATE"
+            | "THREAD_MEMBERS_UPDATE"
             | "RELATIONSHIP_ADD"
             | "RELATIONSHIP_UPDATE"
             | "RELATIONSHIP_REMOVE"
@@ -379,10 +353,10 @@ pub fn interested(event: &str) -> bool {
             | "PRESENCE_UPDATE"
             | "GUILD_MEMBER_LIST_UPDATE"
             | "MESSAGE_CREATE"
+            | "MESSAGE_ACK"
             | "MESSAGE_UPDATE"
             | "MESSAGE_DELETE"
             | "MESSAGE_DELETE_BULK"
-            | "MESSAGE_ACK"
     )
 }
 
@@ -397,6 +371,7 @@ pub fn reset() {
     *HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PENDING_HYDRATE.store(0, Ordering::Relaxed);
     crate::plugin_api::user_settings::reset();
+    crate::plugin_api::frecency::reset();
 }
 
 fn record_user(state: &mut ClientState, user: &Value) {
@@ -425,6 +400,7 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
         return;
     };
     let resolved_guild = guild_id.or_else(|| ch.get("guild_id").and_then(Value::as_str));
+    state.read_states.channel(ch, resolved_guild);
     let mut entry = json!({
         "id": id,
         "type": ch.get("type").and_then(Value::as_u64).unwrap_or(0),
@@ -518,6 +494,18 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         for th in threads {
             push_channel(th);
         }
+        for th in threads {
+            state.read_states.joined_thread(&th["id"], true);
+        }
+    }
+    state.read_states.channel_updates(gid, &guild["channel_updates"]);
+    for id in guild["partial_updates"]["deleted_channel_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        state.read_states.remove(id);
     }
     if let Some(members) = guild.get("members").and_then(Value::as_array) {
         for m in members.iter().take(MAX_GUILD_MEMBERS) {
@@ -729,6 +717,7 @@ pub fn ingest(event: &str, data_json: &str) {
         return;
     };
     crate::plugin_api::user_settings::ingest(event, &data);
+    crate::plugin_api::frecency::ingest(event, &data);
     if event == "READY"
         && let Some(map) = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
@@ -736,12 +725,12 @@ pub fn ingest(event: &str, data_json: &str) {
     }
     with_state_mut(|state| match event {
         "READY" => {
+            state.read_states.ready(&data);
             state.users.clear();
             state.user_order.clear();
             state.guilds.clear();
             state.guild_owners.clear();
             state.channels.clear();
-            state.read_states.clear();
             state.relationships.clear();
             state.voice_states.clear();
             state.presences.clear();
@@ -793,29 +782,11 @@ pub fn ingest(event: &str, data_json: &str) {
                     record_guild(state, g, me);
                 }
             }
-            if let Some(entries) = data
-                .get("read_state")
-                .and_then(|r| r.get("entries"))
-                .and_then(Value::as_array)
-            {
-                for entry in entries {
-                    if entry
-                        .get("read_state_type")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|kind| kind != 0)
-                    {
-                        continue;
-                    }
-                    if let (Some(id), Some(message_id)) = (
-                        entry.get("id").and_then(Value::as_str),
-                        entry.get("last_message_id").and_then(Value::as_str),
-                    ) {
-                        state.read_states.insert(id.to_owned(), Box::from(message_id));
-                    }
-                }
-            }
         }
         "READY_SUPPLEMENTAL" => {
+            for channel in data["lazy_private_channels"].as_array().into_iter().flatten() {
+                state.read_states.channel(channel, None);
+            }
             if let Some(mp) = data.get("merged_presences") {
                 if let Some(friends) = mp.get("friends").and_then(Value::as_array) {
                     for p in friends {
@@ -841,6 +812,16 @@ pub fn ingest(event: &str, data_json: &str) {
                         }
                     }
                 }
+            }
+        }
+        "GUILD_EMOJIS_UPDATE" => {
+            if let Some(gid) = data["guild_id"].as_str()
+                && data["emojis"].is_array()
+                && let Some(raw) = state.guilds.get_mut(gid)
+                && let Ok(mut guild) = serde_json::from_str::<Value>(raw)
+            {
+                guild["emojis"] = data["emojis"].clone();
+                *raw = compact(&guild);
             }
         }
         "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
@@ -935,6 +916,7 @@ pub fn ingest(event: &str, data_json: &str) {
         "GUILD_CREATE" | "GUILD_UPDATE" => record_guild(state, &data, None),
         "GUILD_DELETE" => {
             if let Some(id) = data.get("id").and_then(Value::as_str) {
+                state.read_states.remove_guild(id);
                 state.guilds.remove(id);
                 if let Ok(id) = id.parse() {
                     state.guild_owners.remove(&id);
@@ -962,6 +944,10 @@ pub fn ingest(event: &str, data_json: &str) {
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
             record_channel(state, &data, None);
+            if event == "THREAD_CREATE" {
+                let own = state.me_id.is_some() && state.me_id.as_deref() == data["owner_id"].as_str();
+                state.read_states.thread_created(&data, own);
+            }
             if let (Some(cid), Some(gid)) = (
                 data.get("id").and_then(Value::as_str),
                 data.get("guild_id").and_then(Value::as_str),
@@ -982,9 +968,17 @@ pub fn ingest(event: &str, data_json: &str) {
                     record_channel(state, thread, Some(guild_id));
                 }
             }
+            let guild = data["guild_id"].as_str();
+            for thread in data["threads"].as_array().into_iter().flatten() {
+                state.read_states.channel(thread, guild);
+            }
+            for member in data["members"].as_array().into_iter().flatten() {
+                state.read_states.joined_thread(&member["id"], true);
+            }
         }
         "CHANNEL_DELETE" | "THREAD_DELETE" => {
             if let Some(id) = data.get("id").and_then(Value::as_str) {
+                state.read_states.remove(id);
                 let cached_gid = state.channels.remove(id).and_then(|(gid, _)| gid);
                 state.remove_channel_messages(id);
                 let gid = data
@@ -1032,38 +1026,41 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
         }
-        "MESSAGE_CREATE" => {
-            record_message(state, &data);
-            if let (Some(channel), Some(message)) = (
-                data.get("channel_id").and_then(Value::as_str),
-                data.get("id").and_then(snowflake),
-            ) {
-                advance_channel_last_message(state, channel, message);
-                let own = state.me_id.as_deref().is_some_and(|me| {
-                    data.get("author")
-                        .and_then(|author| author.get("id"))
-                        .and_then(Value::as_str)
-                        == Some(me)
-                });
-                if own {
-                    advance_read_state(state, channel, message);
+        "THREAD_MEMBER_UPDATE" => state.read_states.joined_thread(&data["id"], true),
+        "CHANNEL_UNREAD_UPDATE" | "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => {
+            if let Some(guild) = data["guild_id"].as_str() {
+                let field = match event {
+                    "CHANNEL_UNREAD_UPDATE" => "channel_unread_updates",
+                    "PASSIVE_UPDATE_V1" => "channels",
+                    _ => "updated_channels",
+                };
+                state.read_states.channel_updates(guild, &data[field]);
+            }
+        }
+        "THREAD_MEMBERS_UPDATE" => {
+            if let Some(me) = state.me_id.as_deref() {
+                if data["removed_member_ids"]
+                    .as_array()
+                    .is_some_and(|members| members.iter().any(|id| id.as_str() == Some(me)))
+                {
+                    state.read_states.joined_thread(&data["id"], false);
+                }
+                if data["added_members"]
+                    .as_array()
+                    .is_some_and(|members| members.iter().any(|member| member["user_id"].as_str() == Some(me)))
+                {
+                    state.read_states.joined_thread(&data["id"], true);
                 }
             }
         }
-        "MESSAGE_ACK" => {
-            let plain = data
-                .get("read_state_type")
-                .and_then(Value::as_u64)
-                .is_none_or(|kind| kind == 0);
-            if plain
-                && let (Some(channel), Some(message)) = (
-                    data.get("channel_id").and_then(Value::as_str),
-                    data.get("message_id").and_then(snowflake),
-                )
-            {
-                advance_read_state(state, channel, message);
-            }
+        "MESSAGE_CREATE" => {
+            let own = state.me_id.is_some() && state.me_id.as_deref() == data["author"]["id"].as_str();
+            state
+                .read_states
+                .message(&data, own && data["type"].as_u64() != Some(46));
+            record_message(state, &data);
         }
+        "MESSAGE_ACK" => state.read_states.ack(&data),
         "MESSAGE_UPDATE" => {
             if let (Some(ch), Some(id)) = (
                 data.get("channel_id").and_then(Value::as_str),
@@ -1163,40 +1160,52 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             )
         })
         .unwrap_or_else(|| "[]".to_owned()),
-        "readStates" => with_state(|s| {
-            Value::Array(
-                s.read_states
-                    .iter()
-                    .map(|(channel_id, message_id)| json!({ "channel_id": channel_id, "message_id": message_id }))
-                    .collect(),
-            )
-            .to_string()
-        })
-        .unwrap_or_else(|| "[]".to_owned()),
-        "unreadChannels" => with_state(|s| {
-            let mut unread = Vec::new();
-            for (channel_id, (guild_id, raw)) in &s.channels {
-                if guild_id.is_none() {
-                    continue;
-                }
-                let Ok(channel) = serde_json::from_str::<Value>(raw) else {
-                    continue;
-                };
-                let Some(message) = channel.get("last_message_id").and_then(snowflake) else {
-                    continue;
-                };
-                let acknowledged = s
-                    .read_states
-                    .get(channel_id)
-                    .and_then(|current| current.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if message > acknowledged {
-                    unread.push(json!({ "channel_id": channel_id, "message_id": message.to_string() }));
-                }
+        "cachedDmSummaries" => {
+            let Some(user) = with_state(|s| s.me_id.as_deref()?.parse::<u64>().ok()).flatten() else {
+                return "[]".to_owned();
+            };
+            let Some(cache) = crate::sqlite::Db::cache(user) else {
+                return "[]".to_owned();
+            };
+            let rows = cache.rows::<6>(
+                c"SELECT substr(c.k,22), substr(m.k,22),
+                json_extract(CAST(m.v AS TEXT),'$.author.id'),
+                instr(json_extract(CAST(m.v AS TEXT),'$.content'),'?')>0,
+                json_extract(CAST(m.v AS TEXT),'$.author.bot'),
+                json_extract(CAST(c.v AS TEXT),'$.type')
+                FROM channels c JOIN messages m
+                ON m.k=substr(c.k,22)||':'||printf('%020d',json_extract(CAST(c.v AS TEXT),'$.last_message_id'))
+                WHERE c.k LIKE '00000000000000000000:%'
+                AND json_extract(CAST(c.v AS TEXT),'$.type') IN (1,3)",
+            );
+            let entries: Vec<_> = rows
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row[2] != 0)
+                .map(|[channel, message, author, question, bot, kind]| {
+                    json!({
+                        "channel_id":channel.to_string(), "id":message.to_string(), "authorId":author.to_string(),
+                        "hasQuestion":question != 0, "isBot":bot != 0, "group":kind == 3
+                    })
+                })
+                .collect();
+            serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned())
+        }
+        "unreadChannels" => {
+            // Phoenix can send only changes at READY. Read the local snapshot once per click,
+            // outside the client lock, then recheck each batch against live gateway events.
+            if arg1.is_empty()
+                && let Some(user) = with_state(|s| s.me_id.as_deref()?.parse::<u64>().ok()).flatten()
+                && let Some(rows) = ReadStates::cached(user)
+            {
+                with_state_mut(|s| {
+                    if s.me_id.as_deref() == Some(&user.to_string()) {
+                        s.read_states.merge_cache(rows);
+                    }
+                });
             }
-            Value::Array(unread).to_string()
-        })
-        .unwrap_or_else(|| "[]".to_owned()),
+            with_state(|s| s.read_states.unread(arg1)).unwrap_or_else(|| "[]".to_owned())
+        }
         "relationship" => with_state(|s| s.relationships.get(arg1).map_or("null", |(_, v)| v.as_ref()).to_owned())
             .unwrap_or_else(|| "null".to_owned()),
         "relationships" => with_state(|s| {
@@ -1222,22 +1231,45 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
         .unwrap_or_else(|| "[]".to_owned()),
         "presence" => with_state(|s| s.presences.get(arg1).map_or("null", |v| v.as_ref()).to_owned())
             .unwrap_or_else(|| "null".to_owned()),
-        "messages" => with_state(|s| {
+        "messages" => {
             let limit: usize = arg2.parse().ok().unwrap_or(MAX_MESSAGES_PER_CHANNEL);
-            let Some(list) = s.messages.get(arg1) else {
-                return "[]".to_owned();
-            };
-            let skip = list.len().saturating_sub(limit);
-            join_json_array(list.iter().skip(skip).map(|m| m.json.as_ref()))
-        })
-        .unwrap_or_else(|| "[]".to_owned()),
-        "message" => with_state(|s| {
-            let cached = s.message(arg1, arg2);
+            let live: Vec<(String, Box<str>)> = with_state(|s| {
+                s.messages
+                    .get(arg1)
+                    .map(|list| list.iter().map(|m| (m.id.clone(), m.json.clone())).collect())
+            })
+            .flatten()
+            .unwrap_or_default();
+            let mut merged = Vec::new();
+            if live.len() < limit {
+                merged.extend(
+                    phoenix_messages(arg1, None, limit)
+                        .into_iter()
+                        .filter(|message| {
+                            message
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| live.iter().all(|(seen, _)| seen != id))
+                        })
+                        .map(|message| compact(&Value::Object(message))),
+                );
+            }
+            merged.extend(live.into_iter().map(|(_, json)| json));
+            let skip = merged.len().saturating_sub(limit);
+            join_json_array(merged.iter().skip(skip).map(AsRef::as_ref))
+        }
+        "message" => {
+            let mut cached = with_state(|s| s.message(arg1, arg2).map(|m| m.json.clone())).flatten();
+            if cached.is_none() {
+                cached = phoenix_messages(arg1, Some(arg2), 1)
+                    .pop()
+                    .map(|message| compact(&Value::Object(message)));
+            }
             let Some(fields) = historical_message_fields(arg1, arg2, cached.is_some()) else {
-                return cached.map_or("null", |m| m.json.as_ref()).to_owned();
+                return cached.map_or_else(|| "null".to_owned(), String::from);
             };
             let mut message = cached
-                .and_then(|m| serde_json::from_str::<Map<String, Value>>(&m.json).ok())
+                .and_then(|m| serde_json::from_str::<Map<String, Value>>(&m).ok())
                 .unwrap_or_else(|| {
                     Map::from_iter([
                         ("id".to_owned(), Value::from(arg2)),
@@ -1246,10 +1278,90 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
                 });
             message.extend(Arc::unwrap_or_clone(fields));
             Value::Object(message).to_string()
-        })
-        .unwrap_or_else(|| "null".to_owned()),
+        }
+        // Phoenix keeps the profiles it fetched as their REST responses, keyed by user and guild.
+        "profile" => {
+            let guild = (!arg2.is_empty()).then_some(arg2);
+            let row = phoenix_cache(|cache| cache.texts(c"SELECT v FROM meta WHERE k='domain.profiles'", &[])?.pop());
+            let Some(Value::Object(mut domain)) = row.and_then(|row| serde_json::from_str(&row).ok()) else {
+                return "null".to_owned();
+            };
+            let Some(Value::Array(profiles)) = domain.remove("profiles") else {
+                return "null".to_owned();
+            };
+            profiles
+                .into_iter()
+                .filter(|entry| entry["key"][0] == arg1 && guild.is_none_or(|guild| entry["key"][1] == guild))
+                .max_by_key(|entry| entry["fetched_at_ms"].as_u64())
+                .map_or_else(|| "null".to_owned(), |mut entry| entry["value"].take().to_string())
+        }
         _ => "null".to_owned(),
     }
+}
+
+fn phoenix_cache<R>(read: impl FnOnce(&crate::sqlite::Db) -> Option<R>) -> Option<R> {
+    let user = with_state(|s| s.me_id.as_deref()?.parse::<u64>().ok()).flatten()?;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(u64, crate::sqlite::Db)>> = const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with_borrow_mut(|open| {
+        if open.as_ref().is_none_or(|(owner, _)| *owner != user) {
+            *open = crate::sqlite::Db::cache(user).map(|db| (user, db));
+        }
+        let (_, cache) = open.as_ref()?;
+        read(cache)
+    })
+}
+
+// Phoenix keeps the messages it showed in its cache database, with empty and default fields left out.
+fn phoenix_messages(channel: &str, message: Option<&str>, limit: usize) -> Vec<Map<String, Value>> {
+    let Ok(channel_id) = channel.parse::<u64>() else {
+        return Vec::new();
+    };
+    let rows = phoenix_cache(|cache| match message.map(str::parse::<u64>) {
+        Some(Ok(id)) => cache.texts(
+            c"SELECT v FROM messages WHERE k=?1",
+            &[format!("{channel_id:020}:{id:020}").as_bytes()],
+        ),
+        Some(Err(_)) => None,
+        None => cache.texts(
+            c"SELECT v FROM messages WHERE k>?1 AND k<?2 ORDER BY k DESC LIMIT CAST(?3 AS INTEGER)",
+            &[
+                format!("{channel_id:020}:").as_bytes(),
+                format!("{channel_id:020};").as_bytes(),
+                limit.min(MAX_PHOENIX_MESSAGES).to_string().as_bytes(),
+            ],
+        ),
+    });
+    rows.unwrap_or_default()
+        .iter()
+        .rev()
+        .filter_map(|row| {
+            let Ok(Value::Object(mut fields)) = serde_json::from_str(row) else {
+                return None;
+            };
+            if fields.get("channel_id").and_then(Value::as_str) != Some(channel) {
+                return None;
+            }
+            for (key, value) in [
+                ("content", json!("")),
+                ("embeds", json!([])),
+                ("attachments", json!([])),
+                ("mentions", json!([])),
+                ("mention_roles", json!([])),
+                ("components", json!([])),
+                ("flags", json!(0)),
+                ("type", json!(0)),
+                ("mention_everyone", json!(false)),
+                ("pinned", json!(false)),
+                ("tts", json!(false)),
+                ("edited_timestamp", Value::Null),
+            ] {
+                fields.entry(key).or_insert(value);
+            }
+            Some(fields)
+        })
+        .collect()
 }
 
 /// Convenience JSON Value query helper (used by tests and Rust callers).
@@ -1402,7 +1514,7 @@ fn record_message_page(body: &str) {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn queue_history_read(channel: u64, message: u64, now: Instant) -> Option<Instant> {
     let channel_id = channel.to_string();
     let mut worker = None;
@@ -1429,7 +1541,7 @@ fn queue_history_read(channel: u64, message: u64, now: Instant) -> Option<Instan
     worker
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 enum HistoryWork {
     Read {
         channel: u64,
@@ -1440,7 +1552,7 @@ enum HistoryWork {
     Done,
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn next_history_read(worker: Instant, active_channel: u64, now: Instant) -> HistoryWork {
     let mut work = HistoryWork::Done;
     with_state_mut(|state| {
@@ -1481,7 +1593,7 @@ fn next_history_read(worker: Instant, active_channel: u64, now: Instant) -> Hist
     work
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn finish_history_read(started: Instant, page: Option<Vec<Value>>) {
     let mut redraw = false;
     with_state_mut(|state| {
@@ -1529,10 +1641,7 @@ fn finish_history_read(started: Instant, page: Option<Vec<Value>>) {
 
 // Only rows rendered in the active timeline can start a read, and one page
 // warms nearby rows at once. Older pages do not evict the recent message list.
-#[cfg(all(
-    not(test),
-    any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
-))]
+#[cfg(all(not(test), any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn hydrate_accessory_history(channel: u64, message: u64) {
     if channel != crate::plugin_api::extensions::live_context().channel_id
         || !crate::plugin_api::extensions::is_snowflake(channel)
@@ -1549,7 +1658,10 @@ pub(crate) fn hydrate_accessory_history(channel: u64, message: u64) {
         .spawn(move || {
             loop {
                 let mut active = crate::plugin_api::extensions::live_context().channel_id;
-                if !crate::plugin_api::extensions::has_visible_slot("message_accessory") {
+                if !["message_accessory", "message_decoration"]
+                    .into_iter()
+                    .any(crate::plugin_api::extensions::has_visible_slot)
+                {
                     active = 0;
                 }
                 match next_history_read(worker, active, Instant::now()) {
@@ -2502,108 +2614,5 @@ mod tests {
         assert!(!is_guild_owner(100, 1));
         ingest("GUILD_DELETE", &json!({ "id": "100" }).to_string());
         assert!(!is_guild_owner(100, 848339671629299742));
-    }
-
-    #[test]
-    fn unread_channels_lists_guild_channels_ahead_of_their_read_state() {
-        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        reset();
-        ingest(
-            "READY",
-            &json!({
-                "user": { "id": "848339671629299742", "username": "thororen" },
-                "guilds": [{ "id": "900", "channels": [
-                    { "id": "200", "type": 0, "last_message_id": "15" },
-                    { "id": "201", "type": 0, "last_message_id": "20" },
-                    { "id": "202", "type": 0 }
-                ] }],
-                "private_channels": [{ "id": "300", "type": 1, "last_message_id": "30" }],
-                "read_state": { "entries": [
-                    { "id": "200", "last_message_id": "10" },
-                    { "id": "201", "last_message_id": "20" }
-                ] }
-            })
-            .to_string(),
-        );
-        assert_eq!(
-            query("unreadChannels", "", ""),
-            json!([{ "channel_id": "200", "message_id": "15" }])
-        );
-        reset();
-    }
-
-    #[test]
-    fn message_acks_advance_the_read_state_and_an_older_ack_keeps_it() {
-        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        reset();
-        ingest(
-            "READY",
-            &json!({
-                "user": { "id": "848339671629299742", "username": "thororen" },
-                "guilds": [{ "id": "900", "channels": [{ "id": "200", "type": 0, "last_message_id": "15" }] }],
-                "read_state": { "entries": [{ "id": "200", "last_message_id": "10" }] }
-            })
-            .to_string(),
-        );
-        assert_eq!(
-            query("unreadChannels", "", ""),
-            json!([{ "channel_id": "200", "message_id": "15" }])
-        );
-        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"15"}"#);
-        assert_eq!(query("unreadChannels", "", ""), json!([]));
-        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"12"}"#);
-        assert_eq!(
-            query("readStates", "", ""),
-            json!([{ "channel_id": "200", "message_id": "15" }])
-        );
-        ingest(
-            "MESSAGE_CREATE",
-            r#"{"id":"25","channel_id":"200","author":{"id":"1","username":"nobody"},"content":"hi"}"#,
-        );
-        assert_eq!(
-            query("unreadChannels", "", ""),
-            json!([{ "channel_id": "200", "message_id": "25" }])
-        );
-        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"25"}"#);
-        assert_eq!(query("unreadChannels", "", ""), json!([]));
-        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"20"}"#);
-        assert_eq!(
-            query("readStates", "", ""),
-            json!([{ "channel_id": "200", "message_id": "25" }])
-        );
-        reset();
-    }
-
-    #[test]
-    fn message_ingest_reads_only_plain_acks_and_treats_own_messages_as_read() {
-        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        reset();
-        ingest(
-            "READY",
-            &json!({
-                "user": { "id": "100", "username": "thororen" },
-                "guilds": [{ "id": "900", "channels": [{ "id": "200", "type": 0, "last_message_id": "15" }] }],
-                "read_state": { "entries": [
-                    { "id": "200", "last_message_id": "10", "read_state_type": 1 }
-                ] }
-            })
-            .to_string(),
-        );
-        ingest(
-            "MESSAGE_ACK",
-            r#"{"channel_id":"200","message_id":"15","read_state_type":1}"#,
-        );
-        assert_eq!(query("readStates", "", ""), json!([]));
-        ingest("MESSAGE_ACK", r#"{"channel_id":"200","message_id":"15"}"#);
-        ingest(
-            "MESSAGE_CREATE",
-            r#"{"id":"25","channel_id":"200","author":{"id":"100"},"content":"mine"}"#,
-        );
-        assert_eq!(
-            query("readStates", "", ""),
-            json!([{ "channel_id": "200", "message_id": "25" }])
-        );
-        assert_eq!(query("unreadChannels", "", ""), json!([]));
-        reset();
     }
 }

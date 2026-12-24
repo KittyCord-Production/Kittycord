@@ -1,32 +1,95 @@
 import { RestAPI } from "@api/RestAPI";
 import { addServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
-import { ReadStateStore } from "@api/Stores";
+import { UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { log } from "@utils/Logger";
+import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
-let removeBtn: (() => void) | undefined;
-let pending = false;
-let running = false;
-let hydratedFromReady = false;
+const BATCH_SIZE = 100;
+const BATCH_INTERVAL = 1_000;
+const FALLBACK_RETRY = 60_000;
+const MAX_RETRIES = 2;
 
-function buildButtonMeta(compact: boolean): Omit<Equicord.UiSlotMeta, "onClick"> {
-    return {
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+let removeButton: (() => void) | undefined;
+let activeRun: symbol | undefined;
+let retryAt = 0;
+
+async function readAll(): Promise<void> {
+    if (activeRun) return;
+    if (Date.now() < retryAt) {
+        showToast?.("Discord is rate limiting Read All. Try again shortly.");
+        return;
+    }
+
+    const unread = equicord.stores.unreadChannels().filter(ack => ack.guild_id);
+    if (!unread.length) return;
+    const userId = UserStore.getCurrentUser()?.id;
+    const run = activeRun = Symbol();
+    let interval = BATCH_INTERVAL;
+    let paused = false;
+    try {
+        for (let i = 0; i < unread.length; i += BATCH_SIZE) {
+            const snapshot = unread.slice(i, i + BATCH_SIZE);
+            for (let attempt = 0; ; attempt++) {
+                if (activeRun !== run || UserStore.getCurrentUser()?.id !== userId) return;
+                const batch = equicord.stores.unreadChannels(snapshot);
+                if (!batch.length) break;
+                try {
+                    const { headers } = await RestAPI.post({
+                        url: "/read-states/ack-bulk",
+                        body: { read_states: batch.map(({ channel_id, message_id }) => ({ channel_id, message_id, read_state_type: 0 })) },
+                    });
+                    if (activeRun !== run) return;
+                    if (i + BATCH_SIZE < unread.length) {
+                        const reset = headers["x-ratelimit-remaining"] === "0"
+                            ? Number(headers["x-ratelimit-reset-after"]) * 1000 : 0;
+                        await sleep(Math.max(interval, Number.isFinite(reset) ? reset : 0));
+                    }
+                    break;
+                } catch (error) {
+                    if (activeRun !== run) return;
+                    const response = error as {
+                        status?: number;
+                        body?: { retry_after?: number };
+                        headers?: Record<string, string>;
+                    };
+                    if (response.status !== 429) throw error;
+                    const seconds = Number(response.body?.retry_after ?? response.headers?.["retry-after"]);
+                    const delay = Number.isFinite(seconds) && seconds > 0
+                        ? Math.ceil(seconds * 1000) : FALLBACK_RETRY * 2 ** attempt;
+                    retryAt = Date.now() + delay;
+                    log.warn(`Read All was rate limited on batch ${i / BATCH_SIZE + 1} of ${Math.ceil(unread.length / BATCH_SIZE)}. Retry delay ${delay} ms.`);
+                    if (attempt >= MAX_RETRIES || delay > 2_147_483_647) {
+                        showToast?.("Discord is still rate limiting Read All. Some messages may remain unread.");
+                        return;
+                    }
+                    if (!paused) showToast?.("Read All will resume automatically after Discord's rate limit.");
+                    paused = true;
+                    interval = Math.min(interval * 2, 8_000);
+                    await sleep(delay);
+                }
+            }
+        }
+    } catch (error) {
+        log.warn(`Read All failed (${(error as { status?: number }).status ?? "request error"}).`);
+        showToast?.("Could not mark all messages as read.");
+    } finally {
+        if (activeRun === run) activeRun = undefined;
+    }
+}
+
+function mountButton(compact: boolean): void {
+    removeButton?.();
+    removeButton = addServerListElement("read-all", {
         icon: compact ? undefined : "icons/DoubleCheckmark.svg",
         label: "Read All",
         tooltip: "Read All",
         showLabel: compact,
         color: "default",
-    };
-}
-
-function mountButton(compact: boolean): void {
-    removeBtn?.();
-    removeBtn = undefined;
-    if (!running) return;
-    removeBtn = addServerListElement("read-all", {
-        ...buildButtonMeta(compact),
         onClick: readAll,
     });
 }
@@ -37,64 +100,10 @@ const settings = definePluginSettings({
         default: false,
         description: "Show a small text button instead of a server list icon",
         onChange(value) {
-            if (running) {
-                mountButton(Boolean(value));
-            }
+            if (removeButton) mountButton(Boolean(value));
         },
     },
 });
-
-type ReadState = {
-    channel_id: string;
-    message_id: string;
-    read_state_type: 0;
-};
-
-async function readAll(): Promise<void> {
-    if (pending) {
-        log.warn("readAll: ignored, a previous run is still in progress");
-        return;
-    }
-    if (!hydratedFromReady) {
-        log.warn("readAll: ignored, not hydrated from READY yet");
-        return;
-    }
-    const unread: ReadState[] = [];
-    for (const { channel_id, message_id } of ReadStateStore.getUnreadChannels()) {
-        unread.push({ channel_id, message_id, read_state_type: 0 });
-    }
-    log.info(`readAll: ${unread.length} unread`);
-    if (!unread.length) return;
-    pending = true;
-    try {
-        let marked = 0;
-        for (let i = 0; i < unread.length; i += 100) {
-            if (!running) return;
-            const chunk = unread.slice(i, i + 100);
-            let attempt = 0;
-            for (; ;) {
-                try {
-                    await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: chunk } });
-                    break;
-                } catch (error) {
-                    const status = (error as { status?: number; } | undefined)?.status;
-                    if (status !== 429 || ++attempt > 5) throw error;
-                    const retryAfter = Number((error as { headers?: Record<string, string>; }).headers?.["retry-after"]);
-                    const delay = (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : attempt) * 1000;
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    if (!running) return;
-                }
-            }
-            if (!running) return;
-            marked += chunk.length;
-        }
-        log.info(`readAll: marked ${marked} channels as read`);
-    } catch (error) {
-        log.warn(`readAll: request failed: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-        pending = false;
-    }
-}
 
 definePlugin({
     name: "ReadAllNotificationsButton",
@@ -105,16 +114,12 @@ definePlugin({
     settings,
 
     start() {
-        running = true;
-        hydratedFromReady = true;
         mountButton(Boolean(settings.store.compact));
     },
 
     stop() {
-        running = false;
-        hydratedFromReady = false;
-        removeBtn?.();
-        removeBtn = undefined;
-        pending = false;
+        activeRun = undefined;
+        removeButton?.();
+        removeButton = undefined;
     },
 });

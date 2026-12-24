@@ -1,15 +1,12 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import { addProfileSection } from "@api/ProfileSections";
 import { RestAPI } from "@api/RestAPI";
 import { RelationshipStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const OUTGOING_REQUEST = 4;
 const outgoing = new Map<string, string>(); // userId -> username
 const inFlight = new Set<string>();
-const cleanups: (() => void)[] = [];
 const profileSectionCleanups = new Map<string, () => void>();
 let running = false;
 
@@ -46,20 +43,14 @@ function isOutgoingFriendRequest(userId: string): boolean {
 }
 
 function cancelOutgoingFriendRequest(userId: string): void {
-    if (!isOutgoingFriendRequest(userId)) {
-        showToast?.("No outgoing friend request found for this user.", "info");
-        return;
-    }
-    if (inFlight.has(userId)) return;
+    if (!isOutgoingFriendRequest(userId) || inFlight.has(userId)) return;
     inFlight.add(userId);
-    const label = outgoing.get(userId) ?? UserStore.getUser(userId)?.username ?? userId;
     RestAPI.del({ url: `/users/@me/relationships/${userId}` })
         .then(() => {
             outgoing.delete(userId);
             syncProfileSections();
-            showToast?.(`Cancelled friend request to ${label}.`, "success");
         })
-        .catch(() => showToast?.("Failed to cancel friend request.", "danger"))
+        .catch(() => {})
         .finally(() => inFlight.delete(userId));
 }
 
@@ -79,30 +70,25 @@ definePlugin({
     authors: [EquicordDevs.omaw],
     tags: ["Utility"],
 
+    contextMenus: {
+        "user-profile-overflow-menu"(children, { userId }) {
+            if (!userId || !isOutgoingFriendRequest(userId)) return;
+
+            children.push({
+                id: "vc-cancel-outgoing-friend-request",
+                label: "Cancel Outgoing Friend Request",
+                onClick: () => cancelOutgoingFriendRequest(userId),
+            });
+        },
+    },
+
     start() {
         running = true;
-        cleanups.splice(0).forEach(fn => fn());
-        for (const navId of ["user-profile-overflow-menu", "user-context"] as const) {
-            cleanups.push(
-                addContextMenuItem(navId, {
-                    id: "vc-cancel-outgoing-friend-request",
-                    label: "Cancel Outgoing Friend Request",
-                    icon: "icons/UserMinus.svg",
-                    danger: true,
-                    render: ({ userId }) => userId && isOutgoingFriendRequest(userId) ? {} : null,
-                    onClick(event) {
-                        if (!event.userId) return;
-                        cancelOutgoingFriendRequest(event.userId);
-                    },
-                }),
-            );
-        }
         syncProfileSections();
     },
 
     stop() {
         running = false;
-        cleanups.splice(0).forEach(fn => fn());
         syncProfileSections();
         outgoing.clear();
         inFlight.clear();

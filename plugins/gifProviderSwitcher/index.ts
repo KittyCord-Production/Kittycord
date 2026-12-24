@@ -1,14 +1,11 @@
-import { sendBotMessage } from "@api/Commands";
 import { addGifPickerButton, updateGifPickerButton } from "@api/GifPicker";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
-import { getUserSetting } from "@api/UserSettings";
-import { copyToClipboard } from "@utils/clipboard";
+import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import { log } from "@utils/Logger";
-import { confirmAction } from "@utils/modal";
-import { openExternal, showToast } from "@utils/native";
+import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { readPublicKlipyGifs } from "./klipyWeb";
 
@@ -80,7 +77,7 @@ function reportProviderFailure(provider: Provider, error: unknown): void {
 }
 
 function getLocale(): string {
-    return String(getUserSetting("locale", "en-US") || "en-US");
+    return String(getLegacyUserSetting("locale", "en-US") || "en-US");
 }
 
 function getTenorLocale(): string {
@@ -113,12 +110,6 @@ function primaryProvider(): Provider {
 }
 
 let active = false;
-let searchId = 0;
-let results: GifItem[] = [];
-let cachedCategories: TrendingCategory[] | null = null;
-let suggestions: string[] = [];
-let selected = "0";
-let query = "";
 
 function normalizeGif(
     provider: Provider, id: unknown, title: unknown, url: unknown,
@@ -316,10 +307,6 @@ async function fetchCategoryPage(provider: Provider): Promise<{ categories: Tren
     }
 }
 
-async function fetchCategories(): Promise<TrendingCategory[]> {
-    return (await fetchCategoryPage(primaryProvider())).categories;
-}
-
 async function fetchSuggestions(term: string, provider: Provider = primaryProvider()): Promise<string[]> {
     if (!term) return [];
     try {
@@ -462,7 +449,6 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         const next = chosen.includes(provider) ? chosen.filter(item => item !== provider) : [...chosen, provider];
         if (next.length) {
             Storage.set("provider", next);
-            cachedCategories = null;
             pickerCategoryPage = { categories: [] };
             queuePickerSearch();
         }
@@ -497,197 +483,40 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
     }
 }
 
-async function runSearch(term: string, opts?: { forcedProviders?: Provider[]; showModal?: boolean; limit?: number; }) {
-    const request = ++searchId;
-    const chosen = opts?.forcedProviders?.length ? opts.forcedProviders : selectedProviders();
-    const limit = opts?.limit ?? 20;
-    results = [];
-    suggestions = [];
-    selected = "0";
-
-    const settled = await Promise.allSettled(chosen.map(provider => searchProvider(provider, term, limit)));
-    if (!active || searchId !== request) return;
-    results = interleave(settled, limit);
-
-    if (term && results.length) {
-        const items = await fetchSuggestions(term, chosen.find(p => p !== "klipy") ?? "klipy");
-        if (!active || searchId !== request) return;
-        suggestions = items;
-    }
-
-    const failed = chosen.filter((_, index) => settled[index].status === "rejected");
-    if (!results.length) {
-        showToast?.(
-            failed.length ? "GIF search failed. Please check your network or selected providers." : "No matching GIFs found.",
-            "info",
-        );
-        return;
-    }
-
-    if (opts?.showModal === false) {
-        showToast?.(`Found ${results.length} GIF(s).`, "success");
-        return;
-    }
-
-    const first = results[0];
-    const providerLabels = chosen.map(p => providerOptions.find(o => o.value === p)?.label ?? p).join(", ");
-    const suggestionLine = suggestions.length ? `\nSuggestions: ${suggestions.join(", ")}` : "";
-    confirmAction({
-        title: term ? `GIF Search · ${term}` : "Trending GIFs",
-        body: `${results.length} results from ${providerLabels}.${suggestionLine}\nTop result: ${first.title}\n${first.url}`,
-        confirmText: "Copy GIF Link",
-        onConfirm() {
-            if (!active || searchId !== request) return;
-            registerShare(first, term);
-            copyToClipboard?.(first.url);
-            showToast?.("Copied GIF link to clipboard.", "success");
-        },
-    });
-}
-
 const settings = definePluginSettings({
     provider: {
         type: OptionType.COMPONENT,
-        description: "Select GIF providers (Tenor, Giphy, Klipy) and search GIFs.",
         render(): Equicord.UiNode {
             const chosen = selectedProviders();
-            const current = results[Number(selected)];
             return {
                 type: "stack",
                 gap: 8,
-                children: [
-                    ...providerOptions.map(option => ({
-                        type: "switch" as const,
-                        id: option.value,
-                        label: option.label,
-                        value: chosen.includes(option.value),
-                        action: option.value,
-                        disabled: chosen.length === 1 && chosen[0] === option.value,
-                    })),
-                    { type: "divider" },
-                    {
-                        type: "row",
-                        gap: 8,
-                        children: [
-                            { type: "input", id: "gif-query", value: query, placeholder: "Search GIFs (blank for trending)", action: "query" },
-                            { type: "button", id: "gif-search", label: "Search", icon: "icons/MagnifyingGlass.svg", variant: "primary", action: "search", disabled: !active },
-                            { type: "button", id: "gif-categories", label: "Categories", icon: "icons/Gif.svg", variant: "secondary", action: "categories", disabled: !active },
-                        ],
-                    },
-                    ...(suggestions.length ? [
-                        {
-                            type: "row" as const,
-                            gap: 6,
-                            wrap: true,
-                            children: suggestions.slice(0, 5).map((term, idx) => ({
-                                type: "button" as const,
-                                id: `gif-suggest-${idx}`,
-                                label: term,
-                                variant: "secondary" as const,
-                                size: "small" as const,
-                                action: `suggest:${term}`,
-                            })),
-                        },
-                    ] : []),
-                    ...(cachedCategories?.length ? [
-                        {
-                            type: "row" as const,
-                            gap: 6,
-                            wrap: true,
-                            children: cachedCategories.slice(0, 8).map((cat, idx) => ({
-                                type: "button" as const,
-                                id: `gif-cat-${idx}`,
-                                label: cat.name,
-                                variant: "secondary" as const,
-                                size: "small" as const,
-                                action: `suggest:${cat.name}`,
-                            })),
-                        },
-                    ] : []),
-                    ...(results.length ? [
-                        {
-                            type: "select" as const,
-                            id: "gif-result",
-                            value: selected,
-                            options: results.map((item, index) => ({ label: item.title, value: String(index) })),
-                            action: "select",
-                        },
-                        {
-                            type: "row" as const,
-                            gap: 8,
-                            children: [
-                                { type: "button" as const, id: "gif-copy", label: "Copy link", icon: "icons/Copy.svg", action: "copy" },
-                                { type: "button" as const, id: "gif-open", label: "Open GIF", icon: "icons/LinkExternalSmall.svg", variant: "secondary" as const, action: "open" },
-                            ],
-                        },
-                    ] : []),
-                    ...(current ? [{ type: "text" as const, text: current.url, color: "muted" as const }] : []),
-                ],
+                children: providerOptions.map(option => ({
+                    type: "switch" as const,
+                    id: option.value,
+                    label: option.label,
+                    value: chosen.includes(option.value),
+                    action: option.value,
+                    disabled: chosen.length === 1 && chosen[0] === option.value,
+                })),
             };
         },
         onAction(action: string, value?: string) {
             const option = providerOptions.find(p => p.value === action);
-            if (option) {
-                const next = selectedProviders().filter(p => p !== option.value);
-                if (value === "true") next.push(option.value);
-                if (next.length) {
-                    Storage.set("provider", next);
-                    cachedCategories = null;
-                    queuePickerSearch();
-                    if (active) {
-                        void fetchCategories().then(cats => {
-                            if (active && cats.length) cachedCategories = cats;
-                        });
-                    }
-                }
-                return;
-            }
-            if (!active) return;
-            if (action === "query") {
-                query = value ?? "";
-                return;
-            }
-            if (action === "search") {
-                void runSearch(query.trim(), { showModal: false });
-                return;
-            }
-            if (action === "categories") {
-                void fetchCategories().then(cats => {
-                    if (!active) return;
-                    cachedCategories = cats;
-                    showToast?.(
-                        cats.length ? `Loaded ${cats.length} trending categories.` : "No trending categories available.",
-                        cats.length ? "success" : "info",
-                    );
-                });
-                return;
-            }
-            if (action.startsWith("suggest:")) {
-                query = action.slice("suggest:".length);
-                void runSearch(query, { showModal: false });
-                return;
-            }
-            if (action === "select" && value != null && results[Number(value)]) {
-                selected = value;
-                return;
-            }
-            const item = results[Number(selected)];
-            if (!item) return;
-            if (action === "open") {
-                registerShare(item, query.trim());
-                openExternal?.(item.url);
-            } else if (action === "copy") {
-                registerShare(item, query.trim());
-                copyToClipboard?.(item.url);
-                showToast?.("Copied GIF link to clipboard.", "success");
-            }
+            if (!option) return;
+            const next = selectedProviders().filter(p => p !== option.value);
+            if (value === "true") next.push(option.value);
+            if (!next.length) return;
+            Storage.set("provider", next);
+            pickerCategoryPage = { categories: [] };
+            queuePickerSearch();
         },
     },
 });
 
 definePlugin({
     name: "GifProviderSwitcher",
-    description: "Search Tenor, Giphy, and Klipy together in the GIF picker.",
+    description: "Allows you to use Tenor or Giphy GIF search instead of Klipy",
     tags: ["Media", "Chat", "Emotes"],
     authors: [Devs.Lunascape, Devs.Ven],
     isVencord: true,
@@ -700,16 +529,10 @@ definePlugin({
             onAction: onPickerAction,
         });
         publishPicker();
-        if (primaryProvider() !== "klipy") {
-            void fetchCategories().then(cats => {
-                if (active && cats.length) cachedCategories = cats;
-            });
-        }
     },
 
     stop() {
         active = false;
-        searchId++;
         clearTimeout(pickerTimer);
         pickerRequest++;
         pickerQuery = "";
@@ -719,63 +542,5 @@ definePlugin({
         pickerSuggestions = [];
         pickerCategories.clear();
         pickerCategoryPage = { categories: [] };
-        results = [];
-        cachedCategories = null;
-        suggestions = [];
-        selected = "0";
-        query = "";
     },
-
-    commands: [
-        {
-            name: "gifsearch",
-            usage: "/gifsearch [search term]",
-            description: "Search selected GIF providers, or browse trending GIFs",
-            execute(ctx) {
-                query = ctx.rawArgs.trim();
-                void runSearch(query, { showModal: true });
-                return { cancel: true };
-            },
-        },
-        {
-            name: "gif-tenor",
-            usage: "/gif-tenor <search term>",
-            description: "Search Tenor for GIFs",
-            execute(ctx) {
-                query = ctx.rawArgs.trim();
-                void runSearch(query, { forcedProviders: ["tenor"], showModal: true });
-                return { cancel: true };
-            },
-        },
-        {
-            name: "gif-giphy",
-            usage: "/gif-giphy <search term>",
-            description: "Search Giphy for GIFs",
-            execute(ctx) {
-                query = ctx.rawArgs.trim();
-                void runSearch(query, { forcedProviders: ["giphy"], showModal: true });
-                return { cancel: true };
-            },
-        },
-        {
-            name: "gifcategories",
-            usage: "/gifcategories",
-            description: "List trending GIF categories from your active provider",
-            execute(ctx) {
-                void fetchCategories().then(cats => {
-                    if (!active) return;
-                    cachedCategories = cats;
-                    if (!cats.length) {
-                        sendBotMessage(ctx.channelId, "No trending GIF categories found.");
-                        return;
-                    }
-                    sendBotMessage(
-                        ctx.channelId,
-                        `Trending GIF categories (${primaryProvider()}):\n${cats.slice(0, 15).map(c => `• ${c.name}`).join("\n")}`,
-                    );
-                });
-                return { cancel: true };
-            },
-        },
-    ],
 });

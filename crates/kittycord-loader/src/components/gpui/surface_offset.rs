@@ -89,6 +89,7 @@ impl OffsetStack {
                 let state = super::surface_css::State {
                     hovered,
                     focus_within: super::surface_refs::focus_within(window, inter as usize, id, key),
+                    ..Default::default()
                 };
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 let (account_indicator, account_foreground, account_reveal) = if id == "account-row" {
@@ -117,7 +118,15 @@ impl OffsetStack {
                 #[cfg(not(all(windows, target_arch = "x86_64")))]
                 let (account_indicator, account_foreground, account_reveal) =
                     (None::<[f32; 2]>, false, None::<(f32, f32, f32)>);
-                let placement = super::surface_css::placement(window, app, inter as usize, id, key, state);
+                // The two frame layers extend beyond the full profile card on both sides.
+                let placement_id = if id == "el"
+                    && super::surface_css::profile_overlay(|| self.bounds?.rect(drawable, window).map(|rect| rect[2]))
+                {
+                    "profile-frame-overlay"
+                } else {
+                    id
+                };
+                let placement = super::surface_css::placement(window, app, inter as usize, placement_id, key, state);
                 let mut indicator_fill = None;
                 if account_indicator.is_some() {
                     super::surface_css::apply(inter as usize, id, state, |property, value| {
@@ -537,20 +546,46 @@ fn arm_bounds(image: &Image, code: &[(usize, Ins)]) -> Option<(usize, Option<Bou
 }
 
 fn arm_layout_id(code: &[(usize, Ins)]) -> Option<usize> {
-    let copy = code.windows(2).take(32).position(|ops| {
-        matches!(ops, [
-            (_, Ins::LoadPair { rt, rt2, rn: 0, offset: 0, size: 16, mode: Addressing::Offset, simd: true }),
-            (_, Ins::StorePair { rt: saved, rt2: saved2, rn: 31, offset: 0, size: 16, mode: Addressing::Offset, simd: true })
-        ] if rt == saved && rt2 == saved2)
+    let (copy, stack) = code.windows(2).take(32).enumerate().find_map(|(at, ops)| {
+        let [
+            (
+                _,
+                Ins::LoadPair {
+                    rt,
+                    rt2,
+                    rn: 0,
+                    offset: 0,
+                    size: 16,
+                    mode: Addressing::Offset,
+                    simd: true,
+                },
+            ),
+            (
+                _,
+                Ins::StorePair {
+                    rt: saved,
+                    rt2: saved2,
+                    rn: 31,
+                    offset,
+                    size: 16,
+                    mode: Addressing::Offset,
+                    simd: true,
+                },
+            ),
+        ] = *ops
+        else {
+            return None;
+        };
+        (rt == saved && rt2 == saved2).then_some((at, offset))
     })?;
     let tag = code[copy + 2..].windows(5).take(12).position(|ops| {
         matches!(ops, [
             (_, Ins::Store { rt: 31, rn: 0, offset: 0, size: 1, mode: Addressing::Offset, simd: false }),
-            (_, Ins::Load { rt, rn: 31, offset: 0, size: 1, mode: Addressing::Offset, simd: false }),
+            (_, Ins::Load { rt, rn: 31, offset, size: 1, mode: Addressing::Offset, simd: false }),
             (_, Ins::Add { rd, rn, imm: -1, flags: false }),
-            (_, Ins::Add { rd: 31, rn: tested, imm: -1, flags: true }),
-            (_, Ins::BCond { cond: 8, .. })
-        ] if rt == rn && rd == tested)
+            (_, Ins::Add { rd: 31, rn: tested, imm, flags: true }),
+            (_, Ins::BCond { cond, .. })
+        ] if rt == rn && rd == tested && *offset==stack && matches!((*imm,*cond),(-1,8)|(-2,2)))
     })?;
     let key = code.iter().rev().take(4).find_map(|&(_, ins)| match ins {
         Ins::MovReg { rd: 1, rm } => Some(rm),
@@ -558,7 +593,7 @@ fn arm_layout_id(code: &[(usize, Ins)]) -> Option<usize> {
     })?;
     code[copy + tag + 7..].iter().rev().find_map(|&(_, ins)| {
         let (rt, rn, offset) = arm_read(ins)?;
-        (rt == key && rn == 31 && offset == SLOT).then_some(offset)
+        (rt == key && rn == 31 && offset == usize::try_from(stack).ok()? + SLOT).then_some(SLOT)
     })
 }
 
@@ -678,35 +713,10 @@ fn arm_layout_bounds(code: &[(usize, Ins)]) -> Option<usize> {
         } => Some(rd),
         _ => None,
     })?;
-    sole(code.windows(4).enumerate().filter_map(|(at, ops)| {
-        let [
-            (_, len),
-            (_, ptr),
-            (
-                _,
-                Ins::AddReg {
-                    rd,
-                    rn,
-                    rm,
-                    sub: false,
-                    flags: false,
-                    extended: false,
-                },
-            ),
-            (
-                _,
-                Ins::Add {
-                    rd: last,
-                    rn: base,
-                    imm: -8,
-                    flags: false,
-                },
-            ),
-        ] = *ops
-        else {
-            return None;
-        };
+    sole(code.iter().enumerate().filter_map(|(at,&(_,len))| {
         let first = arm_read(len)?;
+        let at = at + usize::from(matches!(code.get(at+1)?.1, Ins::Cbz {rt,nonzero:false,..} if rt == first.0));
+        let [(_,ptr),(_,Ins::AddReg {rd, rn, rm, sub:false,flags:false,extended:false}),(_,last)] = *code.get(at+1..at+4)? else { return None };
         let second = arm_read(ptr)?;
         let ((count, receiver, length), (data, owner, field)) = if first.2 > second.2 {
             (first, second)
@@ -718,35 +728,45 @@ fn arm_layout_bounds(code: &[(usize, Ins)]) -> Option<usize> {
             || field.checked_add(SLOT) != Some(length)
             || data != rn
             || count != rm
-            || rd != last
-            || last != base
+
         {
             return None;
         }
-        code[at + 4..].iter().take(7).any(|&(_, ins)| {
-            matches!(ins, Ins::Load { rn, offset: 0, size: 8, mode: Addressing::Offset, simd: true, .. } if rn == last)
-        }).then(|| field.checked_sub(SLOT))?
+        let loaded = match last {
+            Ins::Load { rn, offset: -8, size: 8, mode: Addressing::Offset, simd: true, .. } => rn == rd,
+            Ins::Add {rd: last,rn: base,imm:-8,flags:false} if last == rd && base == rd => code[at + 4..].iter().take(7).any(|&(_, ins)| {
+                matches!(ins, Ins::Load { rn, offset: 0, size: 8, mode: Addressing::Offset, simd: true, .. } if rn == last)
+            }),
+            _=>false,
+        };
+        loaded.then(||field.checked_sub(SLOT))?
     }))
 }
 
 fn arm_grow(image: &Image, code: &[(usize, Ins)], field: usize) -> Option<usize> {
-    sole(code.windows(12).filter_map(|ops| {
+    sole(code.windows(9).enumerate().filter_map(|(at, ops)| {
         let [
-            (_, len),
-            (_, cap),
-            (
-                _,
-                Ins::AddReg {
-                    rd: 31,
-                    rn: count,
-                    rm: max,
-                    sub: true,
-                    flags: true,
-                    ..
-                },
-            ),
             (_, Ins::BCond { cond: 1, target }),
             (_, Ins::Mov { rd: offset, imm }),
+            ..,
+        ] = *ops
+        else {
+            return None;
+        };
+        let mut body = &code[at + 2..];
+        let spill = if let Some((reg, 31, slot)) = arm_read(body.first()?.1) {
+            let (other, 31, same) = arm_read(body.get(3)?.1)? else {
+                return None;
+            };
+            if other != reg || slot != same {
+                return None;
+            }
+            body = &body[1..];
+            Some((reg, slot))
+        } else {
+            None
+        };
+        let [
             (
                 _,
                 Ins::AddReg {
@@ -759,7 +779,14 @@ fn arm_grow(image: &Image, code: &[(usize, Ins)], field: usize) -> Option<usize>
                 },
             ),
             (call, Ins::Bl(grow)),
-            (entry, ptr),
+            (entry, _),
+            ..,
+        ] = *body
+        else {
+            return None;
+        };
+        let [
+            (_, ptr),
             (
                 _,
                 Ins::AddReg {
@@ -802,12 +829,40 @@ fn arm_grow(image: &Image, code: &[(usize, Ins)], field: usize) -> Option<usize>
                     simd: false,
                 },
             ),
-        ] = *ops
+            ..,
+        ] = *body.get(2 + usize::from(spill.is_some())..)?
         else {
             return None;
         };
-        (arm_read(len) == Some((index, window, field + 2 * SLOT))
-            && arm_read(cap) == Some((max, window, field))
+        let compare = code[at.saturating_sub(3)..at].iter().rposition(|&(_, ins)| {
+            matches!(
+                ins,
+                Ins::AddReg {
+                    rd: 31,
+                    sub: true,
+                    flags: true,
+                    ..
+                }
+            )
+        })? + at.saturating_sub(3);
+        let [(_, len), (_, cap), (_, Ins::AddReg { rn: count, rm: max, .. })] =
+            *code.get(compare.checked_sub(2)?..=compare)?
+        else {
+            return None;
+        };
+        let receiver = if let Some((reg, slot)) = spill {
+            let (base, 31, from) = arm_read(code.get(compare.checked_sub(3)?)?.1)? else {
+                return None;
+            };
+            if reg != window || from != slot {
+                return None;
+            }
+            base
+        } else {
+            window
+        };
+        (arm_read(len) == Some((index, receiver, field + 2 * SLOT))
+            && arm_read(cap) == Some((max, receiver, field))
             && arm_read(ptr) == Some((data, window, field + SLOT))
             && target == entry
             && count == index

@@ -1,25 +1,19 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
+import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
 import { UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
+import { openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
 
-const HISTORY_KEY = "savedPositions";
+const KEY_PREFIX = "BetterBackreading:positions:v1:";
 const BUTTON_ID = "better-backreading";
 const STYLE_ID = "better-backreading-style";
 const TOOLTIP_CSS = `.vc-betterbackreading-tooltip {
     max-width: none;
     white-space: nowrap;
 }`;
-const MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
-
-interface SavedEntry {
-    messageId: string;
-    updatedAt: number;
-}
 
 const SCROLL_MODES = [
     { label: "Saved Position > Latest Message", value: "savedLatest" },
@@ -32,32 +26,8 @@ const SCROLL_MODES = [
 let running = false;
 let removeBtn: (() => void) | undefined;
 let removeStyle: (() => void) | undefined;
-
-function isValidSnowflake(value: unknown): value is string {
-    return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
-}
-
-function historyStorageKey(): string {
-    const uid = UserStore.getCurrentUser()?.id;
-    return isValidSnowflake(uid) ? `${HISTORY_KEY}:${uid}` : HISTORY_KEY;
-}
-
-function readHistory(): Record<string, SavedEntry> {
-    const key = historyStorageKey();
-    const raw = Storage.get<Record<string, string | SavedEntry>>(key)
-        ?? (key !== HISTORY_KEY ? Storage.get<Record<string, string | SavedEntry>>(HISTORY_KEY, {}) : {});
-    const now = Date.now();
-    const out: Record<string, SavedEntry> = {};
-    for (const [cid, val] of Object.entries(raw ?? {})) {
-        if (!isValidSnowflake(cid)) continue;
-        if (typeof val === "string" && isValidSnowflake(val)) {
-            out[cid] = { messageId: val, updatedAt: now };
-        } else if (val && typeof val === "object" && isValidSnowflake(val.messageId) && typeof val.updatedAt === "number" && val.updatedAt >= now - MAX_AGE_MS) {
-            out[cid] = { messageId: val.messageId, updatedAt: Math.min(now, val.updatedAt) };
-        }
-    }
-    return out;
-}
+let clearResult: "Success" | "Failure" | null = null;
+let clearBusy = false;
 
 function validateInteger(value: string, min: number, max: number) {
     const parsed = Number(value);
@@ -102,7 +72,9 @@ function syncButton(): void {
             const next = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length];
             settings.store.channelOpenScrollMode = next.value;
             updateButtonState();
-            showToast?.(`Channel opening position: ${next.label}`, "info");
+        },
+        onAuxClick() {
+            openModal({ title: "BetterBackreading", size: "lg", body: { type: "plugin_settings", name: "BetterBackreading" } });
         },
     });
 }
@@ -117,6 +89,7 @@ const settings = definePluginSettings({
         isValid: value => validateInteger(value, 300, 3000),
     },
     messageLoadBuffer: {
+        displayName: "Message Load Buffer",
         type: OptionType.STRING,
         description: "How far ahead to fetch more messages, in pixels (500-3000).",
         default: "1500",
@@ -166,31 +139,30 @@ const settings = definePluginSettings({
         default: true,
     },
     addChatbarButton: {
+        displayName: "Add Chatbar Button",
         type: OptionType.BOOLEAN,
         description: "Adds a chatbar button to quickly switch channel opening position.",
         default: false,
         onChange: syncButton,
     },
     clearSavedHistory: {
+        displayName: "Clear Saved History",
         type: OptionType.COMPONENT,
         description: "Clears local backreading progress which is tracked to restore scroll position after reloads.",
         render(): Equicord.UiNode {
-            const count = Object.keys(readHistory()).length;
-            return {
-                type: "row",
-                justify: "between",
-                children: [
-                    { type: "text", text: `Saved channel positions: ${count}`, size: 12, color: "muted" },
-                    { type: "button", id: "bb-clear", label: "Clear", variant: "danger_secondary", action: "clear" },
-                ],
-            };
+            return { type: "button", id: "bb-clear", label: clearResult ?? "Clear", variant: "secondary", disabled: clearBusy, action: "clear" };
         },
         onAction(action: string) {
-            if (action === "clear") {
-                Storage.set(historyStorageKey(), {});
-                if (historyStorageKey() !== HISTORY_KEY) Storage.delete(HISTORY_KEY);
-                showToast?.("Cleared saved backreading history.", "success");
-            }
+            const userId = UserStore.getCurrentUser()?.id;
+            if (action !== "clear" || clearBusy) return;
+            clearBusy = true;
+            clearResult = null;
+            void (userId ? DataStore.del(KEY_PREFIX + userId) : Promise.reject())
+                .then(() => clearResult = "Success", () => clearResult = "Failure")
+                .finally(() => {
+                    clearBusy = false;
+                    setTimeout(() => clearResult = null, 5000);
+                });
         },
     },
 });

@@ -16,6 +16,7 @@ pub(super) const SIZES: [&str; 7] = [
 ];
 pub(super) const GAPS: [&str; 2] = ["column-gap", "row-gap"];
 pub(super) const INSET: [&str; 4] = ["top", "right", "bottom", "left"];
+pub(super) const MARGIN: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
 pub(super) const PADDING: [&str; 4] = ["padding-top", "padding-right", "padding-bottom", "padding-left"];
 
 pub(super) const BORDERS: [&str; 4] = [
@@ -37,6 +38,7 @@ pub(super) const ALIGNMENT: [&str; 2] = ["align-items", "justify-content"];
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Value {
     Scalar(u32, f32),
+    DevicePixels(f32),
     Number(f32),
     Enum(u8),
     Fixed,
@@ -48,6 +50,26 @@ pub(super) enum Value {
     PointerEvents(Option<bool>),
     GridTemplate(std::sync::Arc<super::surface_grid::template::Template>),
     Picture(Option<std::sync::Arc<Picture>>),
+    Text(std::sync::Arc<str>),
+    Shadows(std::sync::Arc<[Shadow]>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Shadow {
+    pub(super) color: Option<[f32; 4]>,
+    pub(super) offset: [f32; 2],
+    pub(super) blur: f32,
+    pub(super) spread: f32,
+    pub(super) inset: bool,
+}
+
+#[repr(C)]
+pub(super) struct NativeShadow {
+    pub(super) color: [f32; 4],
+    pub(super) offset: [f32; 2],
+    pub(super) blur: f32,
+    pub(super) spread: f32,
+    pub(super) inset: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -119,6 +141,22 @@ pub(super) fn css_property(name: &str) -> String {
     }
     match property.as_str() {
         "background-color" => "background".into(),
+        "padding-inline-start" => "padding-left".into(),
+        "padding-inline-end" => "padding-right".into(),
+        "padding-block-start" => "padding-top".into(),
+        "padding-block-end" => "padding-bottom".into(),
+        "margin-inline-start" => "margin-left".into(),
+        "margin-inline-end" => "margin-right".into(),
+        "margin-block-start" => "margin-top".into(),
+        "margin-block-end" => "margin-bottom".into(),
+        "inset-inline-start" => "left".into(),
+        "inset-inline-end" => "right".into(),
+        "inset-block-start" => "top".into(),
+        "inset-block-end" => "bottom".into(),
+        "border-inline-start-width" => "border-left-width".into(),
+        "border-inline-end-width" => "border-right-width".into(),
+        "border-block-start-width" => "border-top-width".into(),
+        "border-block-end-width" => "border-bottom-width".into(),
         // GPUI lays these surfaces out in horizontal writing mode.
         "inline-size" => "width".into(),
         "min-inline-size" => "min-width".into(),
@@ -131,7 +169,10 @@ pub(super) fn css_property(name: &str) -> String {
 }
 
 pub(super) fn paint_property(name: &str) -> bool {
-    matches!(name, "opacity" | "color" | "background" | "border-color")
+    matches!(
+        name,
+        "opacity" | "color" | "background" | "background-tint" | "border-color"
+    )
 }
 
 pub(super) fn field(name: &str, fields: &ComputedFields) -> Option<usize> {
@@ -142,15 +183,19 @@ pub(super) fn field(name: &str, fields: &ComputedFields) -> Option<usize> {
         "display" => return fields.display,
         "position" => return fields.position,
         "flex-wrap" => return fields.flex_wrap,
+        "flex-direction" => return fields.flex_direction,
+        "align-self" => return fields.align_self,
         "color" => return fields.foreground,
         "background" => return Some(fields.background),
         "border-color" => return Some(fields.border_color),
+        "box-shadow" => return fields.box_shadow.map(|shadows| shadows.offset),
         _ => {}
     }
     [
         (&SIZES[..], &fields.sizes[..]),
         (&INSET[..], &fields.inset[..]),
         (&GAPS[..], &fields.gap[..]),
+        (&MARGIN[..], &fields.margin[..]),
         (&PADDING[..], &fields.padding[..]),
         (&BORDERS[..], &fields.borders[..]),
         (&RADII[..], &fields.radii[..]),
@@ -169,16 +214,27 @@ pub(super) fn enum_values(name: &str) -> &'static [(u8, &'static str)] {
         (2, "flex-start"),
         (3, "flex-end"),
         (4, "center"),
+        (5, "stretch"),
         (6, "space-between"),
         (7, "space-evenly"),
+        (8, "space-around"),
     ];
     match name {
         "display" => &[(0, "block"), (1, "flex"), (2, "grid"), (3, "none")],
         "position" => &[(0, "relative"), (1, "absolute")],
         "background-size" | "object-fit" => &[(1, "contain"), (2, "cover")],
         "flex-wrap" => &[(0, "nowrap"), (1, "wrap"), (2, "wrap-reverse")],
-        "overflow-x" | "overflow-y" => &[(0, "visible"), (2, "hidden")],
-        "align-items" => &ALIGN[..5],
+        "overflow-x" | "overflow-y" => &[(0, "visible"), (1, "clip"), (2, "hidden")],
+        "flex-direction" => &[(0, "row"), (1, "column"), (2, "row-reverse"), (3, "column-reverse")],
+        "align-items" | "align-self" => &[
+            (0, "start"),
+            (1, "end"),
+            (2, "flex-start"),
+            (3, "flex-end"),
+            (4, "center"),
+            (5, "baseline"),
+            (6, "stretch"),
+        ],
         "justify-content" => ALIGN,
         _ => &[],
     }
@@ -190,8 +246,18 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
             .map(std::sync::Arc::new)
             .map(Value::GridTemplate);
     }
+    if matches!(name, "content" | "font-family") && text.starts_with(['"', '\'']) {
+        let mut input = ParserInput::new(text);
+        let mut parser = Parser::new(&mut input);
+        let value = parser.expect_string_cloned().ok()?;
+        parser.expect_exhausted().ok()?;
+        return Some(Value::Text(value.as_ref().into()));
+    }
     if matches!(name, "background-image" | "content") || (name == "background" && text.contains("url(")) {
         return picture(text).map(Value::Picture);
+    }
+    if name == "box-shadow" {
+        return shadows(text).map(|shadows| Value::Shadows(shadows.into()));
     }
     if name == "pointer-events" {
         return match text.to_ascii_lowercase().as_str() {
@@ -214,7 +280,14 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
         let value: f32 = text.parse().ok()?;
         return (0.0..=1.0).contains(&value).then_some(Value::Scalar(1, value));
     }
-    if name == "font-size" {
+    if name == "line-height" && !text.ends_with("px") {
+        return None;
+    }
+    if matches!(name, "font-size" | "line-height") {
+        if let Some(px) = text.strip_suffix("dpx") {
+            let value = px.parse::<f32>().ok()?;
+            return (value > 0.0 && value <= 1024.0).then_some(Value::DevicePixels(value));
+        }
         let (tag, value) = text
             .strip_suffix("rem")
             .map_or((0, text.trim_end_matches("px")), |text| (1, text));
@@ -258,18 +331,42 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
         return Some(Value::Scalar(0, 0.0));
     }
     if text == "auto" {
-        return (SIZES.contains(&name) || INSET.contains(&name)).then_some(Value::Scalar(u32::MAX, 0.0));
+        return (SIZES.contains(&name) || INSET.contains(&name) || MARGIN.contains(&name))
+            .then_some(Value::Scalar(u32::MAX, 0.0));
     }
+    if ![
+        &SIZES[..],
+        &INSET[..],
+        &MARGIN[..],
+        &GAPS[..],
+        &PADDING[..],
+        &BORDERS[..],
+        &RADII[..],
+    ]
+    .iter()
+    .any(|keys| keys.contains(&name))
+    {
+        return None;
+    }
+    let device = text.ends_with("dpx");
     let (text, tag, scale) = if let Some(value) = text.strip_suffix('%') {
         if BORDERS.contains(&name) || RADII.contains(&name) {
             return None;
         }
         (value, 2, 0.01)
     } else {
-        (text.trim_end_matches("px"), 0, 1.0)
+        (
+            text.strip_suffix("dpx").unwrap_or_else(|| text.trim_end_matches("px")),
+            0,
+            1.0,
+        )
     };
     let value: f32 = text.trim().parse().ok()?;
-    (value.is_finite() && (value >= 0.0 || INSET.contains(&name))).then_some(Value::Scalar(tag, value * scale))
+    (value.is_finite() && (value >= 0.0 || INSET.contains(&name) || MARGIN.contains(&name))).then_some(if device {
+        Value::DevicePixels(value)
+    } else {
+        Value::Scalar(tag, value * scale)
+    })
 }
 
 fn picture(text: &str) -> Option<Option<std::sync::Arc<Picture>>> {
@@ -316,6 +413,62 @@ fn picture(text: &str) -> Option<Option<std::sync::Arc<Picture>>> {
     }
 }
 
+fn shadows(text: &str) -> Option<Vec<Shadow>> {
+    if text.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut input = ParserInput::new(text);
+    let mut parser = Parser::new(&mut input);
+    let parsed: Result<_, ParseError<()>> = parser.parse_comma_separated(|layer| {
+        let (mut lengths, mut color, mut inset) = (Vec::new(), None, false);
+        while !layer.is_exhausted() {
+            let start = layer.position();
+            match layer.next()?.clone() {
+                Token::Ident(name) if name.eq_ignore_ascii_case("inset") && !inset => inset = true,
+                Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("px") => lengths.push(value),
+                Token::Number { value: 0.0, .. } => lengths.push(0.0),
+                token if color.is_none() => {
+                    if matches!(token, Token::Function(_)) {
+                        layer.parse_nested_block(|block| {
+                            while block.next().is_ok() {}
+                            Ok::<_, ParseError<()>>(())
+                        })?;
+                    }
+                    color = Some(layer.slice_from(start).trim());
+                }
+                _ => return Err(layer.new_custom_error(())),
+            }
+        }
+        let color = match color {
+            None => None,
+            Some(text) if text.eq_ignore_ascii_case("currentcolor") => None,
+            Some(text) if text.eq_ignore_ascii_case("transparent") => Some([0.0; 4]),
+            Some(text) => Some(
+                crate::api::styles::parse_css_color(text)
+                    .ok_or_else(|| layer.new_custom_error(()))?
+                    .0,
+            ),
+        };
+        let (x, y, blur, spread) = match lengths[..] {
+            [x, y] => (x, y, 0.0, 0.0),
+            [x, y, blur] => (x, y, blur, 0.0),
+            [x, y, blur, spread] => (x, y, blur, spread),
+            _ => return Err(layer.new_custom_error(())),
+        };
+        if blur < 0.0 || ![x, y, blur, spread].iter().all(|value| value.is_finite()) {
+            return Err(layer.new_custom_error(()));
+        }
+        Ok(Shadow {
+            color,
+            offset: [x, y],
+            blur,
+            spread,
+            inset,
+        })
+    });
+    parsed.ok()
+}
+
 fn shorthand(name: &str, text: &str) -> Option<Box<[(&'static str, Value)]>> {
     let parts: Vec<_> = text.split_ascii_whitespace().take(5).collect();
     match name {
@@ -337,7 +490,16 @@ fn shorthand(name: &str, text: &str) -> Option<Box<[(&'static str, Value)]>> {
             }
             expand(["flex-grow", "flex-shrink", "flex-basis"], [grow, shrink, basis])
         }
-        "gap" | "overflow" | "padding-block" | "padding-inline" => {
+        "gap"
+        | "overflow"
+        | "padding-block"
+        | "padding-inline"
+        | "margin-inline"
+        | "margin-block"
+        | "inset-inline"
+        | "inset-block"
+        | "border-block-width"
+        | "border-inline-width" => {
             let (first, second) = match parts.as_slice() {
                 [value] => (*value, *value),
                 [first, second] => (*first, *second),
@@ -346,12 +508,35 @@ fn shorthand(name: &str, text: &str) -> Option<Box<[(&'static str, Value)]>> {
             let names = match name {
                 "gap" => ["row-gap", "column-gap"],
                 "overflow" => OVERFLOW,
+                "margin-inline" => ["margin-left", "margin-right"],
+                "margin-block" => ["margin-top", "margin-bottom"],
+                "inset-inline" => ["left", "right"],
+                "inset-block" => ["top", "bottom"],
+                "border-block-width" => ["border-top-width", "border-bottom-width"],
+                "border-inline-width" => ["border-left-width", "border-right-width"],
                 "padding-block" => ["padding-top", "padding-bottom"],
                 _ => ["padding-left", "padding-right"],
             };
             expand(names, [first, second])
         }
-        "padding" | "inset" | "border-width" | "border-radius" => {
+        "border" => {
+            let (width, rest) = text.split_once(char::is_whitespace)?;
+            let (kind, color) = rest.trim_start().split_once(char::is_whitespace)?;
+            if kind != "solid" {
+                return None;
+            }
+            expand(
+                [
+                    "border-top-width",
+                    "border-right-width",
+                    "border-bottom-width",
+                    "border-left-width",
+                    "border-color",
+                ],
+                [width, width, width, width, color.trim()],
+            )
+        }
+        "padding" | "margin" | "inset" | "border-width" | "border-radius" => {
             let values = match parts.as_slice() {
                 [a] => [*a; 4],
                 [a, b] => [*a, *b, *a, *b],
@@ -361,6 +546,7 @@ fn shorthand(name: &str, text: &str) -> Option<Box<[(&'static str, Value)]>> {
             };
             let names = match name {
                 "padding" => PADDING,
+                "margin" => MARGIN,
                 "inset" => INSET,
                 "border-width" => BORDERS,
                 _ => RADII,
@@ -383,6 +569,19 @@ pub(super) use super::surface_transform::Translation;
 #[cfg(test)]
 use super::surface_transform::translation;
 
+pub(super) unsafe fn solid_background(out: *const u8, fields: &ComputedFields) -> Option<[f32; 4]> {
+    // SAFETY: the caller supplies a computed Style initialized by the native resolver.
+    let background = unsafe { out.add(fields.background) };
+    if unsafe { background.cast::<[u32; 2]>().read_unaligned() } != [0, 0] {
+        return None;
+    }
+    let color = unsafe { background.add(8).cast::<[f32; 4]>().read_unaligned() };
+    color
+        .iter()
+        .all(|channel| (0.0..=1.0).contains(channel))
+        .then_some(color)
+}
+
 pub(super) unsafe fn apply(out: *mut u8, fields: &ComputedFields, name: &str, value: Value) {
     let Some(at) = field(name, fields) else { return };
     // SAFETY: the native resolver initialized out and the locator verified these fields.
@@ -393,6 +592,7 @@ pub(super) unsafe fn apply(out: *mut u8, fields: &ComputedFields, name: &str, va
                 slot.cast::<u32>().write_unaligned(tag);
                 slot.add(4).cast::<f32>().write_unaligned(value);
             }
+            Value::DevicePixels(value) => write_pixels(slot, value),
             Value::Number(value) => slot.cast::<f32>().write_unaligned(value),
             Value::Enum(value) => slot.write(value),
             Value::Color(color) if name == "background" => {
@@ -407,7 +607,43 @@ pub(super) unsafe fn apply(out: *mut u8, fields: &ComputedFields, name: &str, va
             | Value::Transition(_)
             | Value::PointerEvents(_)
             | Value::GridTemplate(_)
-            | Value::Picture(_) => {}
+            | Value::Picture(_)
+            | Value::Text(_) => {}
+            Value::Shadows(shadows) => {
+                let Some(native) = fields.box_shadow else { return };
+                // An omitted colour is currentcolor, the element's text colour when it sets one.
+                let current = fields
+                    .foreground
+                    .map(|at| out.add(at))
+                    .filter(|slot| slot.cast::<u32>().read_unaligned() == 1)
+                    .map_or([0.0, 0.0, 0.0, 1.0], |slot| {
+                        slot.add(4).cast::<[f32; 4]>().read_unaligned()
+                    });
+                let allocate: unsafe extern "C-unwind" fn(usize, usize) -> *mut NativeShadow =
+                    std::mem::transmute(native.allocate);
+                let release: unsafe extern "C-unwind" fn(*mut u8, usize, usize) = std::mem::transmute(native.release);
+                let buffer = if shadows.is_empty() {
+                    std::ptr::NonNull::<NativeShadow>::dangling().as_ptr()
+                } else {
+                    let buffer = allocate(size_of::<NativeShadow>() * shadows.len(), align_of::<NativeShadow>());
+                    if buffer.is_null() {
+                        return;
+                    }
+                    for (index, shadow) in shadows.iter().enumerate() {
+                        buffer.add(index).write(NativeShadow {
+                            color: shadow.color.unwrap_or(current),
+                            offset: shadow.offset,
+                            blur: shadow.blur,
+                            spread: shadow.spread,
+                            inset: shadow.inset,
+                        });
+                    }
+                    buffer
+                };
+                release(slot, align_of::<NativeShadow>(), size_of::<NativeShadow>());
+                slot.cast::<[usize; 3]>()
+                    .write_unaligned([shadows.len(), buffer as usize, shadows.len()]);
+            }
             Value::Color(color) => {
                 slot.cast::<u32>().write_unaligned(1);
                 slot.add(4).cast::<[f32; 4]>().write_unaligned(color);
@@ -490,9 +726,17 @@ fn surface_style_serializes_supported_native_inputs() {
     assert_eq!(parse("flex-grow", "2"), Some(Value::Number(2.0)));
     assert_eq!(parse("flex-grow", "2px"), None);
     assert_eq!(parse("display", "grid"), Some(Value::Enum(2)));
+    assert_eq!(parse("line-height", "1.5"), None);
+    assert_eq!(parse("flex-direction", "column"), Some(Value::Enum(1)));
+    assert_eq!(parse("align-self", "flex-end"), Some(Value::Enum(3)));
+    assert_eq!(parse("overflow-y", "clip"), Some(Value::Enum(1)));
+    assert_eq!(parse("border-left-width", "1dpx"), Some(Value::DevicePixels(1.0)));
     assert_eq!(parse("flex-wrap", "wrap"), Some(Value::Enum(1)));
     assert_eq!(parse("justify-content", "space-between"), Some(Value::Enum(6)));
     assert_eq!(parse("align-items", "space-between"), None);
+    assert_eq!(parse("align-self", "stretch"), Some(Value::Enum(6)));
+    assert_eq!(parse("align-items", "baseline"), Some(Value::Enum(5)));
+    assert_eq!(parse("justify-content", "space-around"), Some(Value::Enum(8)));
     assert_eq!(
         translation("translate3d(12px, -4px, 0)").unwrap().offset(|| None),
         Some([12.0, -4.0])
@@ -540,6 +784,137 @@ fn surface_style_reads_pictures_with_one_flat_tint() {
     assert_eq!(parse("background", "#000"), Some(Value::Color([0.0, 0.0, 0.0, 1.0])));
 }
 
+#[test]
+fn surface_style_reads_box_shadow_layers() {
+    let read = |text| match parse("box-shadow", text) {
+        Some(Value::Shadows(shadows)) => Some(shadows.to_vec()),
+        _ => None,
+    };
+    let shadow = |color, offset, blur, spread, inset| Shadow {
+        color,
+        offset,
+        blur,
+        spread,
+        inset,
+    };
+    assert_eq!(
+        read("inset 0 0 10px 2px #808080"),
+        Some(vec![shadow(
+            crate::api::styles::parse_css_color("#808080").map(|color| color.0),
+            [0.0, 0.0],
+            10.0,
+            2.0,
+            true
+        )])
+    );
+    assert_eq!(
+        read("0 4px 6px -1px rgba(0, 0, 0, 0.5), #fff 1px -2px inset, 2px 3px"),
+        Some(vec![
+            shadow(Some([0.0, 0.0, 0.0, 0.5]), [0.0, 4.0], 6.0, -1.0, false),
+            shadow(Some([0.0, 0.0, 1.0, 1.0]), [1.0, -2.0], 0.0, 0.0, true),
+            shadow(None, [2.0, 3.0], 0.0, 0.0, false),
+        ])
+    );
+    assert_eq!(read("none"), Some(Vec::new()));
+    assert_eq!(read("1px 2px -3px #f00"), None);
+    assert_eq!(read("1px #f00 2px #00f"), None);
+    assert_eq!(read("1px"), None);
+    assert_eq!(read("1em 2px"), None);
+    assert_eq!(read("1px 2px 3px 4px 5px"), None);
+    assert_eq!(read("inset inset 1px 2px"), None);
+    assert_eq!(read("1px 2px nocolour"), None);
+    assert_eq!(size_of::<NativeShadow>(), 0x24);
+}
+
+#[test]
+fn surface_style_replaces_the_native_box_shadow_vector() {
+    use std::alloc::{Layout, alloc, dealloc};
+    unsafe extern "C-unwind" fn allocate(size: usize, align: usize) -> *mut u8 {
+        // SAFETY: the writer never asks for an empty buffer.
+        unsafe { alloc(Layout::from_size_align(size, align).unwrap()) }
+    }
+    unsafe extern "C-unwind" fn release(vector: *mut u8, align: usize, size: usize) {
+        // SAFETY: vector is the test Style's capacity and pointer pair.
+        unsafe {
+            let [capacity, buffer] = vector.cast::<[usize; 2]>().read_unaligned();
+            if capacity != 0 {
+                dealloc(
+                    buffer as *mut u8,
+                    Layout::from_size_align(capacity * size, align).unwrap(),
+                );
+            }
+        }
+    }
+    let mut fields = super::surface_style_layout::ComputedFields {
+        foreground: Some(0x40),
+        background: 0,
+        border_color: 0,
+        opacity: 0,
+        font_size: None,
+        font_weight: None,
+        display: None,
+        position: None,
+        sizes: [None; 7],
+        inset: [None; 4],
+        margin: [None; 4],
+        flex_direction: None,
+        align_self: None,
+        padding: [None; 4],
+        gap: [None; 2],
+        borders: [None; 4],
+        radii: [None; 4],
+        flex_factors: [None; 2],
+        flex_wrap: None,
+        overflow: [None; 2],
+        alignment: [None; 2],
+        box_shadow: None,
+    };
+    let mut style = [0u8; 0x60];
+    style[0x40..0x44].copy_from_slice(&1u32.to_le_bytes());
+    for (index, value) in [0.5f32, 0.25, 0.75, 1.0].into_iter().enumerate() {
+        style[0x44 + index * 4..0x48 + index * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    style[0x18..0x20].copy_from_slice(&4usize.to_le_bytes());
+    let read = |style: &[u8; 0x60]| -> [usize; 3] {
+        unsafe { style.as_ptr().add(0x10).cast::<[usize; 3]>().read_unaligned() }
+    };
+    let out = style.as_mut_ptr();
+    let Some(Value::Shadows(two)) = parse("box-shadow", "1px 2px 3px #000, inset 4px 5px") else {
+        panic!("two shadows");
+    };
+    // SAFETY: no locator ran, so the missing field leaves the Style untouched.
+    unsafe { apply(out, &fields, "box-shadow", Value::Shadows(two.clone())) };
+    assert_eq!(read(&style), [0, 4, 0]);
+    fields.box_shadow = Some(super::surface_style_layout::Shadows {
+        offset: 0x10,
+        allocate: allocate as *const () as usize,
+        release: release as *const () as usize,
+    });
+    for _ in 0..2 {
+        // SAFETY: the test Style owns its vector and uses the test allocator.
+        unsafe { apply(out, &fields, "box-shadow", Value::Shadows(two.clone())) };
+    }
+    let [capacity, buffer, length] = read(&style);
+    assert_eq!((capacity, length), (2, 2));
+    // SAFETY: the writer filled both elements of this buffer.
+    let written = unsafe { std::slice::from_raw_parts(buffer as *const NativeShadow, 2) };
+    assert_eq!(written[0].color, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        (written[0].offset, written[0].blur, written[0].spread, written[0].inset),
+        ([1.0, 2.0], 3.0, 0.0, false)
+    );
+    assert_eq!(written[1].color, [0.5, 0.25, 0.75, 1.0]);
+    assert_eq!(
+        (written[1].offset, written[1].blur, written[1].inset),
+        ([4.0, 5.0], 0.0, true)
+    );
+    let Some(Value::Shadows(none)) = parse("box-shadow", "none") else {
+        panic!("no shadows");
+    };
+    unsafe { apply(out, &fields, "box-shadow", Value::Shadows(none)) };
+    assert_eq!(read(&style), [0, 4, 0]);
+}
+
 #[derive(Default)]
 pub(crate) struct SurfaceStyle {
     pub(super) properties: Vec<(String, PropertyValue)>,
@@ -564,7 +939,22 @@ impl PropertyValue {
 
     pub(super) fn resolve(property: &str, value: &str) -> Option<Self> {
         match property {
-            "flex" | "gap" | "overflow" | "inset" | "padding" | "padding-block" | "padding-inline" | "border-width"
+            "border"
+            | "margin"
+            | "margin-inline"
+            | "margin-block"
+            | "inset-inline"
+            | "inset-block"
+            | "border-block-width"
+            | "border-inline-width"
+            | "flex"
+            | "gap"
+            | "overflow"
+            | "inset"
+            | "padding"
+            | "padding-block"
+            | "padding-inline"
+            | "border-width"
             | "border-radius" => shorthand(property, value).map(Self::Longhands),
             _ => parse(property, value).map(Self::Native),
         }

@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { pickJson, saveJson } from "@api/Files";
 import { RestAPI } from "@api/RestAPI";
@@ -6,7 +6,7 @@ import { definePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
+import { confirmAction, openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -44,7 +44,6 @@ interface GifCollection {
 }
 
 let collections: GifCollection[] = [];
-const menuCleanups: (() => void)[] = [];
 let started = false;
 
 function getUrlExtension(url: string): string {
@@ -216,14 +215,14 @@ async function refreshExpiredUrls(): Promise<number> {
     return updated;
 }
 
-async function extractGifFromEvent(event: Equicord.UiClickEvent): Promise<GifEntry | null> {
+async function extractGifFromEvent(event: Equicord.UiClickEvent, attachmentId?: string): Promise<GifEntry | null> {
     const msg = event.channelId && event.messageId
         ? (MessageStore.getMessage(event.channelId, event.messageId) ?? await RestAPI.get<Record<string, any>[]>({
             url: `/channels/${event.channelId}/messages`,
             query: { around: event.messageId, limit: 1 },
         }).then(res => res.body?.find(m => m.id === event.messageId)).catch(() => undefined))
         : undefined;
-    if (Array.isArray(msg?.embeds)) {
+    if (!attachmentId && Array.isArray(msg?.embeds)) {
         for (const e of msg.embeds) {
             if (e?.image?.url || e?.image?.proxy_url) {
                 const url = e.image.url || e.image.proxy_url;
@@ -266,6 +265,7 @@ async function extractGifFromEvent(event: Equicord.UiClickEvent): Promise<GifEnt
     }
     if (Array.isArray(msg?.attachments)) {
         for (const a of msg.attachments) {
+            if (attachmentId && String(a?.id) !== attachmentId) continue;
             const ct = String(a?.content_type || "");
             const url = a?.url || a?.proxy_url;
             if (ct.startsWith("audio/") || (typeof url === "string" && isAudioUrl(url))) continue;
@@ -284,7 +284,7 @@ async function extractGifFromEvent(event: Equicord.UiClickEvent): Promise<GifEnt
             }
         }
     }
-    if (event.value && /^https?:\/\/\S+$/i.test(event.value) && !isAudioUrl(event.value)) {
+    if (!attachmentId && event.value && /^https?:\/\/\S+$/i.test(event.value) && !isAudioUrl(event.value)) {
         return {
             id: makeId(settings.store.itemPrefix || "gc-item:"),
             src: event.value,
@@ -323,7 +323,6 @@ function doImportCollections(): void {
             }
             collections = normalizeCollections(list);
             saveCollections();
-            syncContextMenus();
             showToast?.("Collections imported successfully.", "success");
         } catch (err) {
             showToast?.(`Failed to import collections: ${String(err)}`, "danger");
@@ -331,119 +330,90 @@ function doImportCollections(): void {
     });
 }
 
-function syncContextMenus(): void {
-    while (menuCleanups.length) menuCleanups.pop()?.();
-    if (!started) return;
-
-    const addDefaultHandler = async (event: Equicord.UiClickEvent) => {
-        const gif = await extractGifFromEvent(event);
-        if (!gif) {
-            showToast?.("GifCollections: no GIF or image found on this message", "info");
-            return;
-        }
-        const sorted = sortedCollections();
-        let createdNew = false;
-        const target = sorted[0] ?? (() => {
-            createdNew = true;
-            const created: GifCollection = {
-                type: "Category",
-                name: withPrefix("Favorites"),
-                src: gif.src,
-                format: getFormat(gif.src),
-                gifs: [],
-                createdAt: Date.now(),
-                lastUpdated: Date.now(),
-            };
-            collections.push(created);
-            return created;
-        })();
-        addGifToTargetCollection(target, gif);
-        if (createdNew) syncContextMenus();
-    };
-
-    const copyLinkHandler = async (event: Equicord.UiClickEvent) => {
-        const gif = await extractGifFromEvent(event);
-        if (!gif) {
-            showToast?.("GifCollections: no image link on this message", "info");
-            return;
-        }
-        copyToClipboard?.(gif.url);
-        showToast?.("Image link copied to clipboard", "success");
-    };
-
-    if (settings.store.showCopyImageLink) {
-        menuCleanups.push(
-            addContextMenuItem("message", {
-                icon: "icons/Link.svg",
-                id: "copy-image-link",
-                label: "Copy Image Link",
-                onClick(event) {
-                    void copyLinkHandler(event);
-                },
-            }),
-            addContextMenuItem("gif-picker", {
-                icon: "icons/Link.svg",
-                id: "copy-image-link",
-                label: "Copy Image Link",
-                onClick(event) {
-                    void copyLinkHandler(event);
-                },
-            }),
-        );
-    }
-
-    menuCleanups.push(
-        addContextMenuItem("message", {
-            icon: "icons/FolderPlus.svg",
-            id: "add-to-collection",
-            label: "Add To Collection",
-            onClick(event) {
-                void addDefaultHandler(event);
-            },
-        }),
-        addContextMenuItem("gif-picker", {
-            icon: "icons/FolderPlus.svg",
-            id: "add-to-collection",
-            label: "Add To Collection",
-            onClick(event) {
-                void addDefaultHandler(event);
-            },
-        }),
-    );
-
-    for (const col of sortedCollections().slice(0, 12)) {
-        const displayName = stripPrefix(col.name);
-        const colName = col.name;
-        const addSpecificHandler = async (event: Equicord.UiClickEvent) => {
-            const gif = await extractGifFromEvent(event);
-            if (!gif) {
-                showToast?.("GifCollections: no GIF or image found", "info");
+function openCreateCollectionModal(gif: GifEntry): void {
+    let name = "";
+    const modal = openModal({
+        title: "Create Collection",
+        size: "sm",
+        body: {
+            type: "stack",
+            gap: 8,
+            children: [
+                { type: "text", text: "Collection Name", weight: 600 },
+                { type: "input", id: "gc-create-name", value: "", action: "name" },
+            ],
+        },
+        footer: [{ id: "gc-create", label: "Create", variant: "primary", action: "create" }],
+        onAction(action, value) {
+            if (action === "name") {
+                name = value ?? "";
                 return;
             }
-            const target = collections.find(c => c.name === colName);
-            if (!target) return;
-            addGifToTargetCollection(target, gif);
-        };
-        menuCleanups.push(
-            addContextMenuItem("message", {
-                icon: "icons/Folder.svg",
-                id: `add-to-col-${displayName}`,
-                label: `Add to ${displayName}`,
-                onClick(event) {
-                    void addSpecificHandler(event);
-                },
-            }),
-            addContextMenuItem("gif-picker", {
-                icon: "icons/Folder.svg",
-                id: `add-to-col-${displayName}`,
-                label: `Add to ${displayName}`,
-                onClick(event) {
-                    void addSpecificHandler(event);
-                },
-            }),
-        );
-    }
+            if (action !== "create" || !name.length) return;
+            const fullName = withPrefix(name);
+            if (collections.some(c => c.name === fullName)) {
+                showToast?.("That collection already exists", "danger");
+                return;
+            }
+            collections.push({
+                type: "Category",
+                name: fullName,
+                src: gif.src,
+                format: getFormat(gif.src),
+                gifs: [gif],
+                createdAt: Date.now(),
+                lastUpdated: Date.now(),
+            });
+            saveCollections();
+            modal.close();
+        },
+    });
 }
+
+const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId }) => {
+    const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+    if (msg && !msg.attachments?.length && !msg.embeds?.length) return;
+    const rows: Equicord.ContextMenuChildItem[] = [];
+    if (settings.store.showCopyImageLink) {
+        rows.push({
+            id: "copy-image-link",
+            label: "Copy Image Link",
+            async onClick(event) {
+                const gif = await extractGifFromEvent(event, attachmentId);
+                if (!gif) return;
+                copyToClipboard?.(gif.url);
+                showToast?.("Image link copied to clipboard", "success");
+            },
+        });
+    }
+    rows.push({
+        id: "add-to-collection",
+        label: "Add To Collection",
+        children: [
+            ...sortedCollections().map(col => ({
+                id: col.name,
+                label: stripPrefix(col.name),
+                async onClick(event: Equicord.UiClickEvent) {
+                    const gif = await extractGifFromEvent(event, attachmentId);
+                    const target = collections.find(c => c.name === col.name);
+                    if (gif && target) addGifToTargetCollection(target, gif);
+                },
+            })),
+            ...(collections.length ? [{ type: "separator" as const }] : []),
+            {
+                id: "create-collection",
+                label: "Create Collection",
+                async onClick(event: Equicord.UiClickEvent) {
+                    const gif = await extractGifFromEvent(event, attachmentId);
+                    if (gif) openCreateCollectionModal(gif);
+                },
+            },
+        ],
+    });
+    const group = findGroupChildrenByChildId(["open-native-link", "copy-link"], children);
+    if (group) group.push(...rows);
+    else children.push(rows);
+};
 
 const settings = definePluginSettings({
     itemPrefix: {
@@ -473,9 +443,6 @@ const settings = definePluginSettings({
         description: "Show copy image link option in context menus.",
         type: OptionType.BOOLEAN,
         default: false,
-        onChange() {
-            syncContextMenus();
-        },
     },
     preventDuplicates: {
         description: "Prevent adding the same GIF to a collection multiple times.",
@@ -620,7 +587,6 @@ const settings = definePluginSettings({
                 onConfirm() {
                     collections = [];
                     saveCollections();
-                    syncContextMenus();
                     showToast?.("GifCollections: reset all collections", "success");
                 },
             });
@@ -635,17 +601,20 @@ definePlugin({
     authors: [Devs.creations],
     settings,
 
+    contextMenus: {
+        "message": addCollectionPatch,
+        "gif-picker": addCollectionPatch,
+    },
+
     async start() {
         started = true;
         const saved = await DataStore.get<unknown>(DATA_COLLECTION_NAME);
         if (!started) return;
         collections = normalizeCollections(saved);
-        syncContextMenus();
         void refreshExpiredUrls();
     },
 
     stop() {
         started = false;
-        while (menuCleanups.length) menuCleanups.pop()?.();
     },
 });

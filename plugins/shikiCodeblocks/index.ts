@@ -209,7 +209,9 @@ const settings = definePluginSettings({
             void loadAndApplyTheme({ customTheme: value.trim() });
         },
         isValid(value: string) {
-            return isValidThemeUrl(value.trim()) || "Must be an https:// URL of a json file";
+            if (!value) return true;
+            if (!URL.canParse(value)) return "Must be a valid URL";
+            return isValidThemeUrl(value.trim()) || "Must be a json file";
         },
         placeholder: themes.MaterialCandy,
     },

@@ -13,11 +13,14 @@ use crate::api::settings_model;
 use crate::home;
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 
+pub(crate) use super::theme_options as options;
+
 const MAX_CSS_BYTES: usize = 2 << 20;
 const MAX_SYNCED_URLS: usize = 64;
 pub const ENABLED_THEMES_KEY: &str = "enabledThemes";
 pub const ENABLED_THEME_LINKS_KEY: &str = "enabledThemeLinks";
 pub const THEME_LINKS_KEY: &str = "themeLinks";
+pub const OVERLAY_KEY: &str = "themeOverlay";
 const ACTIVATION_MODES_KEY: &str = "themeActivationModes";
 
 #[derive(Clone, Debug)]
@@ -104,13 +107,18 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn on_style_setting_change(key: &str) {
     if matches!(
         key,
-        "useQuickCss" | ENABLED_THEMES_KEY | ENABLED_THEME_LINKS_KEY | THEME_LINKS_KEY | ACTIVATION_MODES_KEY
+        "useQuickCss"
+            | ENABLED_THEMES_KEY
+            | ENABLED_THEME_LINKS_KEY
+            | THEME_LINKS_KEY
+            | ACTIVATION_MODES_KEY
+            | OVERLAY_KEY
     ) {
         themes_changed();
     }
 }
 
-fn themes_changed() {
+pub(super) fn themes_changed() {
     bump_theme_revision();
     crate::patches::font_loader::theme_changed();
     crate::bridge::dispatch_event("equicord:themes-change", Value::Null);
@@ -387,7 +395,7 @@ fn push_sheet(out: &mut String, css: &str, seen: &mut BTreeSet<String>) {
     out.push('\n');
 }
 
-fn link_url(link: &str) -> &str {
+pub(super) fn link_url(link: &str) -> &str {
     link.strip_prefix("@light ")
         .or_else(|| link.strip_prefix("@dark "))
         .unwrap_or(link)
@@ -646,14 +654,14 @@ pub fn active_css(is_light: bool) -> String {
             && seen.insert(link_url(&link).to_owned())
             && let Some(css) = cached_online_theme(&link)
         {
-            push_sheet(&mut combined, &css, &mut seen);
+            push_sheet(&mut combined, &options::apply(&link, css), &mut seen);
         }
     }
     for file in string_list(ENABLED_THEMES_KEY) {
         if applies(&file)
             && let Ok(css) = read_theme(&file)
         {
-            push_sheet(&mut combined, &css, &mut seen);
+            push_sheet(&mut combined, &options::apply(&file, css), &mut seen);
         }
     }
     if settings_model::get("useQuickCss") {
@@ -945,7 +953,13 @@ fn parse_css_alpha(raw: &str) -> Option<f32> {
 
 /// Parse `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
 pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
-    let s = strip_important(raw);
+    parse_color(strip_important(raw), 0)
+}
+
+fn parse_color(s: &str, depth: u8) -> Option<([f32; 4], [f32; 3])> {
+    if depth > 8 {
+        return None;
+    }
     if let Some(hex) = s.strip_prefix('#') {
         if !hex.is_ascii() {
             return None;
@@ -980,6 +994,124 @@ pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
         return Some((rgb_to_hsla(r, g, b, a), [r, g, b]));
     }
     let lower = s.to_ascii_lowercase();
+    if lower == "transparent" {
+        return Some(([0.0; 4], [0.0; 3]));
+    }
+    if let Ok((r, g, b)) = cssparser::color::parse_named_color(&lower) {
+        let [r, g, b] = [r, g, b].map(|c| f32::from(c) / 255.0);
+        return Some((rgb_to_hsla(r, g, b, 1.0), [r, g, b]));
+    }
+    if let Some(inner) = lower.strip_prefix("oklch(").and_then(|s| s.strip_suffix(')')) {
+        let (channels, alpha) = match inner.split_once('/') {
+            Some((v, a)) => (v, parse_css_alpha(a.trim())?),
+            None => (inner, 1.0),
+        };
+        let mut words = channels.split_whitespace();
+        let channel = |s: &str, scale: f32| -> Option<f32> {
+            let v = if let Some(p) = s.strip_suffix('%') {
+                p.parse::<f32>().ok()? * scale / 100.0
+            } else {
+                s.parse().ok()?
+            };
+            v.is_finite().then_some(v)
+        };
+        let l = channel(words.next()?, 1.0)?.clamp(0., 1.);
+        let c = channel(words.next()?, 0.4)?.max(0.);
+        let h = words.next()?;
+        let angle = if let Some(t) = h.strip_suffix("turn") {
+            t.parse::<f32>().ok()? * std::f32::consts::TAU
+        } else if let Some(t) = h.strip_suffix("rad") {
+            t.parse().ok()?
+        } else {
+            h.strip_suffix("deg").unwrap_or(h).parse::<f32>().ok()?.to_radians()
+        };
+        if words.next().is_some() || !angle.is_finite() {
+            return None;
+        }
+        let (a, b) = (c * angle.cos(), c * angle.sin());
+        let x = (l + 0.39633778 * a + 0.21580376 * b).powi(3);
+        let y = (l - 0.105561346 * a - 0.06385417 * b).powi(3);
+        let z = (l - 0.08948418 * a - 1.2914855 * b).powi(3);
+        let rgb = [
+            4.0767417 * x - 3.3077116 * y + 0.23096994 * z,
+            -1.268438 * x + 2.6097574 * y - 0.34131938 * z,
+            -0.0041960863 * x - 0.7034186 * y + 1.7076147 * z,
+        ];
+        if !rgb.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [r, g, b] = rgb.map(|v| {
+            if v < 0.0031308 {
+                12.92 * v.max(0.)
+            } else {
+                1.055 * v.min(1.).powf(1. / 2.4) - 0.055
+            }
+        });
+        return Some((rgb_to_hsla(r, g, b, alpha), [r, g, b]));
+    }
+    if let Some(inner) = lower.strip_prefix("color-mix(").and_then(|s| s.strip_suffix(')')) {
+        let (mode, colors) = inner.split_once(',')?;
+        let mut level = 0usize;
+        let mut split = None;
+        for (i, ch) in colors.char_indices() {
+            match ch {
+                '(' => level += 1,
+                ')' => level = level.checked_sub(1)?,
+                ',' if level == 0 && split.replace(i).is_some() => return None,
+                _ => {}
+            }
+        }
+        if level != 0 {
+            return None;
+        }
+        let at = split?;
+        let operand = |s: &str| {
+            let s = s.trim();
+            let (color, weight) = if let Some(w) = s.strip_suffix('%') {
+                let (color, p) = w.rsplit_once(char::is_whitespace)?;
+                let p = p.parse::<f32>().ok()? / 100.;
+                if !(0.0..=1.0).contains(&p) {
+                    return None;
+                }
+                (color.trim(), Some(p))
+            } else {
+                (s, None)
+            };
+            Some((parse_color(color, depth + 1)?, weight))
+        };
+        let ((mut a, rgb_a), wa) = operand(&colors[..at])?;
+        let ((mut b, rgb_b), wb) = operand(&colors[at + 1..])?;
+        let left = wa.unwrap_or(1. - wb.unwrap_or(0.5));
+        let right = wb.unwrap_or(1. - left);
+        let sum = left + right;
+        if sum == 0. {
+            return None;
+        }
+        let total = a[3] * left + b[3] * right;
+        let alpha = total / sum.max(1.);
+        let t = if total == 0. { right / sum } else { b[3] * right / total };
+        let mix = |x: f32, y: f32| x + (y - x) * t;
+        match mode.trim() {
+            "in srgb" => {
+                let [r, g, b] = std::array::from_fn(|i| mix(rgb_a[i], rgb_b[i]));
+                return Some((rgb_to_hsla(r, g, b, alpha), [r, g, b]));
+            }
+            "in hsl" => {
+                if a[1] == 0. {
+                    a[0] = b[0];
+                }
+                if b[1] == 0. {
+                    b[0] = a[0];
+                }
+                let delta = b[0] - a[0];
+                let h =
+                    (a[0] + (delta - if delta.abs() > 0.5 { delta.signum() } else { 0. }) * right / sum).rem_euclid(1.);
+                let (s, l) = (mix(a[1], b[1]), mix(a[2], b[2]));
+                return Some(([h, s, l, alpha], hsl_to_rgb(h, s, l)));
+            }
+            _ => return None,
+        }
+    }
     if let Some(inner) = lower
         .strip_prefix("rgba(")
         .or_else(|| lower.strip_prefix("rgb("))
@@ -1064,7 +1196,7 @@ pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
     palette_from_vars(vars)
 }
 
-fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
+pub(crate) fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
     let pick = |keys: &[&str]| -> Option<([f32; 4], [f32; 3])> {
         for &k in keys {
             if let Some(val) = vars.get(k) {
@@ -1251,6 +1383,7 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
 }
 
 pub fn reload_themes() {
+    options::reload_icons();
     themes_changed();
 }
 
@@ -1406,6 +1539,19 @@ mod tests {
 
         set_quick_css("/* test */\n:root { --brand-500: #cba6f7; }").unwrap();
         assert_eq!(get_quick_css(), "/* test */\n:root { --brand-500: #cba6f7; }");
+
+        let custom = "sample.theme.css";
+        write_theme(
+            custom,
+            "/**\n * @param fade number 0.5 0..1 Fade\n */\n#x { opacity:var(--param-fade, 0); content: \"var(--param-fade)\" }",
+        )
+        .unwrap();
+        set_theme_enabled(custom, true);
+        assert!(active_css(false).contains("opacity:0.5"));
+        assert!(options::change(&json!({"file":custom,"key":"fade","value":"2"})).is_none());
+        options::change(&json!({"file":custom,"key":"fade","value":"0.7"})).unwrap();
+        assert!(active_css(false).contains(r#"opacity:0.7; content: "var(--param-fade)""#));
+        delete_theme(custom).unwrap();
 
         let preset_file = "catppuccin-mocha.theme.css";
         set_theme_enabled(preset_file, true);
@@ -1605,5 +1751,22 @@ mod tests {
         let pal = palette_from_vars(dark_vars);
         assert!(pal.surface_rgb.is_some());
         assert!(pal.border_rgb.is_some());
+    }
+}
+
+#[test]
+fn theme_colors_mix_nested_colors_and_preserve_alpha() {
+    let (_, red) = parse_css_color("oklch(62.7955% 0.257683 29.2339)").unwrap();
+    assert!(red[0] > 0.999 && red[1] < 0.001 && red[2] < 0.001);
+    assert_eq!(parse_css_color("rebeccapurple"), parse_css_color("#663399"));
+    let (hsla, rgb) = parse_css_color("color-mix(in srgb, color-mix(in hsl, red, blue), transparent 25%)").unwrap();
+    assert_eq!(hsla[3], 0.75);
+    assert!(rgb[0] > 0.999 && rgb[1] < 0.001 && rgb[2] > 0.999);
+    for bad in [
+        "color-mix(in hsl, red 0%, blue 0%)",
+        "oklch(1 NaN 0)",
+        "color-mix(in xyz, red, blue)",
+    ] {
+        assert!(parse_css_color(bad).is_none());
     }
 }

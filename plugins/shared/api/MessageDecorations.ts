@@ -7,5 +7,6 @@ export function addMessageDecoration(id: string, render?: Equicord.MessageDecora
 }
 export const updateMessageDecoration = decorations.update.bind(decorations);
 export const removeMessageDecoration = decorations.removeMessageDecoration.bind(decorations);
+export const refreshMessageDecorations = decorations.refresh.bind(decorations);
 export const listMessageDecorations = decorations.list.bind(decorations);
 export const openMessageDecorationMenu = decorations.openMenu.bind(decorations);

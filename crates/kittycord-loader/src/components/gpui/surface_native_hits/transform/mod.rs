@@ -49,6 +49,7 @@ struct Sites {
     records: Records,
     next: usize,
     frame_size: usize,
+    range_end: usize,
     hitboxes: usize,
     masks: Option<MaskStack>,
     accesses: Option<Accesses>,
@@ -65,15 +66,21 @@ impl Sites {
         if records.stride != STRIDE
             || hitboxes + size_of::<usize>() * 2 > frame_size
             || lookup::next_frame(image, records.lookup) != Some(next)
-            || !lookup::verifies_cached_hitboxes(image, records.reuse_prepaint, next + hitboxes)
         {
             return Err("native next frame hit testing unavailable".into());
         }
         let accesses = Accesses::prepaint(image, records.reuse_prepaint, frame_size);
+        let range_end = accesses.map_or(0x50, Accesses::snapshot_size);
+        if range_end < size_of::<usize>()
+            || !lookup::verifies_cached_hitboxes(image, records.reuse_prepaint, next + hitboxes, range_end)
+        {
+            return Err("native hitbox cache range unavailable".into());
+        }
         Ok(Self {
             records,
             next,
             frame_size,
+            range_end,
             hitboxes,
             masks,
             accesses,
@@ -426,7 +433,7 @@ unsafe extern "C-unwind" fn reuse_prepaint(
             unsafe {
                 let range = range as *const u8;
                 let start = range.cast::<usize>().read_unaligned();
-                let end = range.add(lookup::CACHE_RANGE_END).cast::<usize>().read_unaligned();
+                let end = range.add(sites.range_end).cast::<usize>().read_unaligned();
                 let hits = Hitboxes::read((window + sites.next) as *const u8, sites.hitboxes)?;
                 let accesses = sites
                     .accesses

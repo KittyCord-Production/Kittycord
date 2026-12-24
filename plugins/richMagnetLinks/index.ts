@@ -1,70 +1,8 @@
+import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-const MAGNET_RE = /magnet:\?[^\s<>]+/gi;
-
-interface ParsedMagnet {
-    uri: string;
-    name: string;
-    hash: string | null;
-    trackers: number;
-}
-
-function parseMagnet(uri: string): ParsedMagnet {
-    let name = "unknown filename";
-    let hash: string | null = null;
-    let trackers = 0;
-
-    try {
-        const qIdx = uri.indexOf("?");
-        if (qIdx !== -1) {
-            const params = new URLSearchParams(uri.slice(qIdx + 1));
-            const dn = params.get("dn");
-            if (dn) {
-                name = dn.trim() || name;
-            }
-            const xt = params.get("xt") ?? "";
-            const btih = xt.match(/urn:btih:([a-fA-F0-9]{32,40}|[a-zA-Z2-7]{32})/i);
-            const btmh = xt.match(/urn:btmh:([a-fA-F0-9]+)/i);
-            hash = (btih?.[1] ?? btmh?.[1])?.toLowerCase() ?? null;
-            trackers = params.getAll("tr").length;
-        }
-    } catch {
-        // fallback to defaults
-    }
-
-    return { uri, name, hash, trackers };
-}
-
-function extractMagnets(content: unknown): ParsedMagnet[] {
-    if (typeof content !== "string" || !/magnet:\?/i.test(content)) return [];
-    MAGNET_RE.lastIndex = 0;
-    const results: ParsedMagnet[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = MAGNET_RE.exec(content)) !== null) {
-        results.push(parseMagnet(m[0]));
-    }
-    return results;
-}
-
-function decorateMessage(msg: Record<string, any>) {
-    const magnets = extractMagnets(msg?.content);
-    if (!magnets.length) return;
-    const existing = Array.isArray(msg.embeds) ? msg.embeds : [];
-    if (existing.some((e: any) => e?.footer?.text === "Magnet Link")) return;
-
-    const added = magnets.map(parsed => ({
-        type: "rich",
-        title: parsed.name,
-        description: [
-            parsed.hash ? `InfoHash: \`${parsed.hash}\`` : "",
-            parsed.trackers > 0 ? `${parsed.trackers} tracker${parsed.trackers === 1 ? "" : "s"}` : "",
-        ].filter(Boolean).join(" · ") || "Magnet URI",
-        color: 0x5865f2,
-        footer: { text: "Magnet Link" },
-    }));
-    return { ...msg, embeds: [...existing, ...added] };
-}
+const MAGNET_RE = /magnet:\?\S+/g;
 
 definePlugin({
     name: "RichMagnetLinks",
@@ -72,8 +10,39 @@ definePlugin({
     authors: [EquicordDevs.cassie, EquicordDevs.mochienya, EquicordDevs.secp192k1],
     tags: ["Appearance", "Chat"],
 
-    gatewayBefore: {
-        MESSAGE_CREATE: decorateMessage,
-        MESSAGE_UPDATE: decorateMessage,
+    start() {
+        addMessageAccessory("RichMagnetLinks", ({ message }) => {
+            if (typeof message.content !== "string") return null;
+            const links: string[] = message.content.match(MAGNET_RE) ?? [];
+            if (!links.length) return null;
+            return {
+                type: "row" as const,
+                gap: 4,
+                wrap: true,
+                children: links.map(link => {
+                    let filename = "unknown filename";
+                    try {
+                        const dn = new URLSearchParams(link.split("?")[1]).get("dn");
+                        if (dn) filename = decodeURIComponent(dn.replace(/\+/g, " "));
+                    } catch {}
+                    return {
+                        type: "row" as const,
+                        gap: 4,
+                        align: "center" as const,
+                        paddingX: 2,
+                        radius: 3,
+                        background: "#5865f24d",
+                        children: [
+                            { type: "icon" as const, icon: "icons/Link.svg", size: 14 },
+                            { type: "text" as const, text: filename, weight: 500 },
+                        ],
+                    };
+                }),
+            };
+        });
+    },
+
+    stop() {
+        removeMessageAccessory("RichMagnetLinks");
     },
 });

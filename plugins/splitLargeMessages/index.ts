@@ -1,8 +1,9 @@
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore, UserStore } from "@api/Stores";
+import { ChannelStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs, PermissionsBits } from "@utils/constants";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -132,7 +133,9 @@ function scheduleRemainingChunks(channelId: string, chunks: string[], delayMs: n
             })
             .catch(() => {
                 const unsent = chunks.slice(index).join("");
-                if (unsent) {
+                if (unsent && SelectedChannelStore.getChannelId() === channelId) {
+                    insertTextIntoChatInputBox(unsent);
+                } else if (unsent) {
                     copyToClipboard?.(unsent);
                     showToast?.("Unsent message parts copied to clipboard.", "warning");
                 }

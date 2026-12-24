@@ -1,11 +1,10 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSetting } from "@api/Settings";
 import { RelationshipStore, UserStore } from "@api/Stores";
-import { getUserSetting } from "@api/UserSettings";
+import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const CUSTOM_NICKNAMES_KEY = "SMYNCustomNicknames";
@@ -14,7 +13,6 @@ const ROLE_COLOR_PATTERN = /^role((?:\+|-)\d{0,4})?$/iu;
 const SYMBOL_PATTERN = /^[^\w\s]{1,3}$/u;
 let running = false;
 let customNicknames: Record<string, string> = {};
-let removeUserMenu: (() => void) | null = null;
 
 function isValidColor(color: string): boolean {
     const trimmed = color.trim();
@@ -150,6 +148,7 @@ const settings = definePluginSettings({
     alwaysAnimateEffects: {
         type: OptionType.BOOLEAN,
         default: false,
+        displayName: "Always Animate Effects",
         description: "Force display name effects to animate when they would already be visible, even without hover.",
     },
     gradientGlow: {
@@ -255,7 +254,7 @@ function resolveAuthorNameParts(
     isWebhook = false,
 ): RenderedPart[] | null {
     if (!author || typeof author.username !== "string") return null;
-    const streamerMode = Boolean(getUserSetting("streamer_mode", false));
+    const streamerMode = Boolean(getLegacyUserSetting("streamer_mode", false));
     const userId = String(author.id ?? "");
     const isBot = Boolean(author.bot);
     const hasBotDisc = isBot && author.discriminator && !isNaN(Number(author.discriminator)) && Number(author.discriminator) !== 0;
@@ -438,6 +437,10 @@ async function saveCustomNickname(userId: string, nickname: string): Promise<voi
     settings.store.triggerNameRerender = !settings.store.triggerNameRerender;
 }
 
+migratePluginSetting("ShowMeYourName", "ignoreEffects", "ignoreGradients");
+migratePluginSetting("ShowMeYourName", "animateEffects", "animateGradients");
+migratePluginSetting("ShowMeYourName", "alwaysAnimateEffects", "alwaysShowEffects");
+
 definePlugin({
     name: "ShowMeYourName",
     description: "Display any permutation of custom nicknames, friend nicknames, server nicknames, display names, and usernames in chat.",
@@ -447,62 +450,68 @@ definePlugin({
     tags: ["Appearance", "Customisation"],
     settings,
 
+    contextMenus: {
+        "user-context"(children, { userId }) {
+            if (!userId || userId === UserStore.getCurrentUser()?.id) return;
+            const group = findGroupChildrenByChildId("user-profile", children);
+            const item = {
+                id: "smyn-custom-nickname",
+                label: customNicknames[userId] ? "Change SMYN Nickname" : "Add SMYN Nickname",
+                onClick() {
+                    const existing = customNicknames[userId];
+                    const user = UserStore.getUser(userId);
+                    const label = user?.global_name || user?.username || userId;
+                    let draft = existing ?? "";
+                    const buildBody = (): Equicord.UiNode => ({
+                        type: "stack",
+                        gap: 8,
+                        children: [
+                            { type: "text", text: "Set a custom SMYN nickname for this user. Make use of it by specifying {custom} in the SMYN template settings.", color: "muted" },
+                            { type: "text", text: "SMYN Nickname", weight: 600 },
+                            { type: "input", id: "smyn-nickname", value: draft, placeholder: label, action: "set-nickname" },
+                            { type: "row", children: [{ type: "button", id: "smyn-reset", label: "Reset SMYN Nickname", variant: "secondary", size: "small", action: "reset" }] },
+                        ],
+                    });
+                    const modal = openModal({
+                        title: existing ? "Change SMYN Nickname" : "Add SMYN Nickname",
+                        size: "sm",
+                        body: buildBody(),
+                        footer: [
+                            { id: "smyn-save", label: "Save", variant: "primary", action: "save" },
+                            { id: "smyn-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
+                        ],
+                        onAction(action, value) {
+                            if (action === "set-nickname") {
+                                draft = (value ?? "").slice(0, 32);
+                                modal.update({ body: buildBody() });
+                                return;
+                            }
+                            if (action === "reset") {
+                                draft = "";
+                                void saveCustomNickname(userId, "");
+                                modal.update({ body: buildBody() });
+                                return;
+                            }
+                            if (action === "save") void saveCustomNickname(userId, draft);
+                            modal.close();
+                        },
+                    });
+                },
+            };
+            if (group) group.push(item);
+            else children.push([item]);
+        },
+    },
+
     async start() {
         running = true;
         const saved = await DataStore.get<Record<string, string>>(CUSTOM_NICKNAMES_KEY);
         if (!running) return;
         customNicknames = saved && typeof saved === "object" ? { ...saved } : {};
-        removeUserMenu = addContextMenuItem("user-context", {
-            id: "smyn-custom-nickname",
-            icon: "icons/Pencil.svg",
-            label: "Add / Change SMYN Nickname",
-            render: ({ userId }) => !userId || userId === UserStore.getCurrentUser()?.id
-                ? null
-                : { label: customNicknames[userId] ? "Change SMYN Nickname" : "Add SMYN Nickname" },
-            onClick(event) {
-                const userId = event.userId;
-                const meId = UserStore.getCurrentUser()?.id;
-                if (!userId || userId === meId) {
-                    showToast?.("ShowMeYourName: select another user first.", "info");
-                    return;
-                }
-                const existing = customNicknames[userId];
-                const user = UserStore.getUser(userId);
-                const label = user?.global_name || user?.username || userId;
-                let draft = existing ?? "";
-                const buildBody = (): Equicord.UiNode => ({
-                    type: "input",
-                    id: "smyn-nickname",
-                    value: draft,
-                    placeholder: label,
-                    action: "set-nickname",
-                });
-                const modal = openModal({
-                    title: existing ? "Change SMYN Nickname" : "Add SMYN Nickname",
-                    size: "sm",
-                    body: buildBody(),
-                    footer: [
-                        { id: "smyn-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
-                        { id: "smyn-save", label: "Save", variant: "primary", action: "save" },
-                    ],
-                    onAction(action, value) {
-                        if (action === "set-nickname") {
-                            draft = (value ?? "").slice(0, 32);
-                            modal.update({ body: buildBody() });
-                            return;
-                        }
-                        if (action === "save") void saveCustomNickname(userId, draft);
-                        modal.close();
-                    },
-                });
-            },
-        });
     },
 
     stop() {
         running = false;
-        removeUserMenu?.();
-        removeUserMenu = null;
         customNicknames = {};
     },
 

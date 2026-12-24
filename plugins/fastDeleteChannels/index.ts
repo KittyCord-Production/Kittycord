@@ -4,7 +4,6 @@ import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, PermissionStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { confirmAction } from "@utils/modal";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const VALID_KEYCODES = new Set([
@@ -45,29 +44,15 @@ const cleanups: (() => void)[] = [];
 
 function handleDeleteContext(event: Equicord.UiClickEvent): void {
     const channelId = event.channelId;
-    if (!channelId) {
-        showToast?.("FastDeleteChannels: no channel in context", "warning");
-        return;
-    }
-    const ch = ChannelStore.getChannel(channelId);
-    if (!ch?.guild_id) {
-        showToast?.("Select a server channel or thread.", "warning");
-        return;
-    }
-    if (!PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, ch)) return;
+    const ch = channelId ? ChannelStore.getChannel(channelId) : undefined;
+    if (!channelId || !ch?.guild_id || !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, ch)) return;
     const label = ch.name ? `#${ch.name} (${channelId})` : channelId;
     confirmAction({
         title: "Fast Delete Channel",
         body: `Permanently delete channel ${label}? This cannot be undone.`,
         confirmText: "Delete Channel",
         onConfirm() {
-            void RestAPI.del(`/channels/${channelId}`)
-                .then(() => {
-                    showToast?.(`FastDeleteChannels: deleted ${label}`, "success");
-                })
-                .catch(() => {
-                    showToast?.(`FastDeleteChannels: failed to delete ${label}`, "danger");
-                });
+            void RestAPI.del(`/channels/${channelId}`);
         },
     });
 }

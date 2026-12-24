@@ -11,6 +11,7 @@ pub mod registry;
 pub mod title_bar;
 
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use crate::plugin_api::collapsible_menu;
 use crate::plugin_api::extensions::ExtensionEntry;
 use crate::plugin_api::header_bar::registry::{HeaderBarButton, Placement};
 use crate::utils::arguments;
-use crate::utils::flow;
+use crate::utils::flow::{self, Value};
 use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{self, Op, Operand, Reg};
 
@@ -104,6 +105,42 @@ struct Toolbar {
     into_any: usize,
 }
 
+// A Clickable's on_click stores the vtable of the handler's `Rc<dyn Fn>` 8 bytes into its field and copies the
+// Clickable out, with its size in the third argument.
+fn on_click_field(image: &Image, target: usize) -> Option<(usize, usize)> {
+    let (start, end) = image.function_bounds(target).filter(|&(start, _)| start == target)?;
+    let code = ops::code(image, start, end);
+    let mut fields = Vec::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Op::Store { src, mem, size: 8, .. } = insn.op
+            && mem.base.is_some_and(|base| base != Reg::SP)
+            && mem.offset >= 8
+            && let Value::Address(vtable) = state.operand(src)
+            && image.read_uint(vtable + 8, 8).is_some_and(|size| size < 0x100)
+            && image
+                .read_uint(vtable + 16, 8)
+                .is_some_and(|align| align.is_power_of_two() && align <= 16)
+        {
+            fields.push(mem.offset as usize - 8);
+        }
+        ControlFlow::Continue(())
+    });
+    fields.sort_unstable();
+    fields.dedup();
+    let [click] = fields[..] else {
+        return None;
+    };
+    let third = flow::argument_registers(arguments::abi(image).ok()?)[2];
+    let size = code
+        .iter()
+        .filter_map(|insn| match insn.op {
+            Op::Immediate { dst, value } if dst == third && value as usize > click => Some(value as usize),
+            _ => None,
+        })
+        .max()?;
+    Some((click, size))
+}
+
 // The notification bell is drawn by discord-desktop-kit's toolbar button, which every header bar button shares.
 // Its builder is the first call after the "tb-bell" id, the Clickable's `into_any` a later call that names the
 // Clickable type, and the call between them that stores a vtable sets the click handler, empties the other one and
@@ -124,38 +161,9 @@ fn locate_toolbar(image: &Image) -> Result<Toolbar, String> {
             let (&button, rest) = calls.split_first()?;
             let at = rest.iter().position(|target| into_any.contains(target))?;
             let (click, other_click, size) = rest[..at].iter().rev().find_map(|&target| {
-                let (start, end) = image.function_bounds(target).filter(|&(start, _)| start == target)?;
+                let (click, size) = on_click_field(image, target)?;
+                let (start, end) = image.function_bounds(target)?;
                 let code = ops::code(image, start, end);
-                let mut fields: Vec<usize> = flow::addresses(image, start, end)
-                    .into_iter()
-                    .filter(|&(_, vtable)| {
-                        image
-                            .read_uint(vtable + 8, 8)
-                            .is_some_and(|size| size > 0 && size < 0x100)
-                    })
-                    .filter_map(|(at, _)| {
-                        let index = code.iter().position(|insn| insn.at == at)?;
-                        let (Op::Address { dst, .. } | Op::Add { dst, .. }) = code[index].op else {
-                            return None;
-                        };
-                        code[index + 1..].iter().find_map(|insn| match insn.op {
-                            Op::Store {
-                                src: Operand::Reg(src),
-                                mem,
-                                size: 8,
-                                ..
-                            } if src == dst && mem.base.is_some_and(|base| base != Reg::SP) && mem.offset >= 8 => {
-                                Some(mem.offset as usize - 8)
-                            }
-                            _ => None,
-                        })
-                    })
-                    .collect();
-                fields.sort_unstable();
-                fields.dedup();
-                let [click] = fields[..] else {
-                    return None;
-                };
                 let mut cleared: Vec<usize> = code
                     .iter()
                     .filter_map(|insn| match insn.op {
@@ -174,14 +182,6 @@ fn locate_toolbar(image: &Image) -> Result<Toolbar, String> {
                 let [other_click] = cleared[..] else {
                     return None;
                 };
-                let third = flow::argument_registers(arguments::abi(image).ok()?)[2];
-                let size = code
-                    .iter()
-                    .filter_map(|insn| match insn.op {
-                        Op::Immediate { dst, value } if dst == third && value as usize > click => Some(value as usize),
-                        _ => None,
-                    })
-                    .max()?;
                 Some((click, other_click, size))
             })?;
             Some(Toolbar {
@@ -249,6 +249,14 @@ fn on_header_button_click(arg: &'static str) {
 
 fn on_header_button_right_click(arg: &'static str, _app: *mut core::ffi::c_void) {
     dispatch("equicord:extension-context", arg);
+}
+
+fn fallback(entry: &ExtensionEntry, reason: &str) {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let key = format!("{}/{}: {reason}", entry.owner, entry.id);
+    if LOGGED.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+        crate::log(&format!("header_bar: {key}, drawn without Phoenix's button"));
+    }
 }
 
 fn short_label(entry: &crate::plugin_api::extensions::ExtensionEntry, max_chars: usize) -> String {
@@ -337,6 +345,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
                 (20.0, 16.0, 0.0)
             };
             if disabled {
+                fallback(&entry, "it is disabled");
                 let [h, s, l, a] = color;
                 let area = g.style(g.flex(g.div()), |style| {
                     style.px::<2>(style.layout.size, box_size);
@@ -352,61 +361,122 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
                 } else {
                     short_label(&entry, 32)
                 };
-                let app = APP.load(Ordering::Relaxed);
-                let native = TOOLBAR
-                    .get()
-                    .zip(Gpui::icon_id(icon_path))
-                    .filter(|_| channel_toolbar && !picker && !tooltip.is_empty() && app != 0);
-                let button = if let Some((toolbar, icon)) = native {
+                let icon = Gpui::icon_id(icon_path);
+                let native = if picker {
+                    Err("it is the collapsible menu picker")
+                } else if tooltip.is_empty() {
+                    Err("its tooltip is empty")
+                } else if icon.is_none() {
+                    Err("its icon is not in Phoenix's icon set")
+                } else if channel_toolbar {
                     let selected = entry.meta["selected"]
                         .as_bool()
                         .or_else(|| entry.meta["active"].as_bool())
-                        .map_or(2u8, u8::from);
+                        .map_or(2, u32::from);
+                    let app = APP.load(Ordering::Relaxed);
+                    match TOOLBAR.get() {
+                        None => Err("the toolbar button builder was not found"),
+                        Some(_) if app == 0 => Err("the toolbar renderer gave no App"),
+                        Some(toolbar) => Ok((
+                            toolbar.button,
+                            toolbar.click,
+                            toolbar.other_click,
+                            toolbar.into_any,
+                            [selected, 0],
+                            app,
+                        )),
+                    }
+                } else {
+                    let closure = title_bar::CLOSURE.load(Ordering::Relaxed);
+                    match title_bar::BUTTON.get() {
+                        None => Err("the title bar button builder was not found"),
+                        Some(_) if closure == 0 => Err("the title bar gave no closure"),
+                        Some(button) => {
+                            // SAFETY: the help builder's closure holds references to its icon color option and to
+                            // the App at these offsets, and the title bar keeps both alive while it builds.
+                            let (own, app) = unsafe {
+                                (
+                                    ((closure + button.color) as *const *const [u32; 2]).read().read(),
+                                    ((closure + button.app) as *const *const usize).read().read(),
+                                )
+                            };
+                            let tinted = entry.meta["color"].as_str().is_some_and(|color| color != "default")
+                                || entry.meta["active"] == true;
+                            let [h, s, l, a] = color;
+                            let tint = [
+                                1,
+                                crate::components::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0) as u8),
+                            ];
+                            Ok((
+                                button.build,
+                                button.click,
+                                button.click,
+                                button.into_any,
+                                if tinted { tint } else { own },
+                                app,
+                            ))
+                        }
+                    }
+                };
+                if let Err(reason) = native {
+                    fallback(&entry, reason);
+                }
+                let button = if let (Ok((build, click, other_click, into_any, [first, second], app)), Some(icon)) =
+                    (native, icon)
+                {
                     let mut label = SharedString::owned(&tooltip);
                     let mut clickable = Clickable([0; 0x800]);
                     let mut any = [0u64; 4];
                     let out = clickable.0.as_mut_ptr();
-                    // SAFETY: the toolbar button builder takes the id, the IconName, a moved label, whether it is
-                    // selected (2 for a plain button), a flag Phoenix's own buttons leave 0 and the App, and writes
-                    // a Clickable of `toolbar.size` bytes, which `locate_toolbar` checked fits the buffer. The
-                    // click handler fields are Option<Rc<dyn Fn>>, ours has the same call shape as Phoenix's, and
-                    // `into_any` moves the Clickable into the AnyElement.
+                    // SAFETY: both builders take the id, the IconName, a moved label, two small values and the App,
+                    // and write a Clickable that their locators checked fits the buffer. The toolbar's are whether
+                    // it is selected (2 for a plain button) and a flag Phoenix's own buttons leave 0, the title
+                    // bar's are its optional icon color. The click handler fields are Option<Rc<dyn Fn>>, ours has
+                    // the same call shape as Phoenix's, and `into_any` moves the Clickable into the AnyElement.
                     unsafe {
                         #[cfg(not(target_arch = "aarch64"))]
                         {
-                            let build: extern "C" fn(*mut u8, *const u8, usize, u16, *mut SharedString, u8, u8, usize) =
-                                std::mem::transmute(toolbar.button);
-                            build(out, arg.as_ptr(), arg.len(), icon, &mut label, selected, 0, app);
+                            let build: extern "C" fn(
+                                *mut u8,
+                                *const u8,
+                                usize,
+                                u16,
+                                *mut SharedString,
+                                u32,
+                                u32,
+                                usize,
+                            ) = std::mem::transmute(build);
+                            build(out, arg.as_ptr(), arg.len(), icon, &mut label, first, second, app);
                         }
                         #[cfg(target_arch = "aarch64")]
                         crate::utils::arm64::call_sret(
-                            toolbar.button,
+                            build,
                             out,
                             [
                                 arg.as_ptr() as usize,
                                 arg.len(),
                                 usize::from(icon),
                                 &mut label as *mut SharedString as usize,
-                                usize::from(selected),
-                                0,
+                                first as usize,
+                                second as usize,
                                 app,
                                 0,
                             ],
                         );
-                        if out.add(toolbar.click).cast::<usize>().read() == 0
-                            && out.add(toolbar.other_click).cast::<usize>().read() == 0
+                        if out.add(click).cast::<usize>().read() == 0
+                            && out.add(other_click).cast::<usize>().read() == 0
                         {
-                            g.click_handler(out.add(toolbar.click), arg, on_header_button_click);
+                            g.click_handler(out.add(click), arg, on_header_button_click);
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             let into_any: extern "C" fn(*mut u64, *mut u8, *const Location) =
-                                std::mem::transmute(toolbar.into_any);
+                                std::mem::transmute(into_any);
                             into_any(any.as_mut_ptr(), out, &LOCATION);
                         }
                         #[cfg(target_arch = "aarch64")]
                         crate::utils::arm64::call_sret(
-                            toolbar.into_any,
+                            into_any,
                             any.as_mut_ptr().cast(),
                             [out as usize, &LOCATION as *const Location as usize, 0, 0, 0, 0, 0, 0],
                         );
@@ -464,6 +534,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
     Some(row)
 }
 
+/// Draws an entry's `popout` node in a panel under its button, so the button stays in the bar to close it.
 fn attach_popout(g: &Gpui, cell: Div, entry: &ExtensionEntry, height: f32) -> Div {
     let Some(node) = entry.meta.get("popout").filter(|node| node.is_object()) else {
         return cell;
@@ -524,9 +595,9 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_header_bar_entry",
+    ".globl {eq_header_bar_entry}",
     ".p2align 2",
-    "_eq_header_bar_entry:",
+    "{eq_header_bar_entry}:",
     "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
@@ -535,8 +606,7 @@ core::arch::global_asm!(
     "    mov x20, x1",
     "    mov x21, x2",
     "    mov x22, x5",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
@@ -549,6 +619,7 @@ core::arch::global_asm!(
     "    ret",
     tramp = sym HEADER_TRAMP,
     post = sym eq_header_bar_post,
+    eq_header_bar_entry = sym eq_header_bar_entry,
 );
 
 #[cfg(target_arch = "x86_64")]

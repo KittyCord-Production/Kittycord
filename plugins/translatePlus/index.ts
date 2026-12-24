@@ -1,95 +1,18 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addMessageAccessoryButton } from "@api/MessageAccessories";
-import { addMessagePopoverButton } from "@api/MessagePopover";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { GoogleLanguages } from "../translate/languages";
-import { getContextMessage } from "../viewRaw/messageContext";
 
 const EXTRA_LANGUAGES: Record<string, string> = {
     tp: "Toki Pona",
     sh: "Shavian",
 };
 
-const TOKI_OFFLINE_GLOSS: Record<string, string> = {
-    mi: "I/me",
-    sina: "you",
-    ona: "they/it",
-    li: "(verb)",
-    e: "(obj)",
-    la: "(context)",
-    pi: "of",
-    en: "and",
-    anu: "or",
-    ala: "no/not",
-    pona: "good/simple",
-    ike: "bad",
-    suli: "big/important",
-    lili: "small",
-    toki: "speak/language/hello",
-    olin: "love",
-    sona: "know",
-    wile: "want/need",
-    ken: "can/possible",
-    lon: "at/in/exist",
-    tawa: "to/go/for",
-    tan: "from/because",
-    kama: "come/become",
-    pali: "do/make/work",
-    lukin: "see/look",
-    kute: "hear/listen",
-    moku: "eat/food",
-    telo: "water/liquid",
-    jan: "person",
-    soweli: "animal",
-    tomo: "house/room",
-    ma: "land/world",
-    tenpo: "time",
-    suno: "sun/light",
-    mun: "moon/star",
-    mute: "many/very",
-    ale: "all/everything",
-    ali: "all/everything",
-    ni: "this/that",
-    seme: "what/which",
-    ilo: "tool/device",
-    lipu: "document/page",
-    nimi: "word/name",
-    pilin: "feel/heart",
-    musi: "fun/play",
-    lape: "sleep",
-    awen: "stay/keep",
-    pana: "give/send",
-    jo: "have",
-    kepeken: "using",
-    sama: "same/like",
-    ante: "different/change",
-    sin: "new",
-    pini: "end/finish",
-    open: "open/start",
-    taso: "but/only",
-    kin: "also/too",
-    a: "!",
-    o: "(hey/please)",
-    mu: "(animal sound)",
-};
-
 function formatLangName(code: string): string {
     return EXTRA_LANGUAGES[code] ?? (GoogleLanguages as Record<string, string>)[code] ?? code;
-}
-
-function glossTokiPona(text: string): string {
-    return text
-        .trim()
-        .split(/\s+/)
-        .map(raw => {
-            const clean = raw.toLowerCase().replace(/^[^a-z]+|[^a-z]+$/g, "");
-            return TOKI_OFFLINE_GLOSS[clean] ?? raw;
-        })
-        .join(" ");
 }
 
 const settings = definePluginSettings({
@@ -211,28 +134,16 @@ async function translateText(text: string): Promise<{ label: string; output: str
     const isSitelen = settings.store.sitelen && SITELEN_RE.test(text);
     if (isSitelen || (settings.store.toki && isTokiPona(text.toLowerCase()))) {
         const source = isSitelen ? await translateSitelen(text) : text;
-        let english = "";
-        try {
-            const response = await fetch("https://aiapi.serversmp.xyz/toki", {
-                method: "POST",
-                headers: { Accept: "application/json", "Content-Type": "application/json" },
-                body: JSON.stringify({ text: source, src: "tl", target: "en" }),
-            });
-            if (response.ok) {
-                const { translation } = await response.json<{ translation?: string[]; }>();
-                english = translation?.[0] ?? "";
-            }
-        } catch {
-            // Fall back to offline Toki Pona word gloss when API is unreachable
-        }
-        if (!english) {
-            english = glossTokiPona(source);
-        }
+        const response = await fetch("https://aiapi.serversmp.xyz/toki", {
+            method: "POST",
+            headers: { Accept: "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify({ text: source, src: "tl", target: "en" }),
+        });
+        const { translation } = await response.json<{ translation: string[]; }>();
+        const english = translation[0];
         return {
-            label: isSitelen ? "Sitelen Pona" : formatLangName("tp"),
-            output: english && target !== "en"
-                ? (await googleTranslate(target, english).catch(() => ({ src: "en", text: english }))).text
-                : english,
+            label: formatLangName("tp"),
+            output: target === "en" ? english : (await googleTranslate(target, english)).text,
         };
     }
     if (settings.store.shavian && SHAVIAN_RE.test(text)) {
@@ -263,10 +174,20 @@ function attachTranslationAccessory(messageId: string, label: string, output: st
         `translate-plus-${messageId}`,
         {
             icon: "icons/Language.svg",
-            label: `Translated from ${label}`,
-            text: output,
-            tooltip: "Click to dismiss translation",
-            onClick() {
+            node: {
+                type: "row",
+                gap: 4,
+                wrap: true,
+                align: "center",
+                children: [
+                    { type: "icon", icon: "icons/Language.svg", size: 16 },
+                    { type: "text", text: `${output} (translated from ${label} - ` },
+                    { type: "button", id: "translate-plus-dismiss", label: "Dismiss", variant: "secondary", size: "small", action: "dismiss" },
+                    { type: "text", text: ")" },
+                ],
+            },
+            onClick(event) {
+                if (event.action !== "dismiss") return;
                 dispose();
                 accessoryDisposers.delete(messageId);
             },
@@ -276,31 +197,25 @@ function attachTranslationAccessory(messageId: string, label: string, output: st
     accessoryDisposers.set(messageId, dispose);
 }
 
-async function handleTranslateClick(event: Equicord.UiClickEvent): Promise<void> {
-    const msg = await getContextMessage(event);
-    const text = String(msg?.content || "").trim();
-    if (!text) {
-        showToast?.("Translate+: no message text to translate.", "warning");
-        return;
-    }
-    void translateText(text)
+function handleTranslate(messageId: string, content: string): void {
+    void translateText(content)
+        .catch(() => ({ label: formatLangName("en"), output: "Translation failed due to an error." }))
         .then(({ label, output }) => {
-            if (!running) return;
-            if (!output) {
-                showToast?.("Translate+: empty translation response.", "warning");
-                return;
-            }
-            if (event.messageId) {
-                attachTranslationAccessory(event.messageId, label, output);
-            }
-        })
-        .catch(() => {
-            if (!running) return;
-            showToast?.("Translate+: translation request failed.", "danger");
+            if (running) attachTranslationAccessory(messageId, label, output);
         });
 }
 
-const cleanups: (() => void)[] = [];
+const messageCtxPatch: NavContextMenuPatchCallback = (children, { channelId, messageId }) => {
+    const message = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+    if (!message?.content || !messageId) return;
+    const group = findGroupChildrenByChildId("copy-text", children);
+    if (!group) return;
+    group.splice(group.findIndex(c => c?.id === "copy-text") + 1, 0, {
+        id: "ec-trans",
+        label: "Translate",
+        onClick: () => handleTranslate(messageId, String(message.content)),
+    });
+};
 
 migratePluginSettings("TranslatePlus", "Translate+");
 definePlugin({
@@ -310,27 +225,30 @@ definePlugin({
     authors: [Devs.Ven, EquicordDevs.Prince527],
     settings,
 
+    contextMenus: {
+        "message": messageCtxPatch,
+    },
+
+    messagePopoverButton: {
+        icon: "icons/Language.svg",
+        render(message) {
+            if (!message.content) return null;
+            return {
+                label: "Translate",
+                icon: "icons/Language.svg",
+                onClick(event) {
+                    if (event.messageId) handleTranslate(event.messageId, String(message.content));
+                },
+            };
+        },
+    },
+
     start() {
         running = true;
-        cleanups.push(
-            addContextMenuItem("message", {
-                icon: "icons/Language.svg",
-                id: "ec-trans",
-                label: "Translate",
-                after: "Copy Text",
-                render({ channelId, messageId }) {
-                    const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
-                    return !msg || msg.content ? {} : null;
-                },
-                onClick: handleTranslateClick,
-            }),
-            addMessagePopoverButton("translate-plus", { icon: "icons/Language.svg", tooltip: "Translate+", label: "Translate+", onClick: handleTranslateClick }),
-        );
     },
 
     stop() {
         running = false;
-        while (cleanups.length) cleanups.pop()?.();
         for (const dispose of accessoryDisposers.values()) {
             dispose();
         }

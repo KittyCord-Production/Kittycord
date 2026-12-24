@@ -4,6 +4,7 @@ import { definePluginSettings, migratePluginSetting, migratePluginSettings } fro
 import { PresenceStore } from "@api/Stores";
 import { SITE_URL } from "@utils/branding";
 import { Devs } from "@utils/constants";
+import { openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const DISCORD_APP_ID = "1108588077900898414";
@@ -586,6 +587,57 @@ definePlugin({
     authors: [Devs.Rini, Devs.Ven, Devs.angelcube, Devs.RuiNtD, Devs.blahajZip, Devs.archeruwu],
     isVencord: true,
     settings,
+
+    settingsAboutComponent(): Equicord.UiNode | null {
+        if (settings.store.scrobblerBackend === "lastfm")
+            return {
+                type: "card",
+                gap: 20,
+                children: [
+                    {
+                        type: "stack",
+                        children: [
+                            { type: "heading", title: "About Last.fm API keys" },
+                            { type: "text", text: "To get an API key, you need a Last.fm Pro subscription ($5/month). If you have Pro, make an API key and enter it into the settings." },
+                            { type: "text", text: "For people without Pro, Kittycord tries to scrape the data from Last.fm. This may be less reliable than using your own API key." },
+                        ],
+                    },
+                    {
+                        type: "stack",
+                        children: [
+                            { type: "heading", title: "How to get an API key for free" },
+                            { type: "text", text: "You can use the API key of other Last.fm apps, like Web Scrobbler, OpenScrobbler, fmbot, etc." },
+                            { type: "text", text: "Start logging into them, then look at the URL they open. And copy the value after api_key=" },
+                            { type: "text", text: "The API key looks something like this: 03552f830bf9482684402edae8553301 (this one isn't real)" },
+                            { type: "text", text: "These apps get special treatment by Last.fm, so you don't have to worry." },
+                        ],
+                    },
+                    {
+                        type: "stack",
+                        children: [
+                            { type: "heading", title: "How to create an API key" },
+                            { type: "text", text: "Set Application name and Application description to anything and leave the rest blank." },
+                            { type: "row", children: [{ type: "button", id: "mrp-create-key", label: "Create API Key", action: "create-key" }] },
+                        ],
+                    },
+                ],
+            };
+
+        if (hasInvalidCustomInstance())
+            return {
+                type: "card",
+                children: [
+                    { type: "heading", title: "Invalid ListenBrainz compatible instance" },
+                    { type: "text", text: "Provide both the API Base URL and the Instance Base URL for your custom ListenBrainz instance or switch back to ListenBrainz/Last.FM" },
+                ],
+            };
+
+        return null;
+    },
+
+    onAboutAction(action: string) {
+        if (action === "create-key") openExternal?.("https://www.last.fm/api/account/create");
+    },
 
     start() {
         running = true;

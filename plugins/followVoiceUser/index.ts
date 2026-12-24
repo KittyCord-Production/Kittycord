@@ -1,4 +1,3 @@
-import { addContextMenuItem } from "@api/ContextMenu";
 import { sendGatewayPayload } from "@api/Gateway";
 import { definePluginSettings } from "@api/Settings";
 import { RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
@@ -11,7 +10,6 @@ interface FollowedUser {
 }
 
 let followed: FollowedUser | null = null;
-let removeMenu: (() => void) | null = null;
 
 const settings = definePluginSettings({
     onlyWhenInVoice: {
@@ -37,25 +35,25 @@ definePlugin({
     tags: ["Voice"],
     authors: [EquicordDevs.TheArmagan],
     settings,
-
-    start() {
-        removeMenu = addContextMenuItem("user-context", {
-            icon: "icons/UserArrowDiagonalBottomRight.svg",
-            id: "fvu-follow-user",
-            label: "Follow User",
-            separatorBefore: true,
-            render: ({ userId }) => !userId || UserStore.getCurrentUser()?.id === userId || !isFriend(userId) ? null : { checked: followed?.userId === userId },
-            onClick(event) {
-                const userId = event.userId;
-                if (!userId || UserStore.getCurrentUser()?.id === userId || !isFriend(userId)) return;
-                followed = followed?.userId === userId ? null : { userId, lastChannelId: null };
-            },
-        });
+    settingsAboutComponent: () => ({
+        type: "notice",
+        text: "This Plugin is used to follow a Friend/Friends into voice chat(s).",
+    }),
+    contextMenus: {
+        "user-context": (children, { userId }) => {
+            if (!userId || UserStore.getCurrentUser()?.id === userId || !isFriend(userId)) return;
+            children.push([{
+                id: "fvu-follow-user",
+                label: "Follow User",
+                checked: followed?.userId === userId,
+                onClick() {
+                    followed = followed?.userId === userId ? null : { userId, lastChannelId: null };
+                },
+            }]);
+        },
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
         followed = null;
     },
 

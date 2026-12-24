@@ -16,6 +16,7 @@ use crate::components::gpui::{surface_style_layout::ComputedFields, surface_tran
 use crate::utils::hook::Hook;
 
 mod cached;
+mod elements;
 pub(in crate::components::gpui) use cached::with_draw as with_native_draw;
 
 const OPERATION_SIZE: usize = 256;
@@ -25,12 +26,14 @@ type PaintBytes = [u8; MATRIX_SIZE];
 struct Sites {
     replay: Replay,
     sprites: sprite::SpritePaint,
+    elements: elements::Sites,
     scale: usize,
     masks: Option<MaskStack>,
     overflow: Option<OverflowMask>,
     retention: Option<Retention>,
 }
 
+static MASKS: OnceLock<Option<MaskStack>> = OnceLock::new();
 static SITES: OnceLock<Sites> = OnceLock::new();
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -129,7 +132,6 @@ pub(in crate::components::gpui) fn remember_placement(
         },
     );
 }
-
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(in crate::components::gpui) fn placement_fill(window: usize, interactivity: usize) -> Option<[f32; 4]> {
     FRAME.with_borrow(|frame| frame.as_ref()?.get(&(window, interactivity))?.fill)
@@ -246,7 +248,7 @@ pub(in crate::components::gpui) unsafe fn use_viewport(window: usize, clip: Opti
     if window == 0 || !scaling_ready() {
         return None;
     }
-    let masks = SITES.get()?.masks?;
+    let masks = MASKS.get().copied().flatten()?;
     // SAFETY: the caller borrows Window for the lifetime of the mask scope.
     unsafe { masks.use_viewport(window, clip) }
 }
@@ -255,22 +257,28 @@ pub(in crate::components::gpui) unsafe fn viewport_size(window: usize) -> Option
     if window == 0 {
         return None;
     }
-    let masks = SITES.get()?.masks?;
+    let masks = MASKS.get().copied().flatten()?;
     // SAFETY: the caller borrows Window during native layout or prepaint.
     unsafe { masks.viewport_size(window) }
 }
 
 pub(in crate::components::gpui) fn install_scaling(image: &Image, style: &ComputedFields) -> Result<(), String> {
+    if let Some(rem) = super::raw_mask::rem_size(image) {
+        let _ = super::REM.set(rem);
+    }
+    let masks = *MASKS.get_or_init(|| MaskStack::resolve(image));
     let replay = Replay::locate(image).ok_or("native paint replay unavailable")?;
     if replay.operation_size != OPERATION_SIZE {
-        return Err("native paint operation size changed".into());
+        return Err(format!(
+            "unsupported {}-byte native paint operations",
+            replay.operation_size
+        ));
     }
     let sprites = sprite::SpritePaint::locate(image, replay.entry).ok_or("native sprite matrix unavailable")?;
     let scale = window_scale(image).ok_or("native Window device scale unavailable")?;
     crate::utils::arguments::forwards(image, sprites.insertion, 2)
         .map_err(|error| error.describe("GPUI sprite insert"))?;
     let insertion = sprites.insertion;
-    let masks = MaskStack::locate(image, insertion);
     if masks.is_none() {
         crate::log("surface classes: native content mask stack unavailable");
     }
@@ -288,6 +296,7 @@ pub(in crate::components::gpui) fn install_scaling(image: &Image, style: &Comput
         .set(Sites {
             replay,
             sprites,
+            elements: elements::Sites::locate(image, insertion),
             scale,
             masks,
             overflow,
@@ -296,8 +305,12 @@ pub(in crate::components::gpui) fn install_scaling(image: &Image, style: &Comput
         .map_err(|_| "GPUI paint scaler already initialized")?;
     // SAFETY: replay and the clipping helper verified the by-value primitive
     // argument and the native insertion ABI.
-    let hook = unsafe { Hook::install(insertion, insert as *const () as usize, &ORIGINAL)? };
+    let entry = elements::entry as *const () as usize;
+    let hook = unsafe { Hook::install(insertion, entry, &ORIGINAL)? };
     std::mem::forget(hook);
+    if let Err(error) = elements::install_quad(image, insertion, scale) {
+        crate::log(&format!("surface classes: {error}"));
+    }
     if let Err(error) = cached::install(image, replay_entry) {
         crate::log(&format!(
             "surface classes: cached paint transforms unavailable, {error}"
@@ -504,12 +517,20 @@ unsafe fn restore_cached(scene: *mut u8, operations: usize, cached: CachedField)
 }
 
 // Newer builds return whether the primitive was inserted, older builds return nothing.
-unsafe extern "C-unwind" fn insert(scene: *mut u8, operation: *mut u8) -> usize {
+unsafe extern "C-unwind" fn insert(scene: *mut u8, operation: *mut u8, caller: usize) -> usize {
     type Insert = unsafe extern "C-unwind" fn(*mut u8, *mut u8) -> usize;
     let original: Insert = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
     let Some(sites) = SITES.get() else {
         return unsafe { original(scene, operation) };
     };
+    let mut colored = Operation([MaybeUninit::uninit(); OPERATION_SIZE]);
+    let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: insertion owns the verified operation and the caller identifies its painter.
+        unsafe { sites.elements.apply(caller, scene, operation, &mut colored, sites) }
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(operation);
     let mut copy = Operation([MaybeUninit::uninit(); OPERATION_SIZE]);
     let Some(prepared) = (unsafe { prepare(scene, operation, &mut copy, sites) }) else {
         return unsafe { original(scene, operation) };
@@ -651,23 +672,41 @@ fn window_scale(image: &Image) -> Option<usize> {
 }
 
 #[test]
-fn surface_transform_locates_device_scale_and_keeps_cached_sprite_input() {
+fn surface_transform_locates_device_scale() {
     use crate::utils::pins::{Offset, Pins};
     for fixture in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
         let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
             continue;
         };
-        let replay = Replay::locate(&image).unwrap();
-        let sprites = sprite::SpritePaint::locate(&image, replay.entry).unwrap();
+        let scale = window_scale(&image).unwrap_or_else(|| panic!("{fixture}: native Window device scale unavailable"));
+        Pins::open(&image, "surface.device_scale").pin("window_offset", Offset(scale));
+    }
+}
+
+#[test]
+fn surface_transform_locates_native_paint_retention() {
+    for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
+            continue;
+        };
+        let replay = Replay::locate(&image).unwrap_or_else(|| panic!("{fixture}: native paint replay unavailable"));
+        assert_eq!(
+            replay.operation_size, OPERATION_SIZE,
+            "{fixture}: unsupported paint record size"
+        );
+        let sprites = sprite::SpritePaint::locate(&image, replay.entry)
+            .unwrap_or_else(|| panic!("{fixture}: native sprite geometry unavailable"));
         assert!(
             Retention::locate(&image, &replay, &sprites).is_some(),
             "{fixture}: native culling and cache reservation unavailable",
         );
         crate::utils::arguments::forwards(&image, sprites.insertion, 2)
             .unwrap_or_else(|error| panic!("{fixture}: {}", error.describe("GPUI sprite insert")));
-        let scale = window_scale(&image).unwrap_or_else(|| panic!("{fixture}: native Window device scale unavailable"));
-        Pins::open(&image, "surface.device_scale").pin("window_offset", Offset(scale));
     }
+}
+
+#[test]
+fn surface_transform_keeps_cached_sprite_input() {
     let old = [12; MATRIX_SIZE];
     let new = [34; MATRIX_SIZE];
     let mut record = [0u8; OPERATION_SIZE];

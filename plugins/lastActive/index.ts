@@ -68,18 +68,21 @@ definePlugin({
             addContextMenuItem("channel-context", {
                 icon: "icons/Clock.svg",
                 id: "vc-last-active-channel",
+                color: "#aa6746",
                 label: "Your Last Message",
                 onClick: onChannelClick,
             }),
             addContextMenuItem("thread-context", {
                 icon: "icons/Clock.svg",
                 id: "vc-last-active-thread",
+                color: "#aa6746",
                 label: "Your Last Message",
                 onClick: onChannelClick,
             }),
             addContextMenuItem("user-context", {
                 icon: "icons/UserClock.svg",
                 id: "vc-last-active-user",
+                color: "#aa6746",
                 label: "User's Last Message",
                 render: ({ userId, channelId }) => userId && channelId ? {} : null,
                 onClick(event) {

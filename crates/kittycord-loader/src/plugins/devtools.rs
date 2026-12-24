@@ -8,6 +8,8 @@
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::ffi::c_void;
+#[cfg(any(windows, target_arch = "aarch64"))]
+use std::ops::ControlFlow;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,12 +20,14 @@ use std::time::Duration;
 use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use crate::plugins::{Dev, Plugin};
-#[cfg(target_arch = "aarch64")]
-use crate::utils::arm64::{self, Ins};
+#[cfg(any(windows, target_arch = "aarch64"))]
+use crate::utils::flow::{self, Test, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 #[cfg(windows)]
 use crate::utils::image::{Survivors, choose};
+#[cfg(any(windows, target_arch = "aarch64"))]
+use crate::utils::ops::{Cond, Op, Target};
 
 pub static PLUGIN: Plugin = define_plugin! {
     name: "DevTools",
@@ -244,6 +248,46 @@ fn foreground_is_ours() -> bool {
     }
 }
 
+#[cfg(any(windows, target_arch = "aarch64"))]
+fn readiness_gates(image: &Image, start: usize, end: usize, getter: usize) -> Vec<(usize, usize)> {
+    let mut gates = Vec::new();
+    let mut gate = None;
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Op::Call(target) = insn.op {
+            if let (Some(found), Target::Direct(callee)) = (gate.take(), target)
+                && callee == getter
+            {
+                gates.push(found);
+            }
+        } else if let Some(Test {
+            lhs: Value::Returned(Some(readiness)),
+            rhs,
+            and,
+            cond: Cond::Equal,
+            ..
+        }) = state.test(insn)
+            && matches!((rhs, and), (Value::Constant(0), false) | (Value::Constant(1), true))
+        {
+            gate = Some((insn.at, readiness));
+        }
+        ControlFlow::Continue(())
+    });
+    gates
+}
+
+#[cfg(any(windows, target_arch = "aarch64"))]
+fn record_resolver(image: &Image, getter: usize, end: usize) -> Option<usize> {
+    flow::walk(image, getter, end, |insn, state| match state.test(insn) {
+        Some(Test {
+            lhs: Value::Returned(Some(resolver)),
+            rhs: Value::Constant(0),
+            and: false,
+            ..
+        }) => ControlFlow::Break(resolver),
+        _ => ControlFlow::Continue(()),
+    })
+}
+
 // (render-gate je, bitfield getter, popout jne sites, record resolver)
 #[cfg(windows)]
 struct DevToolsSites {
@@ -268,82 +312,40 @@ fn locate(image: &Image) -> Result<DevToolsSites, String> {
         return Err(format!("devtools: no function around {lea:#x}"));
     };
     // Render gate: call readiness; test al,al; je; ...; call getter.
-    let (je, readiness, calls) = image
+    let (je, readiness, (start, end)) = image
         .choose_in_file(&[b"ui/devtools.rs"], 17, Survivors::One, |(start, end)| {
-            let calls = image.calls_in(start, end);
             let mut chain = Vec::new();
-            for &(_, render) in &calls {
+            for (_, render) in image.calls_in(start, end) {
                 let Some((from, to)) = image.function_bounds(render).filter(|&(from, _)| from == render) else {
                     continue;
                 };
-                for pair in image.calls_in(from, to).windows(2) {
-                    if pair[1].1 != getter {
-                        continue;
-                    }
-                    let code = image.read(pair[0].0, 0x20).unwrap_or_default();
-                    let mut decoder = Decoder::with_ip(64, code, pair[0].0 as u64, DecoderOptions::NONE);
-                    let [_, test, je] = [decoder.decode(), decoder.decode(), decoder.decode()];
-                    if test.mnemonic() == Mnemonic::Test
-                        && test.op0_register() == Register::AL
-                        && test.op1_register() == Register::AL
-                        && je.mnemonic() == Mnemonic::Je
-                    {
-                        chain.push((je.ip() as usize, pair[0].1));
-                    }
-                }
+                chain.extend(readiness_gates(image, from, to, getter));
             }
             chain.sort_unstable();
             chain.dedup();
             match chain[..] {
-                [(je, readiness)] => Ok((je, readiness, calls)),
+                [(je, readiness)] => Ok((je, readiness, (start, end))),
                 _ => Err(format!("render gate not unique ({} matches)", chain.len())),
             }
         })
         .named("devtools: popout fn")?;
 
     let mut popout = Vec::new();
-    for &(call, _) in calls.iter().filter(|&&(_, target)| target == readiness) {
-        let code = image.read(call, 0x20).unwrap_or_default();
-        let mut code = Decoder::with_ip(64, code, call as u64, DecoderOptions::NONE)
-            .into_iter()
-            .skip(1)
-            .skip_while(|ins| {
-                ins.mnemonic() == Mnemonic::Nop
-                    || (ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_kind() == OpKind::Register
-                        && !matches!(
-                            ins.op0_register(),
-                            Register::RAX | Register::EAX | Register::AX | Register::AL | Register::AH
-                        ))
-            });
-        let (Some(test), Some(jne)) = (code.next(), code.next()) else {
-            continue;
-        };
-        if test.mnemonic() == Mnemonic::Test
-            && test.op0_register() == Register::AL
-            && test.op1_register() == Register::AL
-            && jne.mnemonic() == Mnemonic::Jne
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Some(Test {
+            lhs: Value::Returned(Some(callee)),
+            rhs: Value::Constant(0),
+            and: false,
+            size: 1,
+            cond: Cond::NotEqual,
+        }) = state.test(insn)
+            && callee == readiness
         {
-            popout.push(jne.ip() as usize);
+            popout.push(insn.at);
         }
-    }
-
-    // Record resolver: the first `call rel32; test rax,rax` in the getter.
-    let resolver = image
-        .calls_in(getter, getter_end)
-        .into_iter()
-        .find(|&(call, _)| {
-            let code = image.read(call, 0x20).unwrap_or_default();
-            Decoder::with_ip(64, code, call as u64, DecoderOptions::NONE)
-                .into_iter()
-                .nth(1)
-                .is_some_and(|test| {
-                    test.mnemonic() == Mnemonic::Test
-                        && test.op0_register() == Register::RAX
-                        && test.op1_register() == Register::RAX
-                })
-        })
-        .map(|(_, target)| target);
+        ControlFlow::Continue(())
+    });
+    let resolver = record_resolver(image, getter, getter_end);
     Ok(DevToolsSites {
         render_je: je,
         getter,
@@ -355,9 +357,7 @@ fn locate(image: &Image) -> Result<DevToolsSites, String> {
 
 // ARM64: (readiness fn, bitfield getter, record resolver).
 // Anchored by the unique `"DISCORD_DESKTOP_DEVTOOLS_OPEN"` string ref inside the
-// bitfield getter, then:
-// - `resolver`: first `bl target; cbz x0, ...` inside the getter.
-// - `readiness`: unique callee paired immediately before `bl getter` (`bl readiness; cbz/tbz w0, ...; ...; bl getter`).
+// bitfield getter.
 #[cfg(target_arch = "aarch64")]
 fn locate_arm64(image: &Image) -> Result<(usize, usize, usize), String> {
     let refs: Vec<usize> = image
@@ -372,29 +372,7 @@ fn locate_arm64(image: &Image) -> Result<(usize, usize, usize), String> {
         return Err(format!("devtools: no function around {lea:#x}"));
     };
 
-    let read_u32 = |addr: usize| -> Option<u32> {
-        let bytes = image.read(addr, 4)?;
-        Some(u32::from_le_bytes(bytes.try_into().ok()?))
-    };
-
-    let resolver = image
-        .calls_in(getter, getter_end)
-        .into_iter()
-        .find(|&(call, _)| {
-            read_u32(call + 4)
-                .map(|w| arm64::decode(w, call + 4))
-                .is_some_and(|ins| {
-                    matches!(
-                        ins,
-                        Ins::Cbz {
-                            rt: 0,
-                            nonzero: false,
-                            ..
-                        }
-                    )
-                })
-        })
-        .map(|(_, target)| target)
+    let resolver = record_resolver(image, getter, getter_end)
         .ok_or_else(|| format!("devtools: record resolver not found in getter {getter:#x}"))?;
 
     let mut readiness_hits = Vec::new();
@@ -402,34 +380,11 @@ fn locate_arm64(image: &Image) -> Result<(usize, usize, usize), String> {
         let Some((from, to)) = image.function_bounds(call_site) else {
             continue;
         };
-        for pair in image.calls_in(from, to).windows(2) {
-            if pair[1].1 != getter {
-                continue;
-            }
-            // Look for `bl readiness; cbz/tbz w0, ...` right before `bl getter`.
-            if pair[1].0.saturating_sub(pair[0].0) > 0x18 {
-                continue;
-            }
-            let Some(next_word) = read_u32(pair[0].0 + 4) else {
-                continue;
-            };
-            let is_zero_branch = matches!(
-                arm64::decode(next_word, pair[0].0 + 4),
-                Ins::Cbz {
-                    rt: 0,
-                    nonzero: false,
-                    ..
-                } | Ins::Tbz {
-                    rt: 0,
-                    bit: 0,
-                    nonzero: false,
-                    ..
-                }
-            );
-            if is_zero_branch {
-                readiness_hits.push(pair[0].1);
-            }
-        }
+        readiness_hits.extend(
+            readiness_gates(image, from, to, getter)
+                .into_iter()
+                .map(|(_, readiness)| readiness),
+        );
     }
     readiness_hits.sort_unstable();
     readiness_hits.dedup();

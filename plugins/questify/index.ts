@@ -59,6 +59,7 @@ const VALID_TASK_TYPES = new Set([
 
 let running = false;
 let searchQuery = "";
+let questList: Equicord.CustomModalHandle | undefined;
 let removeBtn: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
 let fetchTimer: number | null = null;
@@ -68,6 +69,7 @@ const knownQuestIds = new Set<string>();
 const notifiedCompletedQuests = new Set<string>();
 const questCache = new Map<string, any>();
 const activeAutoCompletes = new Map<string, ActiveAutoComplete>();
+const questQueue: string[] = [];
 let initialFetchDone = false;
 
 function getIgnoredSet(): Set<string> {
@@ -207,6 +209,16 @@ function getQuestStatusGroup(quest: any, ignored: Set<string>): QuestStatusGroup
     return "UNCLAIMED";
 }
 
+function canAutoComplete(quest: any, ignored: Set<string>): boolean {
+    const id = String(quest?.id ?? "");
+    if (!id || activeAutoCompletes.has(id)) return false;
+    if (ignored.has(id) || isHiddenByRelevancy(quest)) return false;
+    if (getQuestStatusGroup(quest, ignored) !== "UNCLAIMED") return false;
+    const st = quest?.user_status ?? quest?.userStatus;
+    if (st?.completed_at || st?.completedAt) return false;
+    return getQuestTasks(quest).some(t => VIDEO_TASKS.has(t.type) || PLAY_TASKS.has(t.type));
+}
+
 function sortBySubsort(quests: any[], subsort: string): any[] {
     const copy = [...quests];
     const ts = (v: unknown) => {
@@ -303,6 +315,7 @@ function syncQuestButton(unclaimedCount?: number): void {
         iconSize: 26,
         label: "Quests",
         tooltip: "Quests",
+        selected: !!questList,
         badge: indicator === "badge" || indicator === "both" ? count : 0,
         badgeColor: Number.isFinite(badgeColor) ? `#${badgeColor.toString(16).padStart(6, "0")}` : undefined,
         badgeTextColor: Number.isFinite(badgeColor)
@@ -318,6 +331,9 @@ function syncQuestButton(unclaimedCount?: number): void {
             onClick() {
                 runQuestButtonAction(settings.store.questButtonLeftClickAction);
             },
+            onAuxClick() {
+                runQuestButtonAction(settings.store.questButtonMiddleClickAction);
+            },
             onContextMenu() {
                 runQuestButtonAction(settings.store.questButtonRightClickAction);
             },
@@ -329,6 +345,7 @@ function syncQuestButton(unclaimedCount?: number): void {
 
 function runQuestButtonAction(action: unknown): void {
     if (action === "open-quests") void fetchQuestsAndRenderModal();
+    else if (action === "plugin-settings") openModal({ title: "Questify", size: "lg", body: { type: "plugin_settings", name: "Questify" } });
     else if (action === "context-menu") openServerListElementMenu("questify-button", questButtonMenu);
 }
 
@@ -362,7 +379,20 @@ function questButtonMenu(): Equicord.UiMenuItem[] {
             },
         },
     ];
-    if (activeAutoCompletes.size) {
+    const queueable = Array.from(questCache.values()).filter(quest =>
+        !questQueue.includes(String(quest.id)) && canAutoComplete(quest, ignored),
+    );
+    if (!settings.store.autoCompleteQuestsSimultaneously && queueable.length) {
+        items.push({
+            id: "queue-all-quests",
+            label: "Queue All Quests",
+            action() {
+                questQueue.push(...queueable.map(quest => String(quest.id)));
+                if (!activeAutoCompletes.size && sequentialTimer === null) startNextQueuedQuest();
+            },
+        });
+    }
+    if (activeAutoCompletes.size || questQueue.length) {
         items.push({ id: "clear-queue", label: "Clear Quest Queue", action: () => stopAllAutoCompletes(true) });
     }
     items.push({ id: "fetch-quests", label: "Fetch Quests", action: () => void pollQuests() });
@@ -420,6 +450,7 @@ function stopAutoComplete(questId: string, sendTerminal = true): boolean {
 }
 
 function stopAllAutoCompletes(sendTerminal = true): void {
+    questQueue.length = 0;
     if (sequentialTimer !== null) {
         clearTimeout(sequentialTimer);
         sequentialTimer = null;
@@ -437,6 +468,10 @@ function scheduleNextSequentialQuest(completedQuestId: string): void {
             completed_at: new Date().toISOString(),
         };
     }
+    if (running && questQueue.length) {
+        startNextQueuedQuest();
+        return;
+    }
     if (
         !running
         || settings.store.disableQuestsEverything
@@ -448,15 +483,9 @@ function scheduleNextSequentialQuest(completedQuestId: string): void {
     }
 
     const ignored = getIgnoredSet();
-    const nextQuest = Array.from(questCache.values()).find(q => {
-        const id = String(q?.id ?? "");
-        if (!id || id === completedQuestId || activeAutoCompletes.has(id)) return false;
-        if (ignored.has(id) || isHiddenByRelevancy(q) || isNotificationPrevented(q)) return false;
-        if (getQuestStatusGroup(q, ignored) !== "UNCLAIMED") return false;
-        const st = q?.user_status ?? q?.userStatus;
-        if (st?.completed_at || st?.completedAt) return false;
-        return getQuestTasks(q).some(t => VIDEO_TASKS.has(t.type) || PLAY_TASKS.has(t.type));
-    });
+    const nextQuest = Array.from(questCache.values()).find(q =>
+        String(q?.id ?? "") !== completedQuestId && !isNotificationPrevented(q) && canAutoComplete(q, ignored),
+    );
     if (!nextQuest) return;
 
     if (sequentialTimer !== null) {
@@ -475,6 +504,19 @@ function scheduleNextSequentialQuest(completedQuestId: string): void {
     } else {
         void startAutoComplete(nextQuest);
     }
+}
+
+function startNextQueuedQuest(): void {
+    const questId = questQueue.shift();
+    if (questId === undefined) return;
+    const quest = questCache.get(questId);
+    if (!quest || !canAutoComplete(quest, getIgnoredSet())) {
+        startNextQueuedQuest();
+        return;
+    }
+    void startAutoComplete(quest).then(failure => {
+        if (failure) startNextQueuedQuest();
+    });
 }
 
 async function startAutoComplete(quest: any): Promise<string> {
@@ -554,6 +596,7 @@ async function startAutoComplete(quest: any): Promise<string> {
         } catch {
             stopAutoComplete(questId, false);
             showToast?.(`Questify: auto-complete failed for ${entry.questName}.`, "danger");
+            if (running) startNextQueuedQuest();
         }
     };
 
@@ -965,7 +1008,21 @@ async function fetchQuestsAndRenderModal(): Promise<void> {
             showToast?.("Questify: no active Quests available.", "info");
             return;
         }
-        showAlert(`Active Discord Quests (${count})`, lines.join("\n"));
+        if (!running || questList) return;
+        const title = `Active Discord Quests (${count})`;
+        const modal = openModal({
+            title,
+            size: "md",
+            body: { type: "scroll", id: "questify-active", height: 320, children: lines.map(text => ({ type: "text", text })) },
+            footer: [{ id: "close", label: "Close", action: "__eq_close__" }],
+            onClose() {
+                questList = undefined;
+                syncQuestButton();
+            },
+        });
+        if (!modal.native) return void showAlert(title, lines.join("\n"));
+        questList = modal;
+        syncQuestButton();
     } catch {
         showToast?.("Questify: failed to fetch quests.", "danger");
     }
@@ -1172,6 +1229,8 @@ definePlugin({
 
     stop() {
         running = false;
+        questList?.close();
+        questList = undefined;
         stopAlertPlayer();
         stopAllAutoCompletes(true);
         while (cleanups.length) cleanups.pop()?.();

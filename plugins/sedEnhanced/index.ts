@@ -2,7 +2,6 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { MessageStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const sedRegex =
@@ -39,14 +38,14 @@ function isEditableMessageType(type: unknown): boolean {
     return type === undefined || type === 0 || type === 19;
 }
 
-function getLastOwnMessage(channelId: string): LastOwnMessage | undefined {
-    const cached = lastOwnByChannel.get(channelId);
+function getOwnMessage(channelId: string, replyId?: string): LastOwnMessage | undefined {
+    const cached = replyId ? undefined : lastOwnByChannel.get(channelId);
     if (cached) return cached;
 
     const meId = getSelfId();
     if (!meId) return undefined;
 
-    const recent = MessageStore.getMessages(channelId, 50);
+    const recent = replyId ? [MessageStore.getMessage(channelId, replyId)] : MessageStore.getMessages(channelId, 50);
     for (let i = recent.length - 1; i >= 0; i--) {
         const msg = recent[i];
         if (msg?.author?.id === meId && typeof msg.id === "string" && isEditableMessageType(msg.type)) {
@@ -55,7 +54,7 @@ function getLastOwnMessage(channelId: string): LastOwnMessage | undefined {
                 content: typeof msg.content === "string" ? msg.content : "",
                 hasAttachments: Array.isArray(msg.attachments) && msg.attachments.length > 0,
             };
-            lastOwnByChannel.set(channelId, entry);
+            if (!replyId) lastOwnByChannel.set(channelId, entry);
             return entry;
         }
     }
@@ -121,7 +120,7 @@ definePlugin({
         const groups = matchObj?.groups;
         if (!groups || groups.match == null || groups.replace == null || groups.modes == null) return;
 
-        const toEdit = getLastOwnMessage(channelId);
+        const toEdit = getOwnMessage(channelId, message.messageReference?.message_id);
         if (!toEdit) return { cancel: true };
 
         let pattern = groups.match;
@@ -158,17 +157,13 @@ definePlugin({
                         lastOwnByChannel.delete(channelId);
                     }
                 })
-                .catch(() => {
-                    showToast?.("SedEnhanced: failed to delete message.", "danger");
-                });
+                .catch(() => {});
         } else if (replaced !== toEdit.content) {
             RestAPI.patch({ url: `/channels/${channelId}/messages/${toEdit.id}`, body: { content: replaced } })
                 .then(() => {
                     toEdit.content = replaced;
                 })
-                .catch(() => {
-                    showToast?.("SedEnhanced: failed to edit message.", "danger");
-                });
+                .catch(() => {});
         }
 
         return { cancel: true };

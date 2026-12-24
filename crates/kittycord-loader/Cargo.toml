@@ -14,17 +14,23 @@ crate-type = ["cdylib"]
 name = "kittycord"
 
 [features]
+default = ["quickjs"]
+quickjs = ["dep:rquickjs"]
 dev = []
 
 [dependencies]
 memchr = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info"] }
 
-rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+rquickjs = { optional = true, version = "0.15", default-features = false, features = ["std"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 sha2 = "0.11"
 tiny_http = "0.12"
-getrandom = "0.3"
+getrandom = "0.4"
 cssparser = { version = "0.37", default-features = false }
-regex-lite = "0.1"
+ab_glyph = "0.2.32"
+read-fonts = "0.43.3"
+ureq = "3"
+base64 = "0.22"

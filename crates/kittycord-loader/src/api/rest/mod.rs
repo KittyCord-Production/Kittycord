@@ -7,8 +7,6 @@ use serde_json::Value;
 
 use super::local_net::is_loopback_http_url;
 
-pub(crate) mod response;
-
 pub struct Response {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
@@ -19,10 +17,16 @@ pub struct Response {
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use native::install;
 #[cfg(any(windows, target_os = "macos"))]
-pub use native::{Layout, StaticBytesVtable, core, defaults, install, put_body, resolved, take_bytes};
+pub use native::core;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use native::drop_future;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub use native::{Layout, StaticBytesVtable, defaults, install, put_body, resolved, take_bytes};
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[repr(C)]
+pub(crate) struct Pair(pub usize, pub usize);
 
 // request is {"method", "path", "body"?, "headers"?}.
 #[cfg(test)]
@@ -58,16 +62,13 @@ pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 
             return done(result);
         }
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     native::send(&request, false, Box::new(done));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     done(Err("RestAPI is not available on this platform yet".to_owned()));
 }
 
-#[cfg(all(
-    not(test),
-    any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
-))]
+#[cfg(all(not(test), any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn send_history(channel: u64, message: u64, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
     let request = serde_json::json!({
         "method": "GET",
@@ -76,7 +77,13 @@ pub(crate) fn send_history(channel: u64, message: u64, done: impl FnOnce(Result<
     native::send(&request, false, Box::new(done));
 }
 
-// Our own calls to other hosts, straight to Phoenix's HTTP transport. Only our headers go out.
+pub(crate) fn public_get(request: Value, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
+    #[cfg(feature = "quickjs")]
+    external(&request, done);
+    #[cfg(not(feature = "quickjs"))]
+    super::fetch::dispatch(move || crate::bridge::fetch_public(request), done);
+}
+
 pub fn external(request: &Value, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
     let body = (!request["body"].is_null()).then(|| (request["body"].to_string().into_bytes(), "application/json"));
     fetch(request, body, Box::new(done));
@@ -88,11 +95,10 @@ pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Res
 
 const EXTERNAL_URL_REFUSED: &str = "url must be https:// or http:// to localhost, 127.0.0.1 or [::1]";
 
-fn is_allowed_external_url(url: &str) -> bool {
+pub(super) fn is_allowed_external_url(url: &str) -> bool {
     url.starts_with("https://") || is_loopback_http_url(url)
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
 fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     if !is_allowed_external_url(request["path"].as_str().unwrap_or_default()) {
         return done(Err(EXTERNAL_URL_REFUSED.to_owned()));
@@ -108,123 +114,19 @@ fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
             return done(result);
         }
     }
-    #[cfg(windows)]
+    #[cfg(test)]
     {
-        let url = request["path"].as_str().unwrap_or_default();
-        if body.is_none()
-            && request["method"].as_str() == Some("GET")
-            && request["headers"].as_object().is_none_or(|headers| headers.is_empty())
-            && !url.contains(['\r', '\n', '\0', '"', '\\'])
-            && (url.starts_with("https://api.tenor.com/v1/")
-                || url.starts_with("https://api.giphy.com/v1/gifs/")
-                || url.starts_with("https://klipy.com/search/")
-                || url == "https://klipy.com/gifs")
-        {
-            let url = url.to_owned();
-            native::external(
-                request,
-                body,
-                Box::new(move |result| match result {
-                    Ok(response) => done(Ok(response)),
-                    Err(error)
-                        if matches!(
-                            error.as_str(),
-                            "RestAPI is not available on this Discord build" | "Discord is not ready yet"
-                        ) =>
-                    {
-                        public_gif_get(url, done)
-                    }
-                    Err(error) => done(Err(error)),
-                }),
-            );
-        } else {
-            native::external(request, body, done);
-        }
+        drop(body);
+        done(Err("fetch is disabled in offline unit tests".into()));
     }
-    #[cfg(target_os = "macos")]
-    macos_http::external(request, body, done);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    done(Err("RestAPI is not available on this platform yet".to_owned()));
-}
-
-#[cfg(windows)]
-fn public_gif_get(url: String, done: Done) {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const LIMIT: usize = 4 << 20;
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    if ACTIVE
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < 8).then_some(count + 1)
-        })
-        .is_err()
+    #[cfg(not(test))]
     {
-        return done(Err("too many GIF provider requests".to_owned()));
+        let request = request.clone();
+        super::fetch::dispatch(
+            move || super::fetch::send(&request, body, super::fetch::Mode::External),
+            done,
+        );
     }
-
-    std::thread::spawn(move || {
-        let result = (|| {
-            let curl = std::env::var_os("SystemRoot")
-                .map(std::path::PathBuf::from)
-                .ok_or("Windows system directory is unavailable")?
-                .join("System32")
-                .join("curl.exe");
-            let limit = LIMIT.to_string();
-            let mut process = Command::new(curl)
-                .creation_flags(0x08000000)
-                .args([
-                    "-q",
-                    "--silent",
-                    "--user-agent",
-                    "Kittycord",
-                    "--proto",
-                    "=https",
-                    "--max-time",
-                    "12",
-                    "--max-filesize",
-                    &limit,
-                    "--write-out",
-                    "%{http_code}",
-                    "--config",
-                    "-",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| format!("GIF provider HTTP client: {error}"))?;
-            // Keep search terms out of the child process command line.
-            if let Some(mut input) = process.stdin.take()
-                && writeln!(input, "url = \"{url}\"").is_err()
-            {
-                let _ = process.kill();
-            }
-            let response = process
-                .wait_with_output()
-                .map_err(|error| format!("GIF provider HTTP client: {error}"))?;
-            if !response.status.success() || !(3..=LIMIT + 3).contains(&response.stdout.len()) {
-                return Err("GIF provider HTTP request failed".to_owned());
-            }
-            let split = response.stdout.len() - 3;
-            let status = std::str::from_utf8(&response.stdout[split..])
-                .ok()
-                .and_then(|status| status.parse().ok())
-                .ok_or("GIF provider HTTP status is missing")?;
-            let mut bytes = response.stdout;
-            bytes.truncate(split);
-            Ok(Response {
-                status,
-                headers: BTreeMap::new(),
-                text: String::from_utf8_lossy(&bytes).into_owned(),
-                bytes,
-            })
-        })();
-        ACTIVE.fetch_sub(1, Ordering::Release);
-        done(result);
-    });
 }
 
 pub fn download_https(url: &str) -> Option<Vec<u8>> {
@@ -238,291 +140,12 @@ pub fn download(url: &str) -> Option<Vec<u8>> {
     if !is_allowed_external_url(url) {
         return None;
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos_http::download(url)
-    }
-    #[cfg(windows)]
-    {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let req = serde_json::json!({ "method": "GET", "path": url });
-        native::external(
-            &req,
-            None,
-            Box::new(move |res| {
-                let bytes = res.ok().filter(|r| (200..300).contains(&r.status)).map(|r| r.bytes);
-                let _ = tx.try_send(bytes);
-            }),
-        );
-        rx.recv_timeout(std::time::Duration::from_secs(15)).ok().flatten()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let out = std::process::Command::new("curl")
-            .env_remove("DYLD_INSERT_LIBRARIES")
-            .env_remove("LD_PRELOAD")
-            .args(["-fsSL", "--max-time", "15", "--max-filesize", "10485760", "--", url])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
-    }
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    {
-        None
-    }
+    let req = serde_json::json!({"method":"GET","path":url});
+    let response = super::fetch::send(&req, None, super::fetch::Mode::Download).ok()?;
+    (200..300).contains(&response.status).then_some(response.bytes)
 }
 
-#[cfg(target_os = "macos")]
-mod macos_http {
-    use std::collections::BTreeMap;
-    use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
-    use std::sync::Once;
-
-    use serde_json::Value;
-
-    use super::{Done, Response};
-
-    #[repr(C)]
-    struct CurlSlist {
-        _private: [u8; 0],
-    }
-
-    #[link(name = "curl")]
-    unsafe extern "C" {
-        fn curl_global_init(flags: c_long) -> c_int;
-        fn curl_easy_init() -> *mut c_void;
-        fn curl_easy_cleanup(curl: *mut c_void);
-        fn curl_easy_setopt(curl: *mut c_void, option: c_int, ...) -> c_int;
-        fn curl_easy_perform(curl: *mut c_void) -> c_int;
-        fn curl_easy_getinfo(curl: *mut c_void, info: c_int, ...) -> c_int;
-        fn curl_easy_strerror(code: c_int) -> *const c_char;
-        fn curl_slist_append(list: *mut CurlSlist, string: *const c_char) -> *mut CurlSlist;
-        fn curl_slist_free_all(list: *mut CurlSlist);
-    }
-
-    const CURL_GLOBAL_DEFAULT: c_long = 3;
-    const CURLOPT_WRITEDATA: c_int = 10001;
-    const CURLOPT_URL: c_int = 10002;
-    const CURLOPT_POSTFIELDS: c_int = 10015;
-    const CURLOPT_HTTPHEADER: c_int = 10023;
-    const CURLOPT_HEADERDATA: c_int = 10029;
-    const CURLOPT_CUSTOMREQUEST: c_int = 10036;
-    const CURLOPT_WRITEFUNCTION: c_int = 20011;
-    const CURLOPT_HEADERFUNCTION: c_int = 20079;
-    const CURLOPT_TIMEOUT: c_int = 13;
-    const CURLOPT_NOBODY: c_int = 44;
-    const CURLOPT_FOLLOWLOCATION: c_int = 52;
-    const CURLOPT_MAXREDIRS: c_int = 68;
-    const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
-    const CURLOPT_NOSIGNAL: c_int = 99;
-    const CURLOPT_PROTOCOLS: c_int = 181;
-    const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
-    const CURLPROTO_HTTP: c_long = 1;
-    const CURLPROTO_HTTPS: c_long = 2;
-    const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0001;
-    const CURLINFO_RESPONSE_CODE: c_int = 0x20_0002;
-    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-
-    extern "C" fn write_body(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
-        let Some(len) = size.checked_mul(nmemb) else {
-            return 0;
-        };
-        // SAFETY: userdata is a `&mut Vec<u8>` valid for the duration of `curl_easy_perform`.
-        let out = unsafe { &mut *(userdata as *mut Vec<u8>) };
-        if out.len().saturating_add(len) > MAX_RESPONSE_BYTES {
-            return 0;
-        }
-        if len > 0 {
-            // SAFETY: libcurl guarantees `ptr` is valid for `len` bytes.
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
-        }
-        len
-    }
-
-    extern "C" fn write_header(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
-        let Some(len) = size.checked_mul(nmemb) else {
-            return 0;
-        };
-        if len == 0 {
-            return 0;
-        }
-        // SAFETY: userdata is a `&mut BTreeMap<String, String>` valid for `curl_easy_perform`.
-        let headers = unsafe { &mut *(userdata as *mut BTreeMap<String, String>) };
-        // SAFETY: libcurl guarantees `ptr` is valid for `len` bytes.
-        let line = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.starts_with("HTTP/") {
-            headers.clear();
-        } else if let Some((name, value)) = trimmed.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
-        }
-        len
-    }
-
-    fn perform(
-        method: &str,
-        url: &str,
-        req_headers: &[(String, String)],
-        body: Option<(Vec<u8>, &'static str)>,
-    ) -> Result<Response, String> {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            // SAFETY: called once before any easy handle is created.
-            unsafe {
-                curl_global_init(CURL_GLOBAL_DEFAULT);
-            }
-        });
-        if !super::is_allowed_external_url(url) {
-            return Err(super::EXTERNAL_URL_REFUSED.to_owned());
-        }
-        let url_c = CString::new(url).map_err(|_| "url contains NUL byte".to_owned())?;
-        if method.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
-            return Err("invalid request method".to_owned());
-        }
-        let method_c = CString::new(method).map_err(|_| "method contains NUL byte".to_owned())?;
-        for (k, v) in req_headers {
-            if k.is_empty()
-                || k.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b == b':')
-                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
-            {
-                return Err("invalid request header".to_owned());
-            }
-        }
-        let is_head = method.eq_ignore_ascii_case("HEAD");
-        let allowed_proto = if url.starts_with("https://") {
-            CURLPROTO_HTTPS
-        } else {
-            CURLPROTO_HTTP
-        };
-        // SAFETY: libcurl easy handle lifecycle is confined to this function.
-        unsafe {
-            let curl = curl_easy_init();
-            if curl.is_null() {
-                return Err("curl_easy_init failed".to_owned());
-            }
-            let mut body_out = Vec::<u8>::new();
-            let mut headers_out = BTreeMap::<String, String>::new();
-            let mut slist: *mut CurlSlist = std::ptr::null_mut();
-
-            let mut has_ct = false;
-            for (k, v) in req_headers {
-                if k.eq_ignore_ascii_case("content-type") {
-                    has_ct = true;
-                }
-                if let Ok(line) = CString::new(format!("{k}: {v}")) {
-                    slist = curl_slist_append(slist, line.as_ptr());
-                }
-            }
-            if let Some((_, default_ct)) = &body
-                && !has_ct
-                && let Ok(line) = CString::new(format!("content-type: {default_ct}"))
-            {
-                slist = curl_slist_append(slist, line.as_ptr());
-            }
-
-            curl_easy_setopt(curl, CURLOPT_URL, url_c.as_ptr());
-            curl_easy_setopt(curl, CURLOPT_PROTOCOLS, allowed_proto);
-            curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
-            curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5 as c_long);
-            if is_head {
-                curl_easy_setopt(curl, CURLOPT_NOBODY, 1 as c_long);
-            } else {
-                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_c.as_ptr());
-            }
-            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1 as c_long);
-            curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1 as c_long);
-            curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30 as c_long);
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_body as *const c_void);
-            curl_easy_setopt(
-                curl,
-                CURLOPT_WRITEDATA,
-                (&mut body_out as *mut Vec<u8>).cast::<c_void>(),
-            );
-            curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, write_header as *const c_void);
-            curl_easy_setopt(
-                curl,
-                CURLOPT_HEADERDATA,
-                (&mut headers_out as *mut BTreeMap<String, String>).cast::<c_void>(),
-            );
-            if !slist.is_null() {
-                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
-            }
-            let body_buf = (!is_head).then(|| body.map(|(bytes, _)| bytes)).flatten();
-            if let Some(bytes) = &body_buf {
-                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, bytes.as_ptr());
-                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, bytes.len() as i64);
-            }
-
-            let code = curl_easy_perform(curl);
-            let mut status: c_long = 0;
-            let mut eff_url: Option<String> = None;
-            if code == 0 {
-                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
-                let mut eff_ptr: *const c_char = std::ptr::null();
-                if curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &mut eff_ptr as *mut *const c_char) == 0
-                    && !eff_ptr.is_null()
-                {
-                    let s = CStr::from_ptr(eff_ptr).to_string_lossy().into_owned();
-                    if !s.is_empty() {
-                        eff_url = Some(s);
-                    }
-                }
-            }
-            if !slist.is_null() {
-                curl_slist_free_all(slist);
-            }
-            curl_easy_cleanup(curl);
-
-            if code != 0 {
-                let err = CStr::from_ptr(curl_easy_strerror(code)).to_string_lossy().into_owned();
-                return Err(err);
-            }
-            if let Some(final_url) = eff_url {
-                headers_out.insert("x-equicord-effective-url".to_owned(), final_url);
-            }
-            let text = String::from_utf8_lossy(&body_out).into_owned();
-            Ok(Response {
-                status: status as u16,
-                headers: headers_out,
-                text,
-                bytes: body_out,
-            })
-        }
-    }
-
-    pub fn external(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
-        #[cfg(test)]
-        {
-            let _ = (request, body);
-            done(Err("fetch is disabled in offline unit tests".to_owned()))
-        }
-        #[cfg(not(test))]
-        {
-            let method = request["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
-            let url = request["path"].as_str().unwrap_or_default().to_owned();
-            let mut headers = Vec::new();
-            if let Some(map) = request["headers"].as_object() {
-                for (k, v) in map {
-                    if let Some(v) = v.as_str() {
-                        headers.push((k.clone(), v.to_owned()));
-                    }
-                }
-            }
-            std::thread::spawn(move || {
-                done(perform(&method, &url, &headers, body));
-            });
-        }
-    }
-
-    pub fn download(url: &str) -> Option<Vec<u8>> {
-        let resp = perform("GET", url, &[], None).ok()?;
-        (200..300).contains(&resp.status).then_some(resp.bytes)
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[cfg_attr(all(test, target_os = "linux"), allow(dead_code))]
 mod native {
     use std::collections::BTreeMap;
@@ -531,16 +154,12 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
-    use iced_x86::{
-        Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-        Register,
-    };
     use serde_json::Value;
 
     use super::{Done, Response};
     use crate::log;
     use crate::utils::arguments;
-    use crate::utils::arm64::{self, Addressing, Ins};
+    use crate::utils::arm64;
     use crate::utils::flow;
     use crate::utils::hook::Hook;
     use crate::utils::image::{Arm64Rule, Arm64Thunks, Callees, Image, Slots, Survivors, choose};
@@ -773,7 +392,6 @@ mod native {
         UnknownStore { at: usize },
         UnknownValue { at: usize },
         PastEnd { at: usize, offset: usize, size: usize },
-        TwoBases { at: usize },
         Derived { at: usize },
         NotHandedOn { at: usize },
     }
@@ -807,10 +425,6 @@ mod native {
                 DefaultsError::NotHandedOn { at } => write!(
                     f,
                     "request defaults: the run of stores ends at {at:#x} without a call that takes the options"
-                ),
-                DefaultsError::TwoBases { at } => write!(
-                    f,
-                    "request defaults: the store at {at:#x} reaches the options through a second register"
                 ),
             }
         }
@@ -909,7 +523,6 @@ mod native {
             }
         }
 
-        #[cfg(any(windows, test))]
         fn into_bytes(self) -> RawBytes {
             let lent = self.lent();
             RawBytes {
@@ -971,7 +584,6 @@ mod native {
         CORE.load(Ordering::Acquire)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn resolved(image: &Image) -> Result<&'static Native, String> {
         NATIVE.get_or_init(|| resolve(image)).as_ref().map_err(Clone::clone)
     }
@@ -1010,51 +622,13 @@ mod native {
         poll: poll_request,
     };
 
-    #[cfg(windows)]
-    static FETCH_VTABLE: FutureVtable<Fetch> = FutureVtable {
-        drop: drop_fetch,
-        size: 0,
-        align: 8,
-        poll: poll_fetch,
-    };
-
-    // HttpRequest, 0x140 bytes: HeaderMap +0, body kind +0x60 with Bytes +0x68, URL String +0x98, Method +0xd0.
-    #[cfg(windows)]
-    const HTTP_REQUEST: usize = 0x140 / 8;
-
-    #[cfg(windows)]
-    pub(crate) struct External {
-        pub(crate) execute: usize,
-        pub(crate) header_map: usize,
-        pub(crate) insert: usize,
-        pub(crate) transport_error: usize,
-        pub(crate) response_drop: usize,
-        pub(crate) header_iter: usize,
-        pub(crate) header_next: usize,
-        pub(crate) header_name: usize,
-    }
-
-    #[cfg(windows)]
-    static EXTERNAL: OnceLock<Result<External, String>> = OnceLock::new();
-
-    #[cfg(windows)]
-    struct Fetch {
-        client: usize,
-        method: u64,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Option<Vec<u8>>,
-        future: Option<[usize; 2]>,
-        done: Option<Done>,
-    }
-
-    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+    #[cfg(all(target_arch = "x86_64", windows))]
     unsafe extern "C" {
         fn eq_call_fat(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, target: usize, out: *mut [usize; 2]);
     }
 
     // Calls a six argument function that returns a fat pointer in rax:rdx.
-    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+    #[cfg(all(target_arch = "x86_64", windows))]
     core::arch::global_asm!(
         ".globl eq_call_fat",
         ".p2align 4",
@@ -1073,6 +647,24 @@ mod native {
         "    pop rbx",
         "    ret",
     );
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn eq_call_fat(
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+        f: usize,
+        target: usize,
+        out: *mut [usize; 2],
+    ) {
+        let send: extern "C-unwind" fn(usize, usize, usize, usize, usize, usize) -> super::Pair =
+            std::mem::transmute(target);
+        let pair = send(a, b, c, d, e, f);
+        *out = [pair.0, pair.1];
+    }
 
     #[cfg(target_arch = "aarch64")]
     #[allow(clippy::too_many_arguments)]
@@ -1123,27 +715,6 @@ mod native {
         },
         ..Callees::OUTSIDE_DIRECT
     };
-
-    pub(super) fn decoded(image: &Image, start: usize, end: usize) -> Vec<Instruction> {
-        let code = image.read(start, end - start).unwrap_or_default();
-        Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-            .into_iter()
-            .collect()
-    }
-
-    fn decoded_arm64(image: &Image, start: usize, end: usize) -> Vec<(usize, u32, Ins)> {
-        let code = image.read(start, end.saturating_sub(start)).unwrap_or_default();
-        code.as_chunks::<4>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, chunk)| {
-                let at = start + i * 4;
-                let word = u32::from_le_bytes(*chunk);
-                (at, word, arm64::decode(word, at))
-            })
-            .collect()
-    }
 
     // ASM: the reply poll stores the status with a 16 bit store into its answer, right after the body's Bytes.
     pub(crate) fn reply_field(image: &Image, poll: usize) -> Result<ReplyField, String> {
@@ -1329,7 +900,7 @@ mod native {
             .into_iter()
             .map(|options| {
                 let mut found = Vec::new();
-                flow::walk_with_output(image, start, end.min(start + 0x100), |insn, state| {
+                flow::walk_with_output(image, start, end.min(start + 0x180), |insn, state| {
                     if let ops::Flags::Compared(ops::Compared {
                         lhs,
                         rhs: Operand::Imm(-1),
@@ -1491,10 +1062,14 @@ mod native {
                         ..
                     } => {
                         let by_register = match by {
-                            Operand::Reg(by) => factor(by).zip(constant(Operand::Reg(src))),
+                            Operand::Reg(by) => factor(by).zip(constant(src)),
                             _ => None,
                         };
-                        if let Some((factor, by)) = factor(src).zip(constant(by)).or(by_register) {
+                        let by_constant = match src {
+                            Operand::Reg(src) => factor(src).zip(constant(by)),
+                            _ => None,
+                        };
+                        if let Some((factor, by)) = by_constant.or(by_register) {
                             grown.push((list, dst, factor * by));
                         }
                     }
@@ -1538,290 +1113,7 @@ mod native {
         header_list(image, start, end)
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct Slot {
-        base: Register,
-        offset: u64,
-    }
-
-    impl Slot {
-        fn of(ins: &Instruction) -> Option<Slot> {
-            let frame = ins.code() == Code::Lea_r64_m
-                && !ins.is_ip_rel_memory_operand()
-                && ins.memory_index() == Register::None;
-            frame.then(|| Slot {
-                base: ins.memory_base(),
-                offset: ins.memory_displacement64(),
-            })
-        }
-    }
-
-    fn writes(access: OpAccess) -> bool {
-        matches!(
-            access,
-            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-        )
-    }
-
-    fn reads(access: OpAccess) -> bool {
-        matches!(
-            access,
-            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-        )
-    }
-
-    fn ends_block(ins: &Instruction) -> bool {
-        ins.flow_control() != FlowControl::Next
-    }
-
-    fn slot_in(window: &[Instruction], register: Register) -> Option<Slot> {
-        let mut wanted = register;
-        for ins in window.iter().rev() {
-            if ins.op0_kind() != OpKind::Register || ins.op0_register() != wanted {
-                continue;
-            }
-            match ins.code() {
-                Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if ins.op1_kind() == OpKind::Register => {
-                    wanted = ins.op1_register();
-                }
-                _ => return Slot::of(ins),
-            }
-        }
-        None
-    }
-
-    // ASM: a copy of the options is `mov ecx, size` and `rep movsb`, with rdi or rsi set from `lea reg, [frame+slot]`,
-    // or the size in memcpy's third argument and a call with its first or second set that way.
-    fn copied_slots(code: &[Instruction], size: usize, arguments: &[Register]) -> Vec<Slot> {
-        let mut slots = Vec::new();
-        for (at, ins) in code.iter().enumerate() {
-            let (count, ends) = if ins.has_rep_prefix() && ins.mnemonic() == Mnemonic::Movsb {
-                (Register::ECX, [Register::RDI, Register::RSI])
-            } else if ins.mnemonic() == Mnemonic::Call {
-                (arguments[2].full_register32(), [arguments[0], arguments[1]])
-            } else {
-                continue;
-            };
-            let window = &code[at.saturating_sub(6)..at];
-            let sized = window.iter().any(|ins| {
-                ins.code() == Code::Mov_r32_imm32 && ins.op0_register() == count && ins.immediate32() as usize == size
-            });
-            if sized {
-                slots.extend(ends.into_iter().filter_map(|end| slot_in(window, end)));
-            }
-        }
-        slots
-    }
-
-    fn stored(ins: &Instruction, values: &BTreeMap<Register, u128>) -> Result<u128, DefaultsError> {
-        let at = ins.ip() as usize;
-        let width = ins.memory_size().size();
-        let all = 1u128.checked_shl(8 * width as u32).map_or(u128::MAX, |bit| bit - 1);
-        match (ins.mnemonic(), ins.try_immediate(1).ok().map(u128::from)) {
-            (Mnemonic::Mov, Some(value)) => Ok(value),
-            (Mnemonic::And, Some(0)) => Ok(0),
-            (Mnemonic::Or, Some(value)) if value & all == all => Ok(all),
-            (Mnemonic::Mov | Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movdqu | Mnemonic::Movdqa, None)
-                if ins.op1_kind() == OpKind::Register =>
-            {
-                let source = ins.op1_register();
-                let high = matches!(source, Register::AH | Register::BH | Register::CH | Register::DH);
-                let value = values.get(&source.full_register()).filter(|_| !high);
-                value.copied().ok_or(DefaultsError::UnknownValue { at })
-            }
-            _ => Err(DefaultsError::UnknownStore { at }),
-        }
-    }
-
-    pub(crate) fn emulate(
-        block: &[Instruction],
-        lea: usize,
-        size: usize,
-        arguments: &[Register],
-    ) -> Result<Option<Defaults>, DefaultsError> {
-        let (Some(first), Some(slot)) = (block.first(), block.get(lea).and_then(Slot::of)) else {
-            return Ok(None);
-        };
-        let primary = block[lea].op0_register();
-        let mut values: BTreeMap<Register, u128> = BTreeMap::new();
-        let mut pushed: Vec<Option<u128>> = Vec::new();
-        let mut holders: Vec<Register> = Vec::new();
-        let mut bytes = vec![0u8; size];
-        let mut written = vec![false; size];
-        let mut end = None;
-        let mut factory = InstructionInfoFactory::new();
-        let mut handed_on = None;
-        for ins in block {
-            let at = ins.ip() as usize;
-            if ends_block(ins) {
-                handed_on = (matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
-                    && holders.contains(&primary)
-                    && arguments.contains(&primary))
-                .then_some(at);
-                break;
-            }
-            let info = factory.info(ins);
-            for memory in info.used_memory().iter().filter(|memory| writes(memory.access())) {
-                let held = holders.contains(&memory.base());
-                let framed =
-                    memory.base() == slot.base && memory.displacement().wrapping_sub(slot.offset) < size as u64;
-                if !held && !framed {
-                    continue;
-                }
-                if !held || memory.base() != primary {
-                    return Err(DefaultsError::TwoBases { at });
-                }
-                if memory.index() != Register::None || ins.op0_kind() != OpKind::Memory {
-                    return Err(DefaultsError::UnknownStore { at });
-                }
-                let value = stored(ins, &values)?;
-                let width = ins.memory_size().size();
-                let offset = ins.memory_displacement64() as usize;
-                if offset.checked_add(width).is_none_or(|end| end > size) {
-                    return Err(DefaultsError::PastEnd { at, offset, size });
-                }
-                for byte in 0..width {
-                    bytes[offset + byte] = (value >> (8 * byte)) as u8;
-                    written[offset + byte] = true;
-                }
-                end = Some(ins.next_ip() as usize);
-            }
-            let target = ins.op0_register().full_register();
-            let register_to_register = ins.op0_kind() == OpKind::Register && ins.op1_kind() == OpKind::Register;
-            let copy = ins.mnemonic() == Mnemonic::Mov
-                && register_to_register
-                && ins.op0_register().size() == 8
-                && ins.op1_register().size() == 8;
-            let registers = info.used_registers();
-            let from_holder = registers
-                .iter()
-                .any(|used| reads(used.access()) && holders.contains(&used.register().full_register()));
-            let into_register = registers.iter().any(|used| writes(used.access()));
-            let interior = ins.mnemonic() == Mnemonic::Lea
-                && ins.memory_base() == slot.base
-                && Slot::of(ins) != Some(slot)
-                && (ins.memory_index() != Register::None
-                    || ins.memory_displacement64().wrapping_sub(slot.offset) < size as u64);
-            if from_holder && into_register && !copy || interior {
-                return Err(DefaultsError::Derived { at });
-            }
-            for used in registers.iter().filter(|used| writes(used.access())) {
-                let register = used.register().full_register();
-                values.remove(&register);
-                holders.retain(|&holder| holder != register);
-            }
-            match ins.mnemonic() {
-                Mnemonic::Xor | Mnemonic::Xorps | Mnemonic::Pxor
-                    if register_to_register
-                        && ins.op0_register() == ins.op1_register()
-                        && ins.op0_register().size() >= 4 =>
-                {
-                    values.insert(target, 0);
-                }
-                Mnemonic::Push => pushed.push(match ins.op0_kind() {
-                    OpKind::Register => values.get(&target).copied(),
-                    _ => ins.try_immediate(0).ok().map(u128::from),
-                }),
-                Mnemonic::Pop if ins.op0_kind() == OpKind::Register => {
-                    if let Some(value) = pushed.pop().flatten() {
-                        values.insert(target, value);
-                    }
-                }
-                Mnemonic::Mov if copy => {
-                    let source = ins.op1_register();
-                    if let Some(&value) = values.get(&source) {
-                        values.insert(target, value);
-                    }
-                    if holders.contains(&source) {
-                        holders.push(target);
-                    }
-                }
-                Mnemonic::Mov if ins.op0_kind() == OpKind::Register => {
-                    let value = ins.try_immediate(1).ok().map(u128::from);
-                    match (ins.op0_register().size(), value) {
-                        (8, Some(value)) => {
-                            values.insert(target, value);
-                        }
-                        (4, Some(value)) => {
-                            values.insert(target, value & 0xffff_ffff);
-                        }
-                        _ => {}
-                    }
-                }
-                Mnemonic::Lea if Slot::of(ins) == Some(slot) => holders.push(target),
-                _ => {}
-            }
-        }
-        if end.is_none() {
-            return Ok(None);
-        }
-        let Some(call) = handed_on else {
-            let at = block
-                .iter()
-                .find(|ins| ends_block(ins))
-                .or(block.last())
-                .map_or(first.ip() as usize, |ins| ins.ip() as usize);
-            return Err(DefaultsError::NotHandedOn { at });
-        };
-        Ok(Some(Defaults {
-            stores: first.ip() as usize..call,
-            bytes,
-            written,
-        }))
-    }
-
     pub(crate) fn default_fill(
-        functions: &[Vec<Instruction>],
-        size: usize,
-        arguments: &[Register],
-    ) -> Result<Defaults, DefaultsError> {
-        if size > OPTIONS_LIMIT {
-            return Err(DefaultsError::TooLarge(size));
-        }
-        let mut found = Vec::new();
-        let mut refused = None;
-        for code in functions {
-            let copied = copied_slots(code, size, arguments);
-            let mut emulated = None;
-            for (lea, ins) in code.iter().enumerate() {
-                if !Slot::of(ins).is_some_and(|slot| copied.contains(&slot)) {
-                    continue;
-                }
-                let start = code[..lea].iter().rposition(ends_block).map_or(0, |at| at + 1);
-                let end = code[lea..]
-                    .iter()
-                    .position(ends_block)
-                    .map_or(code.len(), |at| lea + at + 1);
-                let block = &code[start..end];
-                if emulated == Some(start) || block.iter().any(Instruction::is_string_instruction) {
-                    continue;
-                }
-                emulated = Some(start);
-                // The slot can be reused later for something else, so a block that fails only counts when none fills.
-                match emulate(block, lea - start, size, arguments) {
-                    Ok(defaults) => found.extend(defaults),
-                    Err(error) => {
-                        refused.get_or_insert(error);
-                    }
-                }
-            }
-        }
-        match found.len() {
-            0 => Err(refused.unwrap_or(DefaultsError::NotFound)),
-            1 => Ok(found.remove(0)),
-            count => Err(DefaultsError::NotUnique(count)),
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Held {
-        Value(u64),
-        Frame(i64),
-    }
-
-    // On arm64 part of the fill sits in outlined helpers that end in `ret`, and its slot is copied with x2 = size,
-    // set in the block or in an outlined helper.
-    pub(crate) fn default_fill_arm64(
         image: &Image,
         functions: &[(usize, usize)],
         size: usize,
@@ -1829,271 +1121,144 @@ mod native {
         if size > OPTIONS_LIMIT {
             return Err(DefaultsError::TooLarge(size));
         }
+        let registers = arguments::abi(image).map_or(0, |abi| flow::argument_registers(abi).len());
+        let stack = |value| match value {
+            flow::Value::Stack(at) => Some(at),
+            _ => None,
+        };
         let mut found = Vec::new();
         let mut refused = None;
         for &(start, end) in functions {
-            let mut held: [Option<Held>; 32] = [None; 32];
-            let mut zeroed = 0u32;
-            let mut stores: Vec<(usize, i64, usize, Option<u64>)> = Vec::new();
-            let mut unplaced: Vec<usize> = Vec::new();
-            let mut runs: Vec<(i64, Result<Defaults, DefaultsError>)> = Vec::new();
-            let mut copied: Vec<i64> = Vec::new();
-            let mut block = start;
-            for (site, word, ins) in decoded_arm64(image, start, end) {
-                let outlined = match ins {
-                    Ins::Bl(target) => {
-                        let helper = decoded_arm64(image, target, target + 0x80);
-                        helper
-                            .iter()
-                            .position(|&(_, _, ins)| ins == Ins::Ret)
-                            .map(|ret| helper[..ret].to_vec())
-                            .filter(|body| {
-                                body.iter().all(|&(_, word, ins)| {
-                                    !arm64::writes_sp(word)
-                                        && !matches!(
-                                            ins,
-                                            Ins::Bl(_)
-                                                | Ins::B(_)
-                                                | Ins::Br(_)
-                                                | Ins::Blr(_)
-                                                | Ins::BCond { .. }
-                                                | Ins::Cbz { .. }
-                                                | Ins::Tbz { .. }
-                                        )
-                                })
-                            })
+            let mut slots: Vec<i64> = Vec::new();
+            let mut blocks = Vec::new();
+            let mut stores = Vec::new();
+            let mut first = None;
+            let mut site = start;
+            let mut call: Option<(usize, Vec<i64>)> = None;
+            flow::walk_outlined(image, flow::Returns::InRegister, start, end, |insn, state| {
+                let outlined = !(start..end).contains(&insn.at);
+                if copied(insn, state) == size as u64 {
+                    let ends = match insn.op {
+                        Op::Copy { dst, src, .. } => [state.value(dst), state.value(src)],
+                        _ => [state.argument(0), state.argument(1)],
+                    };
+                    slots.extend(ends.into_iter().filter_map(stack));
+                }
+                if outlined {
+                    call = None;
+                } else {
+                    if let Some((at, handed)) = call.take() {
+                        blocks.push((first.take().unwrap_or(at)..at, handed, std::mem::take(&mut stores)));
                     }
-                    _ => None,
-                };
-                let steps = outlined.unwrap_or_else(|| vec![(site, word, ins)]);
-                for (at, word, ins) in steps {
-                    let ends = matches!(
-                        ins,
-                        Ins::Bl(_)
-                            | Ins::B(_)
-                            | Ins::Br(_)
-                            | Ins::Blr(_)
-                            | Ins::BCond { .. }
-                            | Ins::Cbz { .. }
-                            | Ins::Tbz { .. }
-                            | Ins::Ret
-                            | Ins::Brk
-                            | Ins::Udf
-                    );
-                    if ends || arm64::writes_sp(word) {
-                        let frames: Vec<(usize, i64)> = held[..8]
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(register, value)| match value {
-                                Some(Held::Frame(slot)) => Some((register, *slot)),
-                                _ => None,
-                            })
-                            .collect();
-                        if let Ins::Bl(target) = ins {
-                            let copies = held[2] == Some(Held::Value(size as u64))
-                                || decoded_arm64(image, target, target + 0x20).iter().any(|&(_, _, ins)| {
-                                    ins == Ins::Mov {
-                                        rd: 2,
-                                        imm: size as u64,
-                                    }
-                                });
-                            if copies {
-                                copied.extend(
-                                    frames
-                                        .iter()
-                                        .filter(|&&(register, _)| register < 2)
-                                        .map(|&(_, slot)| slot),
-                                );
-                            }
+                    first.get_or_insert(insn.at);
+                    site = insn.at;
+                }
+                match insn.op {
+                    Op::Call(_) => {
+                        let handed: Vec<i64> = (0..registers).filter_map(|n| stack(state.argument(n))).collect();
+                        if outlined {
+                            blocks.push((first.take().unwrap_or(site)..site, handed, std::mem::take(&mut stores)));
+                        } else {
+                            call = Some((insn.at, handed));
                         }
-                        let calls = matches!(ins, Ins::Bl(_) | Ins::Blr(_));
-                        for &(_, slot) in frames.iter().filter(|_| calls) {
-                            let inside: Vec<_> = stores
-                                .iter()
-                                .filter(|&&(_, offset, width, _)| {
-                                    offset + width as i64 > slot && offset < slot + size as i64
-                                })
-                                .collect();
-                            if inside.is_empty() {
-                                continue;
+                    }
+                    Op::Jump(_) | Op::Branch(_) | Op::Return | Op::Trap => {
+                        blocks.push((
+                            first.take().unwrap_or(insn.at)..insn.at,
+                            Vec::new(),
+                            std::mem::take(&mut stores),
+                        ));
+                    }
+                    Op::Store {
+                        src,
+                        pair,
+                        mem,
+                        size: width,
+                    } => {
+                        let value = |src: Operand| match state.operand(src) {
+                            flow::Value::Constant(value)
+                                if value == 0 || !matches!(src, Operand::Reg(Reg(32..=63))) =>
+                            {
+                                Ok(value)
                             }
-                            let unknown = inside.iter().find(|store| store.3.is_none()).map(|store| store.0);
-                            let past = inside
-                                .iter()
-                                .find(|store| store.1 < slot || (store.1 - slot) as usize + store.2 > size);
-                            let run = match (unplaced.first(), unknown, past) {
-                                (Some(&at), _, _) => Err(DefaultsError::UnknownStore { at }),
-                                (None, Some(at), _) => Err(DefaultsError::UnknownValue { at }),
-                                (None, None, Some(&&(at, offset, ..))) => Err(DefaultsError::PastEnd {
-                                    at,
-                                    offset: (offset - slot).max(0) as usize,
-                                    size,
-                                }),
-                                (None, None, None) => {
-                                    let mut bytes = vec![0u8; size];
-                                    let mut written = vec![false; size];
-                                    for &&(_, offset, width, value) in &inside {
-                                        let from = (offset - slot) as usize;
-                                        for byte in 0..width {
-                                            bytes[from + byte] =
-                                                value.unwrap_or_default().checked_shr(8 * byte as u32).unwrap_or(0)
-                                                    as u8;
-                                            written[from + byte] = true;
-                                        }
-                                    }
-                                    Ok(Defaults {
-                                        stores: block..site,
-                                        bytes,
-                                        written,
-                                    })
-                                }
-                            };
-                            runs.push((slot, run));
+                            _ => Err(DefaultsError::UnknownValue { at: insn.at }),
+                        };
+                        if let flow::Value::Stack(at) = state.address(mem, 0) {
+                            let width = usize::from(width);
+                            stores.push((insn.at, at, width, value(src)));
+                            stores.extend(
+                                pair.map(|pair| (insn.at, at + width as i64, width, value(Operand::Reg(pair)))),
+                            );
                         }
-                        held = [None; 32];
-                        zeroed = 0;
-                        stores.clear();
-                        unplaced.clear();
-                        block = site + 4;
+                    }
+                    Op::Other => {
+                        if let Some(mem) = insn.mem
+                            && let flow::Value::Stack(at) = state.address(mem, 0)
+                        {
+                            stores.push((insn.at, at, 1, Err(DefaultsError::UnknownStore { at: insn.at })));
+                        }
+                        stores.extend(
+                            (0..64)
+                                .filter(|&reg| insn.reads & Reg(reg).bit() != 0)
+                                .filter_map(|reg| stack(state.value(Reg(reg))))
+                                .map(|at| (insn.at, at, 1, Err(DefaultsError::Derived { at: insn.at }))),
+                        );
+                    }
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            match call {
+                Some((at, handed)) => blocks.push((first.unwrap_or(at)..at, handed, stores)),
+                None => blocks.extend(first.map(|first| (first..site, Vec::new(), stores))),
+            }
+            slots.sort_unstable();
+            slots.dedup();
+            for (range, handed, stores) in &blocks {
+                for &slot in &slots {
+                    let inside: Vec<_> = stores
+                        .iter()
+                        .filter(|&&(_, at, width, _)| at + width as i64 > slot && at < slot + size as i64)
+                        .collect();
+                    if inside.is_empty() {
                         continue;
                     }
-                    let base = |rn: u8| {
-                        if rn == 31 {
-                            Some(Held::Frame(0))
-                        } else {
-                            held[rn as usize]
-                        }
-                    };
-                    let value = |rt: u8, simd: bool| match (simd, rt) {
-                        (true, rt) => (zeroed >> rt & 1 == 1).then_some(0),
-                        (false, 31) => Some(0),
-                        (false, rt) => match held[rt as usize] {
-                            Some(Held::Value(value)) => Some(value),
-                            _ => None,
-                        },
-                    };
-                    let mut placed: Vec<(i64, usize, Option<u64>)> = Vec::new();
-                    let mut moved: Option<(u8, Option<Held>)> = None;
-                    match ins {
-                        Ins::Store {
-                            rt,
-                            rn,
-                            offset,
-                            size,
-                            mode,
-                            simd,
-                        } => {
-                            if let Some(Held::Frame(from)) = base(rn) {
-                                let address = if mode == Addressing::PostIndex {
-                                    from
-                                } else {
-                                    from + offset
-                                };
-                                placed.push((address, size as usize, value(rt, simd)));
-                                if mode != Addressing::Offset {
-                                    moved = Some((rn, Some(Held::Frame(from + offset))));
-                                }
+                    let mut bytes = vec![0u8; size];
+                    let mut written = vec![false; size];
+                    let run = inside
+                        .into_iter()
+                        .try_for_each(|(at, address, width, value)| {
+                            let value = value.clone()?;
+                            let offset = address - slot;
+                            if offset < 0 || offset as usize + width > size {
+                                return Err(DefaultsError::PastEnd {
+                                    at: *at,
+                                    offset: offset.max(0) as usize,
+                                    size,
+                                });
                             }
-                        }
-                        Ins::StorePair {
-                            rt,
-                            rt2,
-                            rn,
-                            offset,
-                            size,
-                            mode,
-                            simd,
-                        } => {
-                            if let Some(Held::Frame(from)) = base(rn) {
-                                let address = if mode == Addressing::PostIndex {
-                                    from
-                                } else {
-                                    from + offset
-                                };
-                                placed.push((address, size as usize, value(rt, simd)));
-                                placed.push((address + size as i64, size as usize, value(rt2, simd)));
-                                if mode != Addressing::Offset {
-                                    moved = Some((rn, Some(Held::Frame(from + offset))));
-                                }
+                            for byte in 0..*width {
+                                bytes[offset as usize + byte] = value.checked_shr(8 * byte as u32).unwrap_or(0) as u8;
+                                written[offset as usize + byte] = true;
                             }
+                            Ok(())
+                        })
+                        .and_then(|()| {
+                            handed
+                                .contains(&slot)
+                                .then_some(Defaults {
+                                    stores: range.clone(),
+                                    bytes,
+                                    written,
+                                })
+                                .ok_or(DefaultsError::NotHandedOn { at: range.end })
+                        });
+                    // The slot can be reused later for something else, so a block that fails only counts when none fills.
+                    match run {
+                        Ok(defaults) => found.push(defaults),
+                        Err(error) => {
+                            refused.get_or_insert(error);
                         }
-                        Ins::StoreIndexed { rn, .. } => {
-                            if matches!(base(rn), Some(Held::Frame(_))) {
-                                unplaced.push(at);
-                            }
-                        }
-                        Ins::Mov { rd, imm } => moved = Some((rd, Some(Held::Value(imm)))),
-                        Ins::Movk { rd, imm, shift } => {
-                            let merged = match held.get(rd as usize).copied().flatten() {
-                                Some(Held::Value(value)) => {
-                                    Some(Held::Value(value & !(0xffff << shift) | u64::from(imm) << shift))
-                                }
-                                _ => None,
-                            };
-                            moved = Some((rd, merged));
-                        }
-                        Ins::MovReg { rd, rm } => {
-                            moved = Some((
-                                rd,
-                                if rm == 31 {
-                                    Some(Held::Value(0))
-                                } else {
-                                    held[rm as usize]
-                                },
-                            ));
-                        }
-                        Ins::Add {
-                            rd,
-                            rn,
-                            imm,
-                            flags: false,
-                        } => {
-                            let sum = match base(rn) {
-                                Some(Held::Frame(from)) => Some(Held::Frame(from + imm)),
-                                Some(Held::Value(value)) => Some(Held::Value(value.wrapping_add(imm as u64))),
-                                None => None,
-                            };
-                            moved = Some((rd, sum));
-                        }
-                        _ => {}
-                    }
-                    stores.extend(
-                        placed
-                            .into_iter()
-                            .map(|(offset, width, value)| (at, offset, width, value)),
-                    );
-                    for register in 0..31u8 {
-                        if arm64::writes_gpr(word, register) {
-                            held[register as usize] = None;
-                        }
-                    }
-                    match ins {
-                        Ins::Load { rt, simd: true, .. } | Ins::LoadIndexed { rt, simd: true, .. } => {
-                            zeroed &= !(1 << rt)
-                        }
-                        Ins::LoadPair {
-                            rt, rt2, simd: true, ..
-                        } => zeroed &= !(1 << rt | 1 << rt2),
-                        Ins::Other => zeroed = 0,
-                        _ => {}
-                    }
-                    // ASM: movi vN.2d, #0
-                    if word & !0x1f == 0x6f00_e400 {
-                        zeroed |= 1 << (word & 0x1f);
-                    }
-                    if let Some((rd, value)) = moved.filter(|&(rd, _)| rd < 31) {
-                        held[rd as usize] = value;
-                    }
-                }
-            }
-            for (slot, run) in runs {
-                if !copied.contains(&slot) {
-                    continue;
-                }
-                match run {
-                    Ok(defaults) => found.push(defaults),
-                    Err(error) => {
-                        refused.get_or_insert(error);
                     }
                 }
             }
@@ -2116,25 +1281,7 @@ mod native {
             .collect();
         functions.sort_unstable();
         functions.dedup();
-        if image.arm64 {
-            return default_fill_arm64(image, &functions, size);
-        }
-        let arguments: &[Register] = match arguments::abi(image) {
-            Ok(arguments::Abi::SysV) => &[
-                Register::RDI,
-                Register::RSI,
-                Register::RDX,
-                Register::RCX,
-                Register::R8,
-                Register::R9,
-            ],
-            _ => &[Register::RCX, Register::RDX, Register::R8, Register::R9],
-        };
-        let functions: Vec<Vec<Instruction>> = functions
-            .into_iter()
-            .map(|(start, end)| decoded(image, start, end))
-            .collect();
-        default_fill(&functions, size, arguments)
+        default_fill(image, &functions, size)
     }
 
     // Newer ARM64 builds split the raw request from the typed wrappers. The
@@ -2199,11 +1346,10 @@ mod native {
             let Some((_, end)) = image.function_bounds(route) else {
                 continue;
             };
-            for ins in decoded(image, route, end).into_iter().take(20) {
-                if ins.code() != Code::Lea_r64_m || !ins.is_ip_rel_memory_operand() {
+            for insn in ops::code(image, route, end).into_iter().take(20) {
+                let Op::Address { target: address, .. } = insn.op else {
                     continue;
-                }
-                let address = ins.ip_rel_memory_address() as usize;
+                };
                 let Some(bytes) = image.read(address + 0x18, 8) else {
                     continue;
                 };
@@ -2223,30 +1369,33 @@ mod native {
                 let Some((start, end)) = image.function_bounds(site) else {
                     continue;
                 };
-                let code = decoded(image, start, end);
-                let Some(index) = code.iter().position(|ins| ins.ip() as usize == site) else {
-                    continue;
-                };
-                let Some(store) = code.get(index + 1) else { continue };
-                let output = store.memory_base();
-                let reads_method = code[..index].iter().any(|ins| {
-                    ins.code() == Code::Mov_r64_rm64
-                        && ins.memory_base() == Register::RDX
-                        && ins.memory_displacement64() == 0x10
+                let (mut reads_method, mut stores_data, mut stores_vtable) = (false, false, false);
+                flow::walk_with_output::<()>(image, start, end, |insn, state| {
+                    match insn.op {
+                        Op::Load { mem, size: 8, .. } => {
+                            reads_method |= state.load(mem, 0, 8)
+                                == (flow::Value::Loaded {
+                                    from: flow::Holder::Argument(1),
+                                    offset: 0x10,
+                                    size: 8,
+                                });
+                        }
+                        Op::Store { src, mem, size: 8, .. } => match (state.address(mem, 0), state.operand(src)) {
+                            (flow::Value::Output, flow::Value::Returned(_)) => stores_data = true,
+                            (
+                                flow::Value::Offset {
+                                    from: flow::Holder::Output,
+                                    offset: 8,
+                                },
+                                value,
+                            ) => stores_vtable |= value == flow::Value::Address(vtable),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    ControlFlow::Continue(())
                 });
-                let stores_data = code[..index].iter().rev().take(3).any(|ins| {
-                    ins.code() == Code::Mov_rm64_r64
-                        && ins.memory_base() == output
-                        && ins.memory_displacement64() == 0
-                        && ins.op1_register() == Register::RAX
-                });
-                if reads_method
-                    && stores_data
-                    && store.code() == Code::Mov_rm64_r64
-                    && store.memory_displacement64() == 8
-                    && store.op1_register() == code[index].op0_register()
-                    && arguments::forwards(image, start, 7).is_ok()
-                {
+                if reads_method && stores_data && stores_vtable && arguments::forwards(image, start, 7).is_ok() {
                     wrappers.push((start, vtable));
                 }
             }
@@ -2254,35 +1403,47 @@ mod native {
         wrappers
     }
 
+    fn drops_box(image: &Image, function: usize) -> bool {
+        let Some((start, end)) = image.function_bounds(function).filter(|&(start, _)| start == function) else {
+            return false;
+        };
+        let vtable = flow::Value::Loaded {
+            from: flow::Holder::Argument(0),
+            offset: 8,
+            size: 8,
+        };
+        let mut saved = None;
+        let (mut destructor, mut called, mut read) = (None, false, Vec::new());
+        flow::walk::<()>(image, start, end.min(start + 0x60), |insn, state| {
+            match insn.op {
+                Op::Load {
+                    dst,
+                    pair,
+                    mem,
+                    size: 8,
+                } if mem.base.is_some_and(|base| state.value(base) == vtable) => {
+                    if mem.accessed() == 0 {
+                        destructor = Some(state.load(mem, 0, 8));
+                        saved = Some(dst);
+                    }
+                    read.push(mem.accessed());
+                    read.extend(pair.map(|_| mem.accessed() + 8));
+                }
+                Op::Call(Target::Register(reg)) => called |= destructor == Some(state.value(reg)) || saved == Some(reg),
+                _ if saved.is_some_and(|reg| insn.writes & reg.bit() != 0) => saved = None,
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        called && read.contains(&8) && read.contains(&16)
+    }
+
     fn sysv_box_drop(image: &Image, routes: &[usize]) -> Result<usize, String> {
         let mut candidates: Vec<_> = routes.iter().flat_map(|&route| image.callees(route, CALLEES)).collect();
         candidates.sort_unstable();
         candidates.dedup();
         choose(candidates, Survivors::One, |candidate| {
-            let (start, end) = image.function_bounds(candidate).ok_or("Box drop outside image")?;
-            let code = decoded(image, start, end.min(start + 0x50));
-            let load = |ins: &Instruction, base: Register, offset| {
-                ins.code() == Code::Mov_r64_rm64
-                    && ins.memory_base() == base
-                    && ins.memory_index() == Register::None
-                    && ins.memory_displacement64() == offset
-            };
-            let vtable = code
-                .iter()
-                .find(|ins| load(ins, Register::RDI, 8))
-                .ok_or("Box drop does not load its vtable")?
-                .op0_register();
-            let destructor = code
-                .iter()
-                .find(|ins| load(ins, vtable, 0))
-                .ok_or("Box drop does not load its destructor")?
-                .op0_register();
-            if code
-                .iter()
-                .any(|ins| ins.mnemonic() == Mnemonic::Call && ins.op0_register() == destructor)
-                && code.iter().any(|ins| load(ins, vtable, 8))
-                && code.iter().any(|ins| load(ins, vtable, 16))
-            {
+            if drops_box(image, candidate) {
                 Ok(candidate)
             } else {
                 Err("Box drop does not invoke the destructor and load the allocation layout".to_owned())
@@ -2427,27 +1588,16 @@ mod native {
             let mut found: Vec<usize> = image
                 .callees(word(vtable).unwrap_or_default(), CALLEES)
                 .into_iter()
-                .filter(|&target| {
-                    let Some((from, to)) = image.function_bounds(target).filter(|&(from, _)| from == target) else {
-                        return false;
+                .map(|target| {
+                    let Some(bytes) = image.read(target, 12) else {
+                        return target;
                     };
-                    let insns = decoded_arm64(image, from, to.min(from + 0x60));
-                    let loads_vtable = insns.iter().any(|&(_, _, ins)| {
-                        matches!(
-                            ins,
-                            Ins::Load {
-                                rn: 0,
-                                offset: 8,
-                                size: 8,
-                                mode: Addressing::Offset,
-                                simd: false,
-                                ..
-                            }
-                        )
+                    let [first, second, third] = [0, 4, 8].map(|at| {
+                        arm64::decode(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()), target + at)
                     });
-                    let indirect_call = insns.iter().any(|&(_, _, ins)| matches!(ins, Ins::Blr(_)));
-                    loads_vtable && indirect_call
+                    arm64::veneer(first, second, third).unwrap_or(target)
                 })
+                .filter(|&target| drops_box(image, target))
                 .collect();
             found.sort_unstable();
             found.dedup();
@@ -2537,6 +1687,20 @@ mod native {
         })
     }
 
+    fn copied(insn: &ops::Insn, state: &flow::State) -> u64 {
+        match insn.op {
+            Op::Copy { count, size, .. } => match state.value(count) {
+                flow::Value::Constant(count) => count.saturating_mul(u64::from(size)),
+                _ => 0,
+            },
+            Op::Call(_) => match state.argument(2) {
+                flow::Value::Constant(size) => size,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
     pub(super) fn request_options(
         image: &Image,
         routes: &[usize],
@@ -2547,17 +1711,7 @@ mod native {
             .flat_map(|(start, end)| {
                 let mut out = Vec::new();
                 flow::walk_outlined(image, flow::Returns::InRegister, start, end, |insn, state| {
-                    let size = match insn.op {
-                        Op::Copy { count, size, .. } => match state.value(count) {
-                            flow::Value::Constant(count) => count.saturating_mul(u64::from(size)),
-                            _ => 0,
-                        },
-                        Op::Call(_) => match state.argument(2) {
-                            flow::Value::Constant(size) => size,
-                            _ => 0,
-                        },
-                        _ => 0,
-                    };
+                    let size = copied(insn, state);
                     if (0x180..=0x400).contains(&size) && size.is_multiple_of(8) {
                         out.push(size as usize);
                     }
@@ -2591,182 +1745,6 @@ mod native {
             .map_err(LayoutError::Defaults)
             .and_then(|defaults| Layout::new(shape, defaults));
         Ok((body, layout))
-    }
-
-    #[cfg(windows)]
-    pub(super) unsafe fn read_header_map(external: &External, map: *const u64) -> BTreeMap<String, String> {
-        let mut headers = BTreeMap::new();
-        let mut iter = [0usize; 4];
-        let start: extern "C-unwind" fn(*mut [usize; 4], *const u64) = std::mem::transmute(external.header_iter);
-        start(&mut iter, map);
-        let iter = iter.as_mut_ptr() as usize;
-        loop {
-            let mut pair = [0usize; 2];
-            eq_call_fat(iter, 0, 0, 0, 0, 0, external.header_next, &mut pair);
-            let [name, value] = pair;
-            if name == 0 {
-                break;
-            }
-            let mut text = [0usize; 2];
-            eq_call_fat(name, 0, 0, 0, 0, 0, external.header_name, &mut text);
-            let name = std::slice::from_raw_parts(text[0] as *const u8, text[1]);
-            let value = std::slice::from_raw_parts(*((value + 8) as *const *const u8), *((value + 16) as *const usize));
-            let value = String::from_utf8_lossy(value).into_owned();
-            headers
-                .entry(String::from_utf8_lossy(name).to_ascii_lowercase())
-                .and_modify(|joined: &mut String| {
-                    joined.push_str(", ");
-                    joined.push_str(&value);
-                })
-                .or_insert(value);
-        }
-        headers
-    }
-
-    // external_streaming.rs calls a foreign host the way external does: a default HttpRequest, inlined
-    // on some builds, then Client::execute right before box_drop frees its future, then the response drop.
-    #[cfg(windows)]
-    pub(super) fn resolve_external(image: &Image, box_drop: usize) -> Result<External, String> {
-        let first_call = |site: usize| {
-            let (start, end) = image.function_bounds(site)?;
-            let mut calls = image.calls_in(site, end).into_iter().map(|(_, target)| target);
-            calls.find(|target| !(start..end).contains(target))
-        };
-
-        let builder = image
-            .find(b"X-Installation-ID")
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .collect();
-        let builder = function(image, "header builder", builder)?;
-        let header_map = *image
-            .callees(builder, CALLEES)
-            .first()
-            .ok_or("HeaderMap::new not found")?;
-        let mut inserts: Vec<usize> = [&b"X-Installation-ID"[..], b"X-Fingerprint"]
-            .into_iter()
-            .flat_map(|name| image.find(name))
-            .flat_map(|at| image.lea_refs(at))
-            .filter_map(first_call)
-            .collect();
-        inserts.sort_unstable();
-        inserts.dedup();
-        let [insert] = inserts[..] else {
-            return Err(format!("header insert not unique ({} matches)", inserts.len()));
-        };
-
-        // The transport turns this message into its error with a helper that takes `(out, &str)`.
-        let mut messages: Vec<usize> = image
-            .find(b"a host file body needs the host's transport")
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .filter(|&site| {
-                decoded(image, site, site + 7)
-                    .first()
-                    .is_some_and(|lea| lea.op0_register() == Register::RDX)
-            })
-            .filter_map(first_call)
-            .collect();
-        messages.sort_unstable();
-        messages.dedup();
-        let message = match messages[..] {
-            [message] => message,
-            [] => return Err("transport error helper not found".to_owned()),
-            _ => {
-                return Err(format!(
-                    "transport error helper not unique ({} matches)",
-                    messages.len()
-                ));
-            }
-        };
-
-        let streaming = function(
-            image,
-            "external streaming poll",
-            image.column_refs(b"external_streaming.rs", 22),
-        )?;
-        let calls = image.callees(streaming, CALLEES);
-        let execute = match calls.iter().position(|&target| target == box_drop) {
-            Some(at) if at > 0 => calls[at - 1],
-            _ => return Err("Client::execute not found".to_owned()),
-        };
-        // ASM: the request is moved into execute with `mov ecx, size` and `rep movsb`, or `mov r8d, size` and memcpy.
-        let (start, end) = image
-            .function_bounds(streaming)
-            .ok_or("external streaming poll has no unwind info")?;
-        let code = decoded(image, start, end);
-        let call = code
-            .iter()
-            .position(|ins| ins.code() == Code::Call_rel32_64 && ins.near_branch_target() as usize == execute)
-            .ok_or("Client::execute call not found")?;
-        let size = code[call.saturating_sub(6)..call]
-            .iter()
-            .find(|ins| {
-                ins.code() == Code::Mov_r32_imm32 && matches!(ins.op0_register(), Register::ECX | Register::R8D)
-            })
-            .map(|ins| ins.immediate32() as usize);
-        if size != Some(HTTP_REQUEST * 8) {
-            return Err(format!(
-                "HttpRequest is {size:x?} bytes, expected {:#x}",
-                HTTP_REQUEST * 8
-            ));
-        }
-        // The response drop frees the HeaderMap and the body Vec, both also dropped directly there.
-        let mut drops: Vec<usize> = calls
-            .iter()
-            .copied()
-            .filter(|&target| match image.callees(target, CALLEES)[..] {
-                [map, vec] => calls.contains(&map) && calls.contains(&vec),
-                _ => false,
-            })
-            .collect();
-        drops.sort_unstable();
-        drops.dedup();
-        let [response_drop] = drops[..] else {
-            return Err(format!("response drop not unique ({} matches)", drops.len()));
-        };
-
-        // hyper's h1 encode calls write_headers (HeaderMap::iter, Iter::next, HeaderName::as_str,
-        // Vec::extend) and its title case twin, which starts with the same three. Encode calls extend too.
-        let encode = function(image, "hyper encode", image.column_refs(b"h1/role.rs", 13))?;
-        let encode_calls = image.callees(encode, CALLEES);
-        let lists: Vec<Vec<usize>> = encode_calls
-            .iter()
-            .map(|&target| {
-                image
-                    .callees(target, CALLEES)
-                    .into_iter()
-                    .fold(Vec::new(), |mut calls, call| {
-                        if !calls.contains(&call) {
-                            calls.push(call);
-                        }
-                        calls
-                    })
-            })
-            .collect();
-        let mut writers: Vec<&Vec<usize>> = lists
-            .iter()
-            .filter(|calls| {
-                calls.len() == 4
-                    && encode_calls.contains(&calls[3])
-                    && lists.iter().any(|twin| twin.len() > 4 && twin[..3] == calls[..3])
-            })
-            .collect();
-        writers.sort_unstable();
-        writers.dedup();
-        let [writer] = writers[..] else {
-            return Err(format!("write_headers not unique ({} matches)", writers.len()));
-        };
-        Ok(External {
-            execute,
-            header_map,
-            insert,
-            transport_error: message,
-            response_drop,
-            header_iter: writer[0],
-            header_next: writer[1],
-            header_name: writer[2],
-        })
     }
 
     extern "C-unwind" fn spawn_detour(
@@ -2819,20 +1797,14 @@ mod native {
         options[at / 8..at / 8 + words.len()].copy_from_slice(words);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn put_body(
         options: &mut [u64],
         layout: &Layout,
         content_type: &'static str,
-        body: &'static [u8],
+        body: Vec<u8>,
         static_bytes: StaticBytesVtable,
     ) {
-        let bytes = RawBytes {
-            vtable: static_bytes.0,
-            ptr: body.as_ptr() as usize,
-            len: body.len(),
-            data: 0,
-        };
+        let bytes = SharedBody::new(body, static_bytes.body_vtable()).into_bytes();
         put_raw_body(options, layout, content_type, bytes);
     }
 
@@ -2929,7 +1901,7 @@ mod native {
         }
     }
 
-    unsafe fn drop_future(future: &mut Option<[usize; 2]>) {
+    pub(crate) unsafe fn drop_future(future: &mut Option<[usize; 2]>) {
         if let Some(future) = future.take() {
             let native = NATIVE.get().and_then(|native| native.as_ref().ok()).unwrap();
             let drop: extern "C-unwind" fn(*const [usize; 2]) = std::mem::transmute(native.box_drop);
@@ -2963,9 +1935,9 @@ mod native {
                 let route = request.route.as_ptr() as usize;
                 let len = request.route.len();
                 let options = request.options.as_ptr() as usize;
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                 {
-                    // SAFETY: the Linux locator verifies the indirect return and
+                    // SAFETY: the SysV locator verifies the indirect return and
                     // the six request inputs. The third output word is a typed
                     // response projection, which the raw response poll does not use.
                     let send: extern "C-unwind" fn(*mut [usize; 3], usize, usize, usize, usize, usize, usize) =
@@ -2974,7 +1946,7 @@ mod native {
                     send(&mut returned, client, method, route, len, 0, options);
                     future.copy_from_slice(&returned[..2]);
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(any(windows, target_os = "macos", target_arch = "aarch64"))]
                 {
                     eq_call_fat(client, method, route, len, 0, options, native.send_bytes, &mut future);
                     if let Some(vtable) = native.send_vtable {
@@ -3056,105 +2028,6 @@ mod native {
         let bytes = copy(data, ptr, len);
         drop_body(data, ptr, len);
         bytes
-    }
-
-    #[cfg(windows)]
-    unsafe extern "C-unwind" fn poll_fetch(data: *mut Fetch, cx: *mut c_void) -> u8 {
-        let fetch = &mut *data;
-        let (Some(Ok(native)), Some(Ok(external))) = (NATIVE.get(), EXTERNAL.get()) else {
-            return 0;
-        };
-        let future = match fetch.future {
-            Some(future) => future,
-            None => {
-                let mut request = [0u64; HTTP_REQUEST];
-                let new: extern "C-unwind" fn(*mut u64) -> *mut u64 = std::mem::transmute(external.header_map);
-                new(request.as_mut_ptr());
-                let insert: extern "C-unwind" fn(*mut u64, *const u8, usize, *const u8, usize) =
-                    std::mem::transmute(external.insert);
-                for (name, value) in &fetch.headers {
-                    insert(
-                        request.as_mut_ptr(),
-                        name.as_ptr(),
-                        name.len(),
-                        value.as_ptr(),
-                        value.len(),
-                    );
-                }
-                // Phoenix frees the URL, so it has to come from Phoenix's allocator.
-                let transport_error: extern "C-unwind" fn(*mut u64, *const u8, usize) -> *mut u64 =
-                    std::mem::transmute(external.transport_error);
-                let mut error = [0u64; 4];
-                transport_error(error.as_mut_ptr(), fetch.url.as_ptr(), fetch.url.len());
-                put_words(&mut request, 0x98, &error[..3]);
-                // The rest of Phoenix's default request: no timeouts, and the flag at +0x13a set.
-                put_words(&mut request, 0xb8, &[0xffff_ffff]);
-                put_words(&mut request, 0xc8, &[0xffff_ffff]);
-                put_words(&mut request, 0x138, &[1 << 16]);
-                put_words(&mut request, 0xd0, &[fetch.method, 0, 0]);
-                if let Some(bytes) = fetch.body.take() {
-                    let body = SharedBody::new(bytes, native.static_bytes.body_vtable()).into_bytes();
-                    put_words(&mut request, 0x60, &[1]);
-                    put_words(&mut request, 0x68, &body.words());
-                }
-                let mut future = [0usize; 2];
-                let request = request.as_mut_ptr() as usize;
-                eq_call_fat(fetch.client, request, 0, 0, 0, 0, external.execute, &mut future);
-                fetch.future = Some(future);
-                future
-            }
-        };
-        let mut out = [0u64; 16];
-        #[cfg(target_arch = "aarch64")]
-        {
-            let poll = *((future[1] + 0x18) as *const usize);
-            arm64::call_sret(
-                poll,
-                out.as_mut_ptr().cast(),
-                [future[0], cx as usize, 0, 0, 0, 0, 0, 0],
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let poll: extern "C-unwind" fn(*mut u64, usize, *mut c_void) =
-                std::mem::transmute(*((future[1] + 0x18) as *const usize));
-            poll(out.as_mut_ptr(), future[0], cx);
-        }
-        if out[0] == PENDING {
-            return 1;
-        }
-        drop_future(&mut fetch.future);
-        // Transport output: -1 an error at +8, leaked since its drop is not located. Else
-        // HeaderMap +0, body Vec cap +0x60, ptr +0x68, len +0x70, status +0x78.
-        let result = if out[0] == u64::MAX {
-            Err("the request failed".to_owned())
-        } else {
-            const BODY_LIMIT: usize = 32 << 20;
-            let body = (out[14] as usize <= BODY_LIMIT)
-                .then(|| std::slice::from_raw_parts(out[13] as *const u8, out[14] as usize).to_vec());
-            let status = out[15] as u16;
-            let headers = read_header_map(external, out.as_ptr());
-            let drop: extern "C-unwind" fn(*mut u64) = std::mem::transmute(external.response_drop);
-            drop(out.as_mut_ptr());
-            match body {
-                Some(bytes) => Ok(Response {
-                    status,
-                    headers,
-                    text: String::from_utf8_lossy(&bytes).into_owned(),
-                    bytes,
-                }),
-                None => Err(format!("the response is larger than {} MiB", BODY_LIMIT >> 20)),
-            }
-        };
-        settle(fetch.done.take(), result);
-        0
-    }
-
-    #[cfg(windows)]
-    unsafe extern "C-unwind" fn drop_fetch(data: *mut Fetch) {
-        let mut fetch = Box::from_raw(data);
-        drop_future(&mut fetch.future);
-        settle(fetch.done.take(), Err("the request was cancelled".to_owned()));
     }
 
     fn loaded() -> Option<&'static Native> {
@@ -3283,71 +2156,6 @@ mod native {
             done: Some(done),
         }));
         unsafe { spawn_future(native, request as usize, &FUTURE_VTABLE as *const FutureVtable as usize) };
-    }
-
-    #[cfg(windows)]
-    pub fn external(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
-        let Some(native) = loaded() else {
-            return done(Err("RestAPI is not available on this Discord build".to_owned()));
-        };
-        let external = EXTERNAL.get_or_init(|| {
-            let external = IMAGE
-                .get()
-                .ok_or_else(|| "host image not found".to_owned())
-                .and_then(|&(base, size)| {
-                    let image = Image::loaded(base, size);
-                    let res = resolve_external(&image, native.box_drop);
-                    image.release_tables();
-                    crate::utils::sys::release_memory_pressure();
-                    if res.is_ok() {
-                        crate::save_delayed_answers(image);
-                    }
-                    res
-                });
-            if let Err(err) = &external {
-                log(&format!("rest: {err}"));
-            }
-            external
-        });
-        if external.is_err() {
-            return done(Err("RestAPI is not available on this Discord build".to_owned()));
-        }
-        let core = CORE.load(Ordering::Acquire);
-        if core == 0 {
-            return done(Err("Discord is not ready yet".to_owned()));
-        }
-        let Some(method) = method(request) else {
-            return done(Err("unsupported method".to_owned()));
-        };
-        let mut headers: Vec<(String, String)> = request["headers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
-            .collect();
-        // GitHub's API refuses requests without a User-Agent.
-        let content_type = body.as_ref().map(|&(_, kind)| ("Content-Type", kind));
-        for (name, value) in [("User-Agent", "Kittycord")].into_iter().chain(content_type) {
-            if !headers.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
-                headers.push((name.to_owned(), value.to_owned()));
-            }
-        }
-        let fetch = Box::into_raw(Box::new(Fetch {
-            client: core + native.token.client,
-            method,
-            url: request["path"].as_str().unwrap_or_default().to_owned(),
-            headers,
-            body: body.map(|(bytes, _)| bytes),
-            future: None,
-            done: Some(done),
-        }));
-        unsafe {
-            spawn_future(
-                native,
-                fetch as usize,
-                &FETCH_VTABLE as *const FutureVtable<Fetch> as usize,
-            )
-        };
     }
 
     #[cfg(test)]
@@ -3623,7 +2431,7 @@ mod external_url_tests {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod tests {
     #[test]
     fn a_reply_handler_that_panics_does_not_unwind_into_its_caller() {
@@ -3658,10 +2466,7 @@ mod tests {
     #[cfg(windows)]
     use std::ffi::c_void;
 
-    use iced_x86::{Instruction, Register};
-
     use super::native::{Defaults, DefaultsError, Field, Layout, LayoutError, Shape};
-    #[cfg(windows)]
     use crate::utils::image::Image;
     use crate::utils::pins::{Count, Offset, Pins, Size};
 
@@ -3745,25 +2550,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn locates_external_functions() {
-        let Some((_memory, image)) = crate::utils::image::testing::load("KITTYCORD_TEST_PE") else {
-            return;
-        };
-        let native = super::native::resolve(&image).unwrap();
-        let external = super::native::resolve_external(&image, native.box_drop).unwrap();
-        let mut pins = Pins::open(&image, "rest.external");
-        pins.address("execute", external.execute);
-        pins.address("header_map", external.header_map);
-        pins.address("insert", external.insert);
-        pins.address("transport_error", external.transport_error);
-        pins.address("response_drop", external.response_drop);
-        pins.address("header_iter", external.header_iter);
-        pins.address("header_next", external.header_next);
-        pins.address("header_name", external.header_name);
-    }
-
     #[test]
     fn locates_the_request_options_and_phoenixs_defaults_for_them() {
         for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
@@ -3843,16 +2629,8 @@ mod tests {
         }
     }
 
-    const WIN64: &[Register] = &[Register::RCX, Register::RDX, Register::R8, Register::R9];
-    const SYSV: &[Register] = &[
-        Register::RDI,
-        Register::RSI,
-        Register::RDX,
-        Register::RCX,
-        Register::R8,
-        Register::R9,
-    ];
-
+    // ASM: lea rbp, [rsp+0x100]
+    const FRAME: &[u8] = &[0x48, 0x8d, 0xac, 0x24, 0x00, 0x01, 0x00, 0x00];
     // ASM: xor eax, eax
     const XOR_EAX: &[u8] = &[0x31, 0xc0];
     // ASM: mov byte ptr [r10+0x328], al
@@ -3909,10 +2687,6 @@ mod tests {
     const OVERWRITE_BASE: &[u8] = &[0x48, 0x89, 0xda];
     // ASM: lea rbx, [rbp-0x50] then mov qword ptr [rbx], 2
     const FILL_THROUGH_RBX: &[u8] = &[0x48, 0x8d, 0x5d, 0xb0, 0x48, 0xc7, 0x03, 0x02, 0x00, 0x00, 0x00];
-    // ASM: mov al, 1 then mov byte ptr [rdx+0x280], al
-    const PARTIAL_AL: &[u8] = &[0xb0, 0x01, 0x88, 0x82, 0x80, 0x02, 0x00, 0x00];
-    // ASM: mov byte ptr [rdx+0x280], ah
-    const FROM_AH: &[u8] = &[0x88, 0xa2, 0x80, 0x02, 0x00, 0x00];
     // ASM: mov ecx, -1 then mov qword ptr [rdx+8], rcx
     const ECX_ALL_ONES: &[u8] = &[0xb9, 0xff, 0xff, 0xff, 0xff, 0x48, 0x89, 0x4a, 0x08];
     // ASM: mov rdx, qword ptr [rbp] then and qword ptr [rdx], 0
@@ -3921,34 +2695,38 @@ mod tests {
     const JMP_RAX: &[u8] = &[0xff, 0xe0];
     // ASM: call +0
     const CALL: &[u8] = &[0xe8, 0x00, 0x00, 0x00, 0x00];
-    // ASM: lea rdx, [rbp-0x50] then mov ecx, 0x290 then mov rdi, rdx then rep movsb
-    const COPY_290: &[u8] = &[
-        0x48, 0x8d, 0x55, 0xb0, 0xb9, 0x90, 0x02, 0x00, 0x00, 0x48, 0x89, 0xd7, 0xf3, 0xa4,
-    ];
 
-    fn decoded(code: &[&[u8]]) -> Vec<Instruction> {
-        iced_x86::Decoder::with_ip(64, &code.concat(), 0x1000, iced_x86::DecoderOptions::NONE)
-            .into_iter()
-            .collect()
+    // ASM: lea rdx, [rbp-0x50] then mov ecx, size then mov rdi, rdx then rep movsb
+    fn copy(size: usize) -> Vec<u8> {
+        let mut copy = vec![0x48, 0x8d, 0x55, 0xb0, 0xb9];
+        copy.extend((size as u32).to_le_bytes());
+        copy.extend([0x48, 0x89, 0xd7, 0xf3, 0xa4]);
+        copy
     }
 
-    fn run(code: &[&[u8]], size: usize) -> Result<Option<Defaults>, DefaultsError> {
+    fn x86(header: &[u8], code: &[&[u8]]) -> (Vec<u8>, Image, (usize, usize)) {
+        let mut memory = header.to_vec();
+        memory.resize(0x40, 0);
+        memory.extend(FRAME);
+        memory.extend(code.concat());
+        let image = Image::new(memory.as_ptr() as usize, memory.len());
+        let function = (image.base + 0x40, image.base + memory.len());
+        (memory, image, function)
+    }
+
+    fn run(code: &[&[u8]], size: usize) -> (Result<Defaults, DefaultsError>, usize) {
+        let copy = copy(size);
         let mut code = code.to_vec();
-        code.push(CALL);
-        run_to_its_end(&code, size)
-    }
-
-    fn run_to_its_end(code: &[&[u8]], size: usize) -> Result<Option<Defaults>, DefaultsError> {
-        let block = decoded(code);
-        let lea = block
-            .iter()
-            .position(|ins| ins.code() == iced_x86::Code::Lea_r64_m)
-            .unwrap();
-        super::native::emulate(&block, lea, size, WIN64)
+        code.extend([CALL, &copy]);
+        let (_memory, image, function) = x86(b"MZ", &code);
+        (
+            super::native::default_fill(&image, &[function], size),
+            function.0 + FRAME.len(),
+        )
     }
 
     fn located(code: &[&[u8]]) -> Defaults {
-        run(code, 0x290).unwrap().unwrap()
+        run(code, 0x290).0.unwrap()
     }
 
     const FILL: [&[u8]; 8] = [
@@ -3974,18 +2752,22 @@ mod tests {
 
     #[test]
     fn models_the_stores_of_a_saved_messages_fill() {
-        let defaults = located(&[
-            XOR_EAX,
-            OTHER_BASE,
-            LEA_RDX,
-            TAG,
-            LIST,
-            ZEROED,
-            CONTENT_TYPE_NONE,
-            DWORD_NONE,
-            FLAGS_280,
-            RETRIES,
-        ]);
+        let (defaults, at) = run(
+            &[
+                XOR_EAX,
+                OTHER_BASE,
+                LEA_RDX,
+                TAG,
+                LIST,
+                ZEROED,
+                CONTENT_TYPE_NONE,
+                DWORD_NONE,
+                FLAGS_280,
+                RETRIES,
+            ],
+            0x290,
+        );
+        let defaults = defaults.unwrap();
         let mut expected = vec![(0, 2)];
         expected.extend((1..8).map(|at| (at, 0)));
         expected.push((0xd8, 8));
@@ -3994,70 +2776,87 @@ mod tests {
         expected.extend((0x218..0x21c).map(|at| (at, 0xff)));
         expected.extend([(0x280, 0), (0x28c, 2)]);
         assert_eq!(defaults.written().collect::<Vec<_>>(), expected);
-        assert_eq!(defaults.stores, 0x1000..0x1044);
+        assert_eq!(defaults.stores, at - FRAME.len()..at + 0x44);
     }
 
     #[test]
     fn a_block_with_no_store_through_the_slot_is_not_a_fill() {
-        assert_eq!(run(&[XOR_EAX, LEA_RDX, OTHER_BASE], 0x290), Ok(None));
+        assert_eq!(
+            run(&[XOR_EAX, LEA_RDX, OTHER_BASE], 0x290).0,
+            Err(DefaultsError::NotFound)
+        );
     }
 
     #[test]
     fn a_store_past_the_options_size_refuses() {
-        let refused = run(&[LEA_RDX, TAG, RETRIES], 0x28c);
+        let (refused, at) = run(&[LEA_RDX, TAG, CONTENT_TYPE_NONE], 0x17c);
         assert_eq!(
             refused,
             Err(DefaultsError::PastEnd {
-                at: 0x100b,
-                offset: 0x28c,
-                size: 0x28c
+                at: at + 0xb,
+                offset: 0x178,
+                size: 0x17c
             })
         );
         assert_eq!(
-            refused.unwrap_err().to_string(),
-            "request defaults: the store at 0x100b writes at 0x28c, past the 0x28c byte options"
+            DefaultsError::PastEnd {
+                at: 0x100b,
+                offset: 0x178,
+                size: 0x17c
+            }
+            .to_string(),
+            "request defaults: the store at 0x100b writes at 0x178, past the 0x17c byte options"
         );
     }
 
     #[test]
     fn an_instruction_the_emulation_does_not_know_refuses_with_its_address() {
-        let refused = run(&[LEA_RDX, TAG, ADD], 0x290);
-        assert_eq!(refused, Err(DefaultsError::UnknownStore { at: 0x100b }));
+        let (refused, at) = run(&[LEA_RDX, TAG, ADD], 0x290);
+        assert_eq!(refused, Err(DefaultsError::UnknownStore { at: at + 0xb }));
         assert_eq!(
-            LayoutError::Defaults(refused.unwrap_err()).to_string(),
+            LayoutError::Defaults(DefaultsError::UnknownStore { at: 0x100b }).to_string(),
             "request defaults: unknown store at 0x100b"
         );
     }
 
     #[test]
     fn a_register_the_emulation_does_not_know_refuses_with_its_address() {
-        assert_eq!(
-            run(&[LEA_RDX, UNSET_RCX], 0x290),
-            Err(DefaultsError::UnknownValue { at: 0x1004 })
-        );
+        let (refused, at) = run(&[LEA_RDX, UNSET_RCX], 0x290);
+        assert_eq!(refused, Err(DefaultsError::UnknownValue { at: at + 4 }));
     }
 
     #[test]
-    fn a_run_with_two_base_registers_refuses() {
-        assert_eq!(
-            run(&[LEA_RDX, TAG, SECOND_REGISTER], 0x290),
-            Err(DefaultsError::TwoBases { at: 0x100e })
-        );
-        assert_eq!(
-            run(&[LEA_RDX, TAG, THROUGH_FRAME], 0x290),
-            Err(DefaultsError::TwoBases { at: 0x100b })
-        );
+    fn stores_through_another_register_or_the_frame_land_in_the_options() {
+        for other in [SECOND_REGISTER, THROUGH_FRAME] {
+            let written: Vec<(usize, u8)> = located(&[LEA_RDX, TAG, other]).written().collect();
+            assert_eq!(
+                written[8..],
+                (8..16).map(|at| (at, 0)).collect::<Vec<_>>(),
+                "{other:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn follows_a_pointer_made_from_the_options() {
+        for (derived, offset, byte) in [
+            (LEA_FROM_BASE, 0x240, 0xff),
+            (LEA_INSIDE_SLOT, 0x240, 0xff),
+            (PUSH_BASE, 0, 0),
+        ] {
+            let written: Vec<(usize, u8)> = located(&[LEA_RDX, derived]).written().collect();
+            assert_eq!(
+                written,
+                (offset..offset + 8).map(|at| (at, byte)).collect::<Vec<_>>(),
+                "{derived:02x?}"
+            );
+        }
     }
 
     #[test]
     fn a_pointer_made_from_the_options_that_is_not_followed_refuses() {
-        for derived in [LEA_FROM_BASE, LEA_INSIDE_SLOT, ADD_TO_BASE, XCHG_BASE, PUSH_BASE] {
-            assert_eq!(
-                run(&[LEA_RDX, derived], 0x290),
-                Err(DefaultsError::Derived { at: 0x1004 }),
-                "{derived:02x?}"
-            );
-        }
+        let (refused, at) = run(&[LEA_RDX, XCHG_BASE], 0x290);
+        assert_eq!(refused, Err(DefaultsError::Derived { at: at + 4 }));
         assert_eq!(
             DefaultsError::Derived { at: 0x1004 }.to_string(),
             "request defaults: the instruction at 0x1004 makes a pointer from the options that is not followed"
@@ -4066,27 +2865,27 @@ mod tests {
 
     #[test]
     fn a_run_that_is_not_handed_on_in_a_call_refuses() {
-        assert_eq!(
-            run_to_its_end(&[LEA_RDX, TAG, JMP_RAX], 0x290),
-            Err(DefaultsError::NotHandedOn { at: 0x100b })
-        );
-        assert_eq!(
-            run_to_its_end(&[LEA_RDX, TAG], 0x290),
-            Err(DefaultsError::NotHandedOn { at: 0x1004 })
-        );
-        assert_eq!(
-            run(&[LEA_RDX, TAG, OVERWRITE_BASE], 0x290),
-            Err(DefaultsError::NotHandedOn { at: 0x100e })
-        );
-        assert_eq!(
-            run(&[FILL_THROUGH_RBX], 0x290),
-            Err(DefaultsError::NotHandedOn { at: 0x100b })
-        );
-        let jumped = decoded(&[JMP_RAX, XOR_EAX, LEA_RDX, TAG, JMP_RAX, COPY_290]);
-        assert_eq!(
-            super::native::default_fill(&[jumped], 0x290, WIN64),
-            Err(DefaultsError::NotHandedOn { at: 0x100f })
-        );
+        let copy = copy(0x290);
+        for (code, end) in [
+            (&[LEA_RDX, TAG, JMP_RAX, &copy][..], 0xb),
+            (&[JMP_RAX, XOR_EAX, LEA_RDX, TAG, JMP_RAX, &copy], 0xf),
+        ] {
+            let (_memory, image, function) = x86(b"MZ", code);
+            assert_eq!(
+                super::native::default_fill(&image, &[function], 0x290),
+                Err(DefaultsError::NotHandedOn {
+                    at: function.0 + FRAME.len() + end
+                })
+            );
+        }
+        for (code, end) in [
+            (&[LEA_RDX, TAG, OVERWRITE_BASE][..], 0xe),
+            (&[FILL_THROUGH_RBX], 0xb),
+            (&[LEA_RDX, ADD_TO_BASE], 0xc),
+        ] {
+            let (refused, at) = run(code, 0x290);
+            assert_eq!(refused, Err(DefaultsError::NotHandedOn { at: at + end }));
+        }
         assert_eq!(
             DefaultsError::NotHandedOn { at: 0x100f }.to_string(),
             "request defaults: the run of stores ends at 0x100f without a call that takes the options"
@@ -4095,24 +2894,17 @@ mod tests {
 
     #[test]
     fn options_in_rsi_are_handed_on_only_under_the_system_v_abi() {
-        let block = decoded(&[LEA_RSI, TAG_RSI, CALL]);
-        let found = super::native::emulate(&block, 0, 0x290, SYSV).unwrap().unwrap();
+        let copy = copy(0x290);
+        let code = [LEA_RSI, TAG_RSI, CALL, &copy];
+        let (_memory, sysv, function) = x86(&[], &code);
+        let found = super::native::default_fill(&sysv, &[function], 0x290).unwrap();
         assert_eq!(found.written().next(), Some((0, 2)));
+        let (_memory, win64, function) = x86(b"MZ", &code);
         assert_eq!(
-            super::native::emulate(&block, 0, 0x290, WIN64),
-            Err(DefaultsError::NotHandedOn { at: 0x100b })
-        );
-    }
-
-    #[test]
-    fn a_partly_written_register_is_not_a_known_value() {
-        assert_eq!(
-            run(&[LEA_RDX, XOR_EAX, PARTIAL_AL], 0x290),
-            Err(DefaultsError::UnknownValue { at: 0x1008 })
-        );
-        assert_eq!(
-            run(&[LEA_RDX, XOR_EAX, FROM_AH], 0x290),
-            Err(DefaultsError::UnknownValue { at: 0x1006 })
+            super::native::default_fill(&win64, &[function], 0x290),
+            Err(DefaultsError::NotHandedOn {
+                at: function.0 + FRAME.len() + 0xb
+            })
         );
     }
 
@@ -4136,31 +2928,35 @@ mod tests {
 
     #[test]
     fn a_register_that_no_longer_holds_the_options_is_not_a_store() {
-        assert_eq!(run(&[LEA_RDX, RELOAD_BASE], 0x290), Ok(None));
+        assert_eq!(run(&[LEA_RDX, RELOAD_BASE], 0x290).0, Err(DefaultsError::NotFound));
     }
 
     #[test]
     fn a_block_that_takes_the_slot_twice_is_one_fill() {
-        let code = decoded(&[JMP_RAX, XOR_EAX, LEA_RDX, TAG, LEA_RDX, TAG, CALL, COPY_290]);
-        let defaults = super::native::default_fill(&[code], 0x290, WIN64).unwrap();
-        assert_eq!(defaults.stores, 0x1002..0x101a);
+        let copy = copy(0x290);
+        let (_memory, image, function) = x86(b"MZ", &[JMP_RAX, XOR_EAX, LEA_RDX, TAG, LEA_RDX, TAG, CALL, &copy]);
+        let defaults = super::native::default_fill(&image, &[function], 0x290).unwrap();
+        let at = function.0 + FRAME.len();
+        assert_eq!(defaults.stores, at + 2..at + 0x1a);
     }
 
     #[test]
     fn finds_the_fill_by_the_copy_of_its_slot_with_the_options_size() {
-        let function = decoded(&[JMP_RAX, XOR_EAX, LEA_RDX, TAG, CALL, COPY_290]);
-        let found = super::native::default_fill(std::slice::from_ref(&function), 0x290, WIN64).unwrap();
-        assert_eq!(found.stores, 0x1002..0x100f);
+        let copy = copy(0x290);
+        let (_memory, image, function) = x86(b"MZ", &[JMP_RAX, XOR_EAX, LEA_RDX, TAG, CALL, &copy]);
+        let found = super::native::default_fill(&image, &[function], 0x290).unwrap();
+        let at = function.0 + FRAME.len();
+        assert_eq!(found.stores, at + 2..at + 0xf);
         assert_eq!(
-            super::native::default_fill(std::slice::from_ref(&function), 0x298, WIN64),
+            super::native::default_fill(&image, &[function], 0x298),
             Err(DefaultsError::NotFound)
         );
         assert_eq!(
-            super::native::default_fill(&[function.clone(), function], 0x290, WIN64),
+            super::native::default_fill(&image, &[function, function], 0x290),
             Err(DefaultsError::NotUnique(2))
         );
         assert_eq!(
-            super::native::default_fill(&[], 0x1008, WIN64),
+            super::native::default_fill(&image, &[], 0x1008),
             Err(DefaultsError::TooLarge(0x1008))
         );
     }
@@ -4181,7 +2977,8 @@ mod tests {
         words.extend(run);
         words.extend([crate::utils::arm64::NOP; 32]);
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        let image = crate::utils::image::Image::new(code.as_ptr() as usize, code.len());
+        let mut image = crate::utils::image::Image::new(code.as_ptr() as usize, code.len());
+        image.arm64 = true;
         let start = image.base + 4 * 13;
         (code, image, start)
     }
@@ -4206,7 +3003,7 @@ mod tests {
             bl(6, 11),
         ];
         let (_code, image, start) = arm64_fill(&words);
-        let found = super::native::default_fill_arm64(&image, &[(start, start + 4 * words.len())], 0x218).unwrap();
+        let found = super::native::default_fill(&image, &[(start, start + 4 * words.len())], 0x218).unwrap();
         let mut expected: Vec<(usize, u8)> = (0xc0..0xc8).map(|at| (at, 0)).collect();
         expected.push((0xc8, 8));
         expected.extend((0xc9..0xd0).map(|at| (at, 0)));
@@ -4228,7 +3025,7 @@ mod tests {
         ];
         let (_code, image, start) = arm64_fill(&words);
         assert_eq!(
-            super::native::default_fill_arm64(&image, &[(start, start + 4 * words.len())], 0x218),
+            super::native::default_fill(&image, &[(start, start + 4 * words.len())], 0x218),
             Err(DefaultsError::UnknownValue { at: start })
         );
     }
@@ -4247,7 +3044,7 @@ mod tests {
         for words in [returned, not_copied] {
             let (_code, image, start) = arm64_fill(&words);
             assert_eq!(
-                super::native::default_fill_arm64(&image, &[(start, start + 4 * words.len())], 0x218),
+                super::native::default_fill(&image, &[(start, start + 4 * words.len())], 0x218),
                 Err(DefaultsError::NotFound)
             );
         }

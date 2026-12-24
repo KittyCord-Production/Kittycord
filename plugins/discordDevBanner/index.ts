@@ -1,7 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
-import * as Storage from "@api/Storage";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { getDebugInfo, showToast } from "@utils/native";
+import { getDebugInfo } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const FMT_KEY = "format";
@@ -30,66 +29,81 @@ function formatBanner(template: string): string {
         .replace(/\{clientVersion\}/g, info?.equicordVersion || "dev")
         .replace(/\{electronVersion\}/g, "N/A (GPUI)")
         .replace(/\{chromiumVersion\}/g, "N/A (GPUI)")
-        .replace(/\{os\}/g, info?.os || "unknown")
-        .replace(/\{arch\}/g, info?.arch || "unknown")
         .replace(/\\n|\{newline\}/g, "\n");
 }
+
+const settingVariables = [
+    "Discord Variables:",
+    "{discordIcon} - Discord icon",
+    "{devbannerIcon} - Dev banner icon",
+    "{buildChannel} - Discord build channel (e.g. Stable)",
+    "{buildNumber} - Discord build number (e.g. 123456)",
+    "{buildHash} - Discord build hash (e.g. 123456789)",
+    "",
+    "Kittycord Variables:",
+    "{kittycordIcon} - Kittycord icon",
+    "{kittycordName} - Kittycord",
+    "{kittycordVersion} - Version of Kittycord (e.g. 1.0.0)",
+    "{kittycordHash} - Kittycord build hash (e.g. 123456789)",
+    "{kittycordPlatform} - Platform Kittycord is running on (e.g. windows/x86_64)",
+    "",
+    "Client Variables:",
+    "{clientIcon} - Desktop icon",
+    "{clientName} - The name of your current client",
+    "{clientVersion} - Version of your client (e.g. 1.0.0)",
+    "",
+    "Electron Variables:",
+    "{electronIcon} - Electron icon",
+    "{electronVersion} - Electron runtime version (e.g. 25.0.0)",
+    "",
+    "Chromium Variables:",
+    "{chromiumIcon} - Chromium icon",
+    "{chromiumVersion} - Chromium engine version (e.g. 125.0.0.0)",
+    "",
+    "Miscellaneous Variables:",
+    "{newline} or \\n - Newline character",
+    "",
+];
 
 const settings = definePluginSettings({
     format: {
         type: OptionType.COMPONENT,
-        description: "Developer banner format template",
+        default: DEFAULT_FMT as string,
         restartNeeded: true,
         render(): Equicord.UiNode {
-            const current = Storage.get<string>(FMT_KEY, DEFAULT_FMT);
+            const current = settings.store.format;
             return {
                 type: "stack",
                 gap: 8,
                 children: [
                     {
-                        type: "card",
-                        gap: 4,
-                        padding: 10,
-                        bordered: true,
-                        children: [
-                            { type: "heading", title: "Preview" },
-                            { type: "text", text: formatBanner(current), color: "text" },
-                        ],
+                        type: "text",
+                        text: `The format for the Discord Dev Banner. You can use the following variables:\n\n${settingVariables.join("\n")}`,
+                        color: "muted",
                     },
+                    { type: "text", text: "Preview:", color: "muted" },
+                    { type: "text", text: formatBanner(current), color: "text" },
                     {
                         type: "input",
                         id: "dev-banner-fmt",
                         value: current,
-                        placeholder: DEFAULT_FMT,
+                        placeholder: "{buildChannel} {buildNumber} ({buildHash}) | {kittycordName} {kittycordVersion} ({kittycordHash})",
                         action: "set-format",
                     },
                     ...(formatError
-                        ? [{
-                            type: "notice" as const,
-                            icon: "icons/CircleError.svg",
-                            color: "danger" as const,
-                            text: formatError,
-                        }]
+                        ? [{ type: "text" as const, text: formatError, color: "danger" }]
                         : []),
-                    {
-                        type: "text",
-                        text: "Variables: {discordIcon} {devbannerIcon} {buildChannel} {buildNumber} {buildHash} {kittycordIcon} {kittycordName} {kittycordVersion} {kittycordHash} {kittycordPlatform} {clientIcon} {clientName} {clientVersion} {electronIcon} {electronVersion} {chromiumIcon} {chromiumVersion} {os} {arch} {newline}",
-                        color: "muted",
-                    },
                 ],
             };
         },
         onAction(action: string, value?: string) {
-            if (action === "set-format" && typeof value === "string") {
-                const next = value.trim();
-                if (!next) {
-                    formatError = "Format cannot be empty.";
-                    showToast?.("Format cannot be empty.", "warning");
-                    return;
-                }
-                formatError = null;
-                Storage.set(FMT_KEY, next);
+            if (action !== "set-format" || typeof value !== "string") return;
+            if (!value.trim()) {
+                formatError = "Format cannot be empty.";
+                return;
             }
+            formatError = null;
+            settings.store.format = value;
         },
     },
 });

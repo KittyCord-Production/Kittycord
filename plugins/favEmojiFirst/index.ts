@@ -2,9 +2,8 @@ import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { GuildStore, MessageStore } from "@api/Stores";
-import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { confirmAction, showAlert } from "@utils/modal";
+import { confirmAction, openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -33,7 +32,12 @@ function validateAlias(input: string): string | null {
 }
 
 function persistAliases(): void {
-    void DataStore.set(ALIAS_KEY, aliasMap);
+    void DataStore.set(UPSTREAM_ALIAS_KEY, Object.fromEntries(Object.entries(aliasMap).map(([alias, target]) => {
+        const custom = target.match(/^<(a?):([a-zA-Z0-9_]+):(\d+)>$/);
+        return [alias, custom
+            ? { kind: "custom", id: custom[3], name: custom[2], animated: !!custom[1] }
+            : { kind: "unicode", name: target, surrogates: target }];
+    })));
 }
 
 function expandAliases(content: string): string {
@@ -82,47 +86,6 @@ function extractEmojiFromSource(source: string): { target: string; suggestedAlia
         };
     }
     return null;
-}
-
-function handleSetAliasClick(event: Equicord.UiClickEvent): void {
-    const msg = event.channelId && event.messageId ? MessageStore.getMessage(event.channelId, event.messageId) : undefined;
-    const source = String(event.value ?? msg?.content ?? "");
-    const extracted = extractEmojiFromSource(source);
-    if (extracted) {
-        const existingAlias = Object.entries(aliasMap).find(([, val]) => val === extracted.target)?.[0];
-        if (existingAlias) {
-            confirmAction({
-                title: "Edit Emoji Alias",
-                body: `Current alias for ${extracted.target} is :${existingAlias}:.`,
-                confirmText: "Remove Alias",
-                onConfirm() {
-                    delete aliasMap[existingAlias];
-                    persistAliases();
-                    showToast?.(`Removed alias :${existingAlias}:`, "success");
-                },
-            });
-            return;
-        }
-        aliasMap[extracted.suggestedAlias] = extracted.target;
-        persistAliases();
-        showToast?.(`Alias set: :${extracted.suggestedAlias}: -> ${extracted.target}`, "success");
-        return;
-    }
-
-    const entries = Object.entries(aliasMap).sort(([a], [b]) => a.localeCompare(b));
-    if (entries.length) {
-        const lines = entries.map(([a, e]) => `:${a}: -> ${e}`).join("\n");
-        copyToClipboard?.(lines);
-        showAlert(
-            `FavoriteEmojiFirst — ${entries.length} Alias(es)`,
-            `${lines}\n\nCopied list to clipboard.`,
-        );
-    } else {
-        showAlert(
-            "FavoriteEmojiFirst — Emoji Aliases",
-            "No aliases set yet.\nSelect a custom emoji (<:name:id>) first.",
-        );
-    }
 }
 
 const settings = definePluginSettings({
@@ -275,34 +238,75 @@ definePlugin({
     async start() {
         active = true;
         const runId = ++currentRunId;
-        const saved = await DataStore.get<Record<string, string>>(ALIAS_KEY);
+        const saved = await DataStore.get<Record<string, any>>(UPSTREAM_ALIAS_KEY)
+            ?? await DataStore.get<Record<string, any>>(ALIAS_KEY);
         if (!active || runId !== currentRunId) return;
-        if (saved && typeof saved === "object") {
-            aliasMap = { ...saved };
-        } else {
-            const legacy = await DataStore.get<Record<string, any>>(UPSTREAM_ALIAS_KEY);
-            if (!active || runId !== currentRunId) return;
-            if (legacy && typeof legacy === "object") {
-                for (const [k, v] of Object.entries(legacy)) {
-                    if (!ALIAS_NAME_RE.test(k)) continue;
-                    if (typeof v === "string") {
-                        aliasMap[k] = v;
-                    } else if (v && typeof v === "object") {
-                        if (v.kind === "custom" && v.id && v.name) {
-                            aliasMap[k] = `<${v.animated ? "a" : ""}:${v.name}:${v.id}>`;
-                        } else if (v.kind === "unicode" && (v.surrogates || v.name)) {
-                            aliasMap[k] = String(v.surrogates || v.name);
-                        }
-                    }
-                }
+        for (const [k, v] of Object.entries(saved ?? {})) {
+            if (!ALIAS_NAME_RE.test(k)) continue;
+            if (typeof v === "string") aliasMap[k] = v;
+            else if (v?.kind === "custom" && v.id && v.name) {
+                aliasMap[k] = `<${v.animated ? "a" : ""}:${v.name}:${v.id}>`;
+            } else if (v?.kind === "unicode" && (v.surrogates || v.name)) {
+                aliasMap[k] = String(v.surrogates || v.name);
             }
         }
 
         const menuItem = {
-            icon: "icons/Star.svg",
             id: "vc-emoji-alias-set",
             label: "Set alias",
-            onClick: handleSetAliasClick,
+            render({ emojiId, selectedText, channelId, messageId }: Equicord.ContextMenuContext) {
+                let source = selectedText ?? "";
+                if (emojiId) {
+                    for (const guild of GuildStore.getGuilds()) {
+                        const emoji = guild.emojis?.find((e: any) => e.id === emojiId);
+                        if (!emoji) continue;
+                        source = `<${emoji.animated ? "a" : ""}:${emoji.name}:${emojiId}>`;
+                        break;
+                    }
+                } else if (!source && channelId && messageId) {
+                    const content = MessageStore.getMessage(channelId, messageId)?.content;
+                    const matches = content?.match(/<a?:\w+:\d+>|\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu);
+                    if (matches?.length === 1) source = matches[0];
+                }
+                const extracted = extractEmojiFromSource(source);
+                if (!extracted) return null;
+                const { target } = extracted;
+                const existing = Object.keys(aliasMap).find(key => aliasMap[key] === target);
+                return {
+                    label: existing ? "Edit alias" : "Set alias",
+                    onClick() {
+                        let input = existing ?? "";
+                        const modal = openModal({
+                            title: "Set alias",
+                            size: "sm",
+                            body: {
+                                type: "stack",
+                                gap: 8,
+                                children: [
+                                    { type: "text", text: target },
+                                    { type: "input", id: "alias", action: "alias", value: input, placeholder: 'Alias, e.g. "sob"' },
+                                ],
+                            },
+                            footer: [{ id: "save", label: "Save", action: "save", variant: "primary" }],
+                            onAction(action, value) {
+                                if (action === "alias") input = value ?? "";
+                                if (action !== "save") return;
+                                const key = normalizeAlias(input);
+                                const error = validateAlias(input);
+                                if (error) return showToast?.(error, "warning");
+                                if (Object.hasOwn(aliasMap, key) && aliasMap[key] !== target) {
+                                    return showToast?.("Duplicate alias", "warning");
+                                }
+                                if (existing && existing !== key) delete aliasMap[existing];
+                                aliasMap[key] = target;
+                                persistAliases();
+                                modal.close();
+                                showToast?.(`Alias set for ${target}.`, "success");
+                            },
+                        });
+                    },
+                };
+            },
         };
         cleanups.push(
             addContextMenuItem("expression-picker", menuItem),

@@ -4,7 +4,6 @@ import { definePluginSettings } from "@api/Settings";
 import { ChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { confirmAction } from "@utils/modal";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const DEFAULT_WELCOME_STICKER_ID = "749054660769218631";
@@ -18,19 +17,10 @@ const settings = definePluginSettings({
         ],
         description: "Choose the greet mode",
     },
-    multiGreetChoices: {
-        type: OptionType.CUSTOM,
-        description: "Selected welcome sticker IDs for multi-greet",
-        default: [] as string[],
-        hidden: true,
-    },
-    unholyMultiGreetEnabled: {
-        type: OptionType.BOOLEAN,
-        description: "Allow up to three greet stickers in normal message mode",
-        default: false,
-        hidden: true,
-    },
-});
+}).withPrivateSettings<{
+    multiGreetChoices?: string[];
+    unholyMultiGreetEnabled?: boolean;
+}>();
 
 const cleanups: (() => void)[] = [];
 let active = false;
@@ -50,15 +40,7 @@ function sendStickers(channelId: string, stickerIds: string[], replyId?: string)
     const ids = [...new Set(stickerIds.map(id => id.trim()).filter(Boolean))];
     const normalMessage = settings.store.greetMode === "Message" || ids.length > 1;
     const limit = settings.store.unholyMultiGreetEnabled ? 3 : 1;
-    if (!ids.length || ids.length > limit || ids.some(id => !/^\d{17,20}$/.test(id))) {
-        showToast?.(
-            limit === 1
-                ? "Choose one valid sticker ID (or enable unholyMultiGreetEnabled for up to 3)."
-                : "Choose 1 to 3 valid sticker IDs.",
-            "warning",
-        );
-        return;
-    }
+    if (!ids.length || ids.length > limit || ids.some(id => !/^\d{17,20}$/.test(id))) return;
     const isReplyGreet = !normalMessage && Boolean(replyId);
     const guildId = ChannelStore.getChannel(channelId)?.guild_id;
     const messageReference = replyId && normalMessage
@@ -81,12 +63,7 @@ function sendStickers(channelId: string, stickerIds: string[], replyId?: string)
             sticker_ids: ids,
             ...(messageReference ? { message_reference: messageReference, allowed_mentions: { parse: [], replied_user: true } } : {}),
         };
-    void RestAPI.post({
-        url,
-        body,
-    }).catch(() => {
-        if (active) showToast?.("Discord could not send the selected greet sticker.", "warning");
-    });
+    void RestAPI.post({ url, body });
 }
 
 definePlugin({

@@ -1,5 +1,7 @@
+import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
+import { toggleSelfVideo } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const VALID_KEYCODES = new Set([
@@ -36,10 +38,23 @@ const settings = definePluginSettings({
     },
 });
 
+function handleKeydown({ code, ctrlKey, shiftKey, altKey }: KeyboardEvent) {
+    const { keyBind, reqCtrl, reqShift, reqAlt } = settings.store;
+    if (keyBind !== code || ctrlKey !== reqCtrl || shiftKey !== reqShift || altKey !== reqAlt) return;
+
+    toggleSelfVideo?.();
+}
+
 definePlugin({
     name: "ToggleVideoBind",
     description: "Adds a customizable bind to toggle webcam.",
     tags: ["Utility", "Voice"],
     authors: [EquicordDevs.mochienya],
     settings,
+    start() {
+        addKeyListener("keydown", handleKeydown, { passive: true });
+    },
+    stop() {
+        removeKeyListener("keydown", handleKeydown);
+    },
 });

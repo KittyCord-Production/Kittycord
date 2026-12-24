@@ -1,4 +1,4 @@
-import { sendBotMessage } from "@api/Commands";
+import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import { anonymisedUploads } from "@utils/native";
@@ -100,12 +100,20 @@ definePlugin({
         {
             name: "Spoiler",
             description: "Toggle your spoiler",
-            usage: "/spoiler [true|false]",
-            execute(ctx) {
-                const value = ctx.args[0]?.toLowerCase();
-                settings.store.spoilerMessages = value === "true" || value !== "false" && !settings.store.spoilerMessages;
-                sendBotMessage(ctx.channelId, settings.store.spoilerMessages ? "Spoiler enabled!" : "Spoiler disabled!");
-                return { cancel: true };
+            inputType: ApplicationCommandInputType.BUILT_IN,
+            options: [
+                {
+                    name: "value",
+                    description: "Toggle your Spoiler (default is toggle)",
+                    required: false,
+                    type: ApplicationCommandOptionType.BOOLEAN,
+                },
+            ],
+            execute(args, ctx) {
+                settings.store.spoilerMessages = !!findOption(args, "value", !settings.store.spoilerMessages);
+                sendBotMessage(ctx.channel.id, {
+                    content: settings.store.spoilerMessages ? "Spoiler enabled!" : "Spoiler disabled!",
+                });
             },
         },
     ],

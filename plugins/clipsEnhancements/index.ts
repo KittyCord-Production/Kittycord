@@ -1,7 +1,6 @@
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { PresenceStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -13,25 +12,6 @@ const settings = definePluginSettings({
             { label: "Only when beginning or end of activity name matches", value: "whenMatched", default: true },
             { label: "Never", value: "never" },
         ],
-    },
-    clipsLink: {
-        type: OptionType.COMPONENT,
-        description: "",
-        render(): Equicord.UiNode {
-            return {
-                type: "button",
-                id: "clips-settings-link",
-                icon: "icons/Clips.svg",
-                label: "Change FPS and duration options in Clips settings!",
-                variant: "primary",
-                action: "open-clips",
-            };
-        },
-        onAction(action: string) {
-            if (action === "open-clips") {
-                showToast?.("Open Discord Settings -> Clips to adjust FPS and duration.", "info");
-            }
-        },
     },
 });
 
@@ -68,11 +48,12 @@ function getApplicationId(activityName: string): string | null {
     return null;
 }
 
+migratePluginSettings("ClipsEnhancements", "TimelessClips");
 definePlugin({
     name: "ClipsEnhancements",
     description: "Add more Clip FPS and duration options, custom clip length, RPC tagging and more",
     tags: ["Activity", "Media", "Utility"],
-    authors: [Devs.niko, Devs.Joona, EquicordDevs.keircn],
+    authors: [Devs.niko, Devs.Joona, EquicordDevs.keircn, { name: "Miguelki", id: "523415130751500298" }],
     settings,
 
     onBeforeRestRequest(req) {

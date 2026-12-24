@@ -2,8 +2,9 @@
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod os;
+mod pcm;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -24,6 +25,7 @@ const PHOENIX: &str = "";
 const EXTENSIONS: [&str; 6] = ["mp3", "ogg", "wav", "m4a", "flac", "webm"];
 
 static BUNDLED: OnceLock<Vec<(String, &'static [u8])>> = OnceLock::new();
+static SOUNDPACKS: OnceLock<Vec<(String, BTreeMap<String, String>)>> = OnceLock::new();
 
 pub type AudioProcessor = fn(&mut Sound);
 
@@ -127,6 +129,24 @@ pub fn default_audio_names() -> Vec<&'static str> {
     BUNDLED.get().map_or_else(Vec::new, |sounds| {
         sounds.iter().map(|(name, _)| name.as_str()).collect()
     })
+}
+
+pub fn set_soundpacks(packs: Vec<(String, BTreeMap<String, String>)>) {
+    let _ = SOUNDPACKS.set(packs);
+}
+
+pub fn soundpacks() -> Vec<&'static str> {
+    SOUNDPACKS
+        .get()
+        .map_or_else(Vec::new, |packs| packs.iter().map(|(pack, _)| pack.as_str()).collect())
+}
+
+pub fn soundpack_map(pack: String) -> BTreeMap<String, String> {
+    SOUNDPACKS
+        .get()
+        .and_then(|packs| packs.iter().find(|(other, _)| *other == pack))
+        .map(|(_, variants)| variants.clone())
+        .unwrap_or_default()
 }
 
 pub fn kind(audio: &str) -> &'static str {
@@ -284,7 +304,7 @@ enum Command {
     Opened {
         owner: String,
         id: u32,
-        player: Result<os::Player, String>,
+        player: Result<(os::Player, Option<pcm::Mix>), String>,
     },
 }
 
@@ -345,6 +365,7 @@ pub fn play_for_phoenix(sound: Sound) {
 
 struct Player {
     os: Option<os::Player>,
+    mix: Option<pcm::Mix>,
     loaded: bool,
     playing: bool,
     looping: bool,
@@ -400,11 +421,12 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
             let spawned = std::thread::Builder::new()
                 .name("equicord-audio-open".to_owned())
                 .spawn(move || {
-                    let player = fetch(&audio).and_then(|path| os::Player::open(&path));
+                    let player = pcm::Mix::open(&audio);
                     let _ = commands.send(Command::Opened { owner, id, player });
                 });
             let player = Player {
                 os: None,
+                mix: None,
                 loaded: false,
                 playing: false,
                 looping: false,
@@ -490,12 +512,13 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
         }
     }
 
-    fn opened(&mut self, owner: String, id: u32, opened: Result<os::Player, String>) {
+    fn opened(&mut self, owner: String, id: u32, opened: Result<(os::Player, Option<pcm::Mix>), String>) {
         let key = (owner, id);
         match opened {
-            Ok(os) => {
+            Ok((os, mix)) => {
                 if let Some(player) = self.players.get_mut(&key) {
                     player.os = Some(os);
+                    player.mix = mix;
                 }
             }
             Err(error) => self.fail(key, error),

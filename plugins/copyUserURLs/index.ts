@@ -3,7 +3,7 @@ import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-let removeMenu: (() => void) | null = null;
+let removeItem: (() => void) | undefined;
 
 definePlugin({
     name: "CopyUserURLs",
@@ -13,19 +13,17 @@ definePlugin({
     isVencord: true,
 
     start() {
-        removeMenu = addContextMenuItem("user-context", {
-            icon: "icons/Link.svg",
+        removeItem = addContextMenuItem("user-context", {
             id: "vc-copy-user-url",
             label: "Copy User URL",
+            icon: "icons/Link.svg",
             requires: "user",
-            onClick(event) {
-                if (event.userId) copyToClipboard?.(`<https://discord.com/users/${event.userId}>`);
-            },
+            onClick: ({ userId }) => userId && copyToClipboard?.(`<https://discord.com/users/${userId}>`),
         });
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        removeItem?.();
+        removeItem = undefined;
     },
 });

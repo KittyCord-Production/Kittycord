@@ -58,32 +58,42 @@ struct Shown {
 }
 
 #[repr(C)]
-struct TypeId(u64, u64);
+pub(super) struct TypeId(u64, u64);
+
+#[cfg(target_arch = "aarch64")]
+type TypeIdOf = extern "C" fn(*const u8) -> TypeId;
+#[cfg(not(target_arch = "aarch64"))]
+type TypeIdOf = unsafe extern "C" fn(*mut TypeId, *const u8) -> *mut TypeId;
 
 #[repr(C)]
-struct AnyVtable {
-    drop: unsafe extern "C" fn(*mut u8),
-    size: usize,
-    align: usize,
-    type_id: extern "C" fn(*const u8) -> TypeId,
+pub(super) struct AnyVtable {
+    pub drop: unsafe extern "C" fn(*mut u8),
+    pub size: usize,
+    pub align: usize,
+    pub type_id: TypeIdOf,
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) extern "C" fn type_id<const NAME: u64>(_: *const u8) -> TypeId {
+    TypeId(0x4571_7569_636f_7264, NAME)
+}
+
+// Rust returns a TypeId through a hidden pointer, and the SysV C ABI would return it in registers.
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) unsafe extern "C" fn type_id<const NAME: u64>(out: *mut TypeId, _: *const u8) -> *mut TypeId {
+    // SAFETY: the caller hands over room for the TypeId.
+    unsafe { out.write(TypeId(0x4571_7569_636f_7264, NAME)) };
+    out
 }
 
 unsafe extern "C" fn drop_message(_: *mut u8) {}
-
-extern "C" fn message_type(_: *const u8) -> TypeId {
-    TypeId(0x4571_7569_636f_7264, 0x436c_6963_6b52_6f6c)
-}
 
 static MESSAGE: AnyVtable = AnyVtable {
     drop: drop_message,
     size: 16,
     align: 8,
-    type_id: message_type,
+    type_id: type_id::<0x436c_6963_6b52_6f6c>,
 };
-
-extern "C" fn decoration_type(_: *const u8) -> TypeId {
-    TypeId(0x4571_7569_636f_7264, 0x4d65_6d62_6572_4465)
-}
 
 unsafe extern "C" fn drop_decoration(click: *mut u8) {
     // SAFETY: a decoration's Rc holds the text `make_decoration_clickable` leaked, and Phoenix drops it once.
@@ -92,7 +102,7 @@ unsafe extern "C" fn drop_decoration(click: *mut u8) {
 
 static DECORATION: AnyVtable = AnyVtable {
     drop: drop_decoration,
-    type_id: decoration_type,
+    type_id: type_id::<0x4d65_6d62_6572_4465>,
     ..MESSAGE
 };
 
@@ -105,7 +115,7 @@ fn unique(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
 
 fn locate_click(image: &Image) -> Result<Click, String> {
     let (make_mut, callers) = box_pool_make_mut(image).ok_or("ClickableRoles: no box_pool.rs make_mut")?;
-    let field = box_pool_click_field(image, &callers)
+    let field = box_pool_click_field(image, make_mut, &callers)
         .map_err(|counted| format!("ClickableRoles: click field unclear {counted:x?}"))?;
     Ok(Click { make_mut, field })
 }

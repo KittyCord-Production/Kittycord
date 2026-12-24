@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -8,10 +9,11 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
 use serde_json::json;
 
 use crate::api::settings_model;
-use crate::components::gpui::{self, Gpui};
+use crate::components::gpui::{self, Div, Gpui};
 use crate::components::plugin_modal::parse_color;
-use crate::utils::arm64::{self, Ins};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Image, Survivors};
+use crate::utils::ops::Op;
 
 pub const CLICK_EVENT: &str = "equicord:notification-click";
 pub const CLOSE_EVENT: &str = "equicord:notification-close";
@@ -19,6 +21,8 @@ pub const CLOSE_EVENT: &str = "equicord:notification-close";
 const WAITING: usize = 64;
 const TICK: Duration = Duration::from_millis(50);
 const DEFAULT_TIMEOUT: u64 = 5000;
+// The title bar row ends where the caption buttons start.
+pub const CAPTIONS: f32 = if cfg!(windows) { 117.0 } else { 0.0 };
 const WIDTH: f32 = 380.0;
 
 // An animated image keeps its view redrawing while Phoenix is idle.
@@ -38,6 +42,22 @@ pub enum Click {
     Restart,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Toast {
+    pub corner: Corner,
+    pub opacity: f32,
+    pub timeout: Option<Duration>,
+    pub limit: usize,
+}
+
 #[derive(Clone)]
 pub struct Card {
     pub id: u64,
@@ -49,10 +69,12 @@ pub struct Card {
     pub permanent: bool,
     pub dismiss_on_click: bool,
     pub click: Click,
+    pub toast: Option<Toast>,
 }
 
 struct State {
     cards: VecDeque<Card>,
+    toasts: Vec<(Card, Duration)>,
     elapsed: Duration,
     drawn: bool,
     missed: usize,
@@ -61,6 +83,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     cards: VecDeque::new(),
+    toasts: Vec::new(),
     elapsed: Duration::ZERO,
     drawn: false,
     missed: 0,
@@ -69,6 +92,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 // The title bar is a cached view of its own, which a workspace redraw does not reach.
 static TITLE_VIEW: AtomicU64 = AtomicU64::new(0);
 static HOVERED: AtomicBool = AtomicBool::new(false);
+static TOAST_HOVERED: AtomicU64 = AtomicU64::new(0);
 static REDRAW_QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -88,8 +112,16 @@ pub fn focused() -> bool {
 }
 
 #[cfg(not(windows))]
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(not(windows))]
+pub fn note_focus(focused: bool) {
+    WINDOW_FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
 pub fn focused() -> bool {
-    true
+    WINDOW_FOCUSED.load(Ordering::Relaxed)
 }
 
 fn timeout() -> Duration {
@@ -103,11 +135,31 @@ fn emit(event: &str, id: u64) {
 
 pub fn push(card: Card) {
     let mut state = state();
-    state.cards.push_back(card);
-    let dropped = (state.cards.len() > WAITING).then(|| state.cards.remove(1)).flatten();
+    let mut dropped = Vec::new();
+    if let Some(toast) = card.toast {
+        state.toasts.push((card, Duration::ZERO));
+        let beside = |card: &Card| card.toast.is_some_and(|other| other.corner == toast.corner);
+        let mut over = state
+            .toasts
+            .iter()
+            .filter(|(card, _)| beside(card))
+            .count()
+            .saturating_sub(toast.limit);
+        state.toasts.retain(|(card, _)| {
+            if over == 0 || !beside(card) {
+                return true;
+            }
+            over -= 1;
+            dropped.push(card.clone());
+            false
+        });
+    } else {
+        state.cards.push_back(card);
+        dropped.extend((state.cards.len() > WAITING).then(|| state.cards.remove(1)).flatten());
+    }
     tick(&mut state);
     drop(state);
-    if let Some(card) = dropped {
+    for card in dropped {
         emit(CLOSE_EVENT, card.id);
     }
     redraw();
@@ -122,6 +174,13 @@ pub fn miss() {
 
 fn close(id: u64) -> Option<Card> {
     let mut state = state();
+    if let Some(at) = state.toasts.iter().position(|(card, _)| card.id == id) {
+        let (card, _) = state.toasts.remove(at);
+        drop(state);
+        emit(CLOSE_EVENT, id);
+        redraw();
+        return Some(card);
+    }
     if state.cards.front()?.id != id {
         return None;
     }
@@ -139,7 +198,7 @@ fn close(id: u64) -> Option<Card> {
     Some(card)
 }
 
-fn redraw() {
+pub fn redraw() {
     if REDRAW_QUEUED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -176,6 +235,32 @@ fn tick(state: &mut State) {
             let passed = last.elapsed();
             last = Instant::now();
             let mut state = self::state();
+            let hovered = TOAST_HOVERED.load(Ordering::Relaxed);
+            let mut expired = Vec::new();
+            state.toasts.retain_mut(|(card, elapsed)| {
+                let limit = card.toast.and_then(|toast| toast.timeout).unwrap_or_else(timeout);
+                if card.id == hovered {
+                    *elapsed = Duration::ZERO;
+                    return true;
+                }
+                if card.permanent || limit.is_zero() {
+                    return true;
+                }
+                *elapsed += passed;
+                if *elapsed < limit {
+                    return true;
+                }
+                expired.push(card.id);
+                false
+            });
+            if !state.toasts.is_empty() || !expired.is_empty() {
+                drop(state);
+                for id in expired {
+                    emit(CLOSE_EVENT, id);
+                }
+                redraw();
+                state = self::state();
+            }
             if state.missed > 0 && focused() {
                 let missed = std::mem::take(&mut state.missed);
                 drop(state);
@@ -194,12 +279,13 @@ fn tick(state: &mut State) {
                         permanent: false,
                         dismiss_on_click: true,
                         click: Click::Log,
+                        toast: None,
                     });
                 }
                 continue;
             }
             let Some(card) = state.cards.front() else {
-                if state.missed == 0 {
+                if state.missed == 0 && state.toasts.is_empty() {
                     state.ticking = false;
                     return;
                 }
@@ -225,9 +311,12 @@ fn tick(state: &mut State) {
 }
 
 fn on_click(id: [u64; 2], _app: *mut c_void) {
-    let Some(card) = state().cards.front().filter(|card| card.id == id[0]).cloned() else {
+    let state = state();
+    let toast = state.toasts.iter().map(|(card, _)| card).find(|card| card.id == id[0]);
+    let Some(card) = state.cards.front().filter(|card| card.id == id[0]).or(toast).cloned() else {
         return;
     };
+    drop(state);
     match card.click {
         Click::Plugin => emit(CLICK_EVENT, card.id),
         Click::Log => crate::components::settings::tabs::equicord::open_notification_log(),
@@ -248,6 +337,10 @@ fn on_hover(_hovered: bool, _app: *mut c_void) {
     redraw();
 }
 
+fn on_toast_hover(_id: u64, _hovered: bool, _app: *mut c_void) {
+    redraw();
+}
+
 static VIEWPORT: AtomicUsize = AtomicUsize::new(0);
 
 // Window::viewport_size, the first width and height pair the window overlays read.
@@ -265,21 +358,30 @@ pub fn locate_viewport(image: &Image) -> Result<usize, String> {
         .ok_or("window overlays have no bounds")?;
     let bytes = image.read(start, end - start).ok_or("window overlays are not mapped")?;
     let loads: Vec<(usize, usize)> = if image.arm64 {
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter_map(|&word| match arm64::decode(u32::from_le_bytes(word), 0) {
-                Ins::Load {
-                    rn,
+        let mut loads = Vec::new();
+        flow::walk::<()>(image, start, end, |ins, state| {
+            if let Op::Load {
+                dst,
+                pair,
+                mem,
+                size: 4,
+            } = ins.op
+                && dst.0 >= 32
+                && let Value::Loaded {
+                    from: Holder::Argument(1),
                     offset,
-                    size: 4,
-                    simd: true,
                     ..
-                } => Some((rn.into(), offset as usize)),
-                _ => None,
-            })
-            .collect()
+                } = state.load(mem, 0, 4)
+                && offset > 0x1000
+            {
+                loads.push((1, offset as usize));
+                if pair.is_some() {
+                    loads.push((1, offset as usize + 4));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        loads
     } else {
         Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
             .into_iter()
@@ -304,31 +406,26 @@ pub fn install(image: &Image) -> String {
     }
 }
 
-fn window_height() -> Option<f32> {
+pub fn window_size() -> Option<[f32; 2]> {
     let window = Gpui::main_window() as *const u8;
     let at = VIEWPORT.load(Ordering::Relaxed);
     if window.is_null() || at == 0 {
         return None;
     }
     // SAFETY: the main window is live on this thread and holds its viewport size at the located offset.
-    let height = unsafe { window.add(at + 4).cast::<f32>().read_unaligned() };
-    (100.0..100_000.0)
-        .contains(&height)
-        .then_some(height / crate::components::gpui::zoom())
+    let size = unsafe { window.add(at).cast::<[f32; 2]>().read_unaligned() };
+    size.iter()
+        .all(|along| (100.0..100_000.0).contains(along))
+        .then(|| size.map(|along| along / crate::components::gpui::zoom()))
 }
 
-pub fn overlay() -> Option<[u64; 4]> {
-    if !gpui::is_ready() {
-        return None;
-    }
-    let (card, elapsed) = {
-        let mut state = state();
-        let card = state.cards.front()?.clone();
-        state.drawn = true;
-        (card, state.elapsed)
-    };
-    let g = Gpui;
+pub(crate) fn animation_tick(g: &Gpui, id: u64) -> Div {
+    static ANIMATE: std::sync::Once = std::sync::Once::new();
+    ANIMATE.call_once(|| crate::components::artwork::add("equicord/notification/frames.gif", FRAMES));
+    g.animated_cover_image("equicord/notification/frames.gif", 1.0, 0.0, id)
+}
 
+fn frame(g: &Gpui, card: &Card, elapsed: Duration) -> Div {
     let mut content = g.stack(8.0);
     let header = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, 8.0);
@@ -364,7 +461,7 @@ pub fn overlay() -> Option<[u64; 4]> {
     if let Some((image, aspect)) = card.image {
         body = g.child(body, g.wide_image(image, WIDTH, WIDTH * aspect));
     }
-    let limit = timeout();
+    let limit = card.toast.and_then(|toast| toast.timeout).unwrap_or_else(timeout);
     if !card.permanent && !limit.is_zero() {
         let left = 1.0 - (elapsed.as_secs_f32() / limit.as_secs_f32()).min(1.0);
         let color = parse_color(card.color.as_deref(), BRAND);
@@ -376,44 +473,93 @@ pub fn overlay() -> Option<[u64; 4]> {
         body = g.child(body, bar);
     }
     let body = g.attach_left_click_ids(body, [card.id, 0], on_click);
-    static ANIMATE: std::sync::Once = std::sync::Once::new();
-    ANIMATE.call_once(|| crate::components::artwork::add("equicord/notification/frames.gif", FRAMES));
-    let frames = g.animated_cover_image("equicord/notification/frames.gif", 1.0, 0.0, card.id);
+    let frames = animation_tick(g, card.id);
 
     let frame = g.style(g.stack(0.0), |style| {
         style.px::<1>(style.layout.size, WIDTH);
         style.px::<4>(style.layout.corner_radii, 6.0);
         style.border();
         style.background(SURFACE);
-    });
-    let frame = g.block_mouse(g.child(g.child(frame, body), frames));
-    let frame = g.attach_hover_state(frame, &HOVERED, on_hover);
-    let frame = g.attach_right_click_owned(frame, &card.id.to_string(), on_dismiss);
-
-    let bottom =
-        settings_model::value("notifications.position").is_none_or(|position| position.as_str() != Some("top-right"));
-    let height = window_height().filter(|_| bottom);
-    // The title bar row ends where the caption buttons start.
-    let captions = if cfg!(windows) { 117.0 } else { 0.0 };
-    let column = g.style(g.stack(0.0), |style| {
-        style.put(style.layout.position, 1u8);
-        style.px::<1>(style.layout.inset, 0.0);
-        style.px::<1>(style.layout.inset + 8, -captions);
-        style.px::<1>(style.layout.size, WIDTH + 32.0);
-        style.px::<4>(style.layout.padding, 16.0);
-        if let Some(height) = height {
-            style.px::<1>(style.layout.size + 8, height);
-            style.put(style.layout.justify_content, 3u8);
-        } else {
-            style.px::<1>(style.layout.padding, 48.0);
+        if let Some(toast) = card.toast {
+            style.put(style.layout.opacity, 1u32);
+            style.put(style.layout.opacity + 4, toast.opacity);
         }
     });
-    g.deferred(g.child(column, frame))
+    let frame = g.block_mouse(g.child(g.child(frame, body), frames));
+    let frame = match card.toast {
+        Some(_) => g.attach_hover_id(frame, card.id, &TOAST_HOVERED, on_toast_hover),
+        None => g.attach_hover_state(frame, &HOVERED, on_hover),
+    };
+    g.attach_right_click_owned(frame, &card.id.to_string(), on_dismiss)
+}
+
+pub fn overlay() -> Vec<[u64; 4]> {
+    if !gpui::is_ready() {
+        return Vec::new();
+    }
+    let (card, toasts) = {
+        let mut state = state();
+        let card = state.cards.front().cloned().map(|card| (card, state.elapsed));
+        state.drawn |= card.is_some();
+        (card, state.toasts.clone())
+    };
+    let g = Gpui;
+    let bottom =
+        settings_model::value("notifications.position").is_none_or(|position| position.as_str() != Some("top-right"));
+    let queued = if bottom { Corner::BottomRight } else { Corner::TopRight };
+    let mut columns = Vec::new();
+    columns.extend(crate::plugin_api::notices::banner::overlay());
+    for corner in [
+        Corner::TopLeft,
+        Corner::TopRight,
+        Corner::BottomLeft,
+        Corner::BottomRight,
+    ] {
+        let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
+        let mut frames: Vec<Div> = card
+            .iter()
+            .filter(|_| corner == queued)
+            .chain(
+                toasts
+                    .iter()
+                    .filter(|(card, _)| card.toast.is_some_and(|toast| toast.corner == corner)),
+            )
+            .map(|(card, elapsed)| frame(&g, card, *elapsed))
+            .collect();
+        if frames.is_empty() {
+            continue;
+        }
+        if top {
+            frames.reverse();
+        }
+        let height = window_size().filter(|_| !top).map(|[_, height]| height);
+        let column = g.style(g.stack(12.0), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<1>(style.layout.inset, 0.0);
+            if matches!(corner, Corner::TopLeft | Corner::BottomLeft) {
+                style.px::<1>(style.layout.inset + 24, 0.0);
+            } else {
+                style.px::<1>(style.layout.inset + 8, -CAPTIONS);
+            }
+            style.px::<1>(style.layout.size, WIDTH + 32.0);
+            style.px::<4>(style.layout.padding, 16.0);
+            if let Some(height) = height {
+                style.px::<1>(style.layout.size + 8, height);
+                style.put(style.layout.justify_content, 3u8);
+            } else {
+                style.px::<1>(style.layout.padding, 48.0);
+            }
+        });
+        columns.extend(g.deferred(frames.into_iter().fold(column, |column, frame| g.child(column, frame))));
+    }
+    columns
 }
 
 #[cfg(test)]
 pub fn drain() -> Vec<Card> {
-    state().cards.drain(..).collect()
+    let mut state = state();
+    let toasts: Vec<Card> = state.toasts.drain(..).map(|(card, _)| card).collect();
+    state.cards.drain(..).chain(toasts).collect()
 }
 
 #[cfg(test)]

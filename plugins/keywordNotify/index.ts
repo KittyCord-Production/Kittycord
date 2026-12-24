@@ -523,7 +523,6 @@ definePlugin({
     name: "KeywordNotify",
     description: "Sends a notification if a given message matches certain keywords or regexes",
     authors: [EquicordDevs.camila314, EquicordDevs.x3rt, EquicordDevs.benjas333],
-    tags: ["Chat", "Notifications"],
     settings,
 
     start() {

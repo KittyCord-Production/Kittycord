@@ -1,11 +1,10 @@
-import { sendGatewayPayload } from "@api/Gateway";
 import { addMemberListItem, updateMemberListItem } from "@api/MemberList";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, PermissionStore, UserStore, VoiceActions, VoiceStateStore } from "@api/Stores";
 import { EquicordDevs, PermissionsBits } from "@utils/constants";
 import { confirmAction } from "@utils/modal";
-import { openExternal, showToast } from "@utils/native";
+import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -105,7 +104,7 @@ definePlugin({
                             url: "/users/@me/channels",
                             body: { recipient_id: targetId },
                         });
-                        if (body?.id) openExternal?.(`https://discord.com/channels/@me/${body.id}`);
+                        if (body?.id) openChannel?.(body.id);
                     } catch {
                         showToast?.(`Could not open a DM with ${displayName}.`, "danger");
                     }
@@ -123,18 +122,8 @@ definePlugin({
                 const guildId = state.guild_id || channel?.guild_id;
                 const canUseServer = Boolean(guildId && settings.store.useServer && PermissionStore.can(deafen ? PermissionsBits.DEAFEN_MEMBERS : PermissionsBits.MUTE_MEMBERS, channel) && (!self || settings.store.serverSelf));
                 if (self && !canUseServer) {
-                    const nextDeaf = deafen
-                        ? !state.self_deaf
-                        : (state.self_mute ? false : Boolean(state.self_deaf));
-                    const nextMute = deafen
-                        ? nextDeaf
-                        : !state.self_mute;
-                    sendGatewayPayload(4, {
-                        guild_id: state.guild_id ?? null,
-                        channel_id: state.channel_id,
-                        self_mute: nextMute,
-                        self_deaf: nextDeaf,
-                    });
+                    if (deafen) VoiceActions.toggleSelfDeaf();
+                    else VoiceActions.toggleSelfMute();
                     return;
                 }
 

@@ -3,7 +3,6 @@ import { dismissNotice, getCurrentNotice, listNotices, showNotice } from "@api/N
 import { definePluginSettings } from "@api/Settings";
 import { PresenceStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -54,7 +53,6 @@ function confirmBackOnline(): void {
             afk: false,
         });
     } catch {}
-    showToast?.("CustomIdle: returned to Online");
 }
 
 definePlugin({
@@ -129,6 +127,7 @@ definePlugin({
                         remainNoticeId = showNotice({
                             message: BACK_ONLINE_MESSAGE,
                             buttonText: "Exit idle",
+                            color: "DEFAULT",
                             callback: () => confirmBackOnline(),
                         });
                     }

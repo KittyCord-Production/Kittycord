@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { definePluginSettings } from "@api/Settings";
@@ -99,7 +99,6 @@ let keybindError: string | null = null;
 let isViewingViaBookmark = false;
 let runId = 0;
 
-const cleanups: (() => void)[] = [];
 
 function isBookmarkFolder(item: BookmarkItem): item is BookmarkFolderEntry {
     return item != null && typeof item === "object" && "bookmarks" in item && Array.isArray((item as BookmarkFolderEntry).bookmarks);
@@ -797,8 +796,17 @@ function matchesKeybind(event: KeyboardEvent, keybindString: string): boolean {
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
-    // Phoenix does not say whether a text input has focus, so shortcuts run only with a modifier, as upstream does while typing.
-    if (!event.ctrlKey && !event.metaKey && !event.altKey) return;
+    if (event.textInputFocused !== false && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+
+    if (event.textInputFocused === false && settings.store.enableNumberKeySwitching && /^[1-9]$/.test(event.key)) {
+        const number = Number(event.key);
+        const tab = openTabs[number - 1];
+        if (tab && number <= settings.store.numberKeySwitchCount) {
+            event.preventDefault();
+            visitTab(tab);
+            return;
+        }
+    }
 
     if (settings.store.enableCloseTabShortcut && matchesKeybind(event, settings.store.closeTabKeybind)) {
         event.preventDefault();
@@ -848,6 +856,16 @@ function openFromContext(event: Equicord.UiClickEvent): void {
         added ? "success" : "info",
     );
 }
+
+const contextMenuPatch: NavContextMenuPatchCallback = children => {
+    const menuItem = { id: "open-link-in-tab", label: "Open in New Tab", icon: "icons/ChannelListPlus.svg", onClick: openFromContext };
+    const group = findGroupChildrenByChildId("channel-copy-link", children);
+    if (group) {
+        group.push(menuItem);
+    } else {
+        children.splice(-1, 0, [menuItem]);
+    }
+};
 
 function hydrateTabEntry(raw: any): TabEntry | null {
     if (!raw || typeof raw.channelId !== "string" || !raw.channelId) return null;
@@ -921,20 +939,15 @@ definePlugin({
     tags: ["Appearance", "Customisation", "Organisation", "Servers"],
     authors: [Devs.TheSun, Devs.TheKodeToad, EquicordDevs.keifufu, Devs.Nickyux, EquicordDevs.DiabeloDEV, EquicordDevs.justjxke, EquicordDevs.keircn],
     settings,
+    contextMenus: {
+        "channel-mention-context": contextMenuPatch,
+        "channel-context": contextMenuPatch,
+        "user-context": contextMenuPatch,
+        "gdm-context": contextMenuPatch,
+    },
 
     async start() {
         const myRun = ++runId;
-        const menuTargets = ["channel-context", "channel-mention-context", "gdm-context", "user-context"] as const;
-        cleanups.push(
-            ...menuTargets.map(navId =>
-                addContextMenuItem(navId, {
-                    icon: "icons/ChannelListPlus.svg",
-                    id: "open-link-in-tab",
-                    label: "Open in New Tab",
-                    onClick: openFromContext,
-                }),
-            ),
-        );
         addKeyListener("keydown", handleKeyDown);
 
         await hydrateFromStorage(myRun);
@@ -942,7 +955,6 @@ definePlugin({
 
     stop() {
         runId++;
-        while (cleanups.length) cleanups.pop()?.();
         removeKeyListener("keydown", handleKeyDown);
         isViewingViaBookmark = false;
         selectedTabId = undefined;

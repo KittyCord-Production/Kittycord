@@ -1,24 +1,11 @@
-//! Native notice bar for `crate::plugin_api::notices`.
-//!
-//! Hooks the wrapper around Phoenix's frame notices. While a plugin has a notice queued it takes
-//! the place of Phoenix's own notices, which stay mounted but hidden.
-
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicUsize;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::components::gpui::{self, Div, Gpui};
-#[cfg(target_arch = "x86_64")]
 use crate::utils::arguments;
 use crate::utils::image::Image;
 
 static BANNER_TRAMP: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-const ARGUMENTS: usize = 3;
-#[cfg(all(not(windows), target_arch = "x86_64"))]
-const ARGUMENTS: usize = 5;
 
 #[repr(C)]
 struct FrameNotices {
@@ -28,7 +15,7 @@ struct FrameNotices {
     shown: u8,
 }
 
-fn locate_frame_notices(image: &Image) -> Result<usize, String> {
+fn entry(image: &Image) -> Result<usize, String> {
     let [banner_status, notice_tick] = [
         &b"alloc::rcs::rc::Rc<discord_desktop_shared::scope::Followed<libdiscord_ops_surfaces::global_banner_preview::GlobalBannerPreviewStatus>>"[..],
         b"discord_desktop_workspace::regions::NoticeTick",
@@ -45,33 +32,10 @@ fn locate_frame_notices(image: &Image) -> Result<usize, String> {
     let [render] = renders[..] else {
         return Err(format!("frame notices renderer not unique ({} matches)", renders.len()));
     };
-    // On Win64 the renderer fills the notice tuple in its caller's stack frame.
-    // The caller's own result is a workspace frame, with a different layout.
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    return Ok(render);
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    {
-        let mut wrappers: Vec<usize> = image
-            .callers(render)
-            .into_iter()
-            .filter_map(|site| image.function_start(site))
-            .collect();
-        wrappers.sort_unstable();
-        wrappers.dedup();
-        match wrappers[..] {
-            [wrapper] => Ok(wrapper),
-            _ => Err(format!("frame notices wrapper not unique ({} matches)", wrappers.len())),
-        }
-    }
-}
-
-fn entry(image: &Image) -> Result<usize, String> {
-    let target = locate_frame_notices(image)?;
-    #[cfg(target_arch = "x86_64")]
     if !image.arm64 {
-        arguments::forwards(image, target, ARGUMENTS).map_err(|refusal| refusal.describe("the frame notices hook"))?;
+        arguments::forwards(image, render, 3).map_err(|refusal| refusal.describe("the frame notices hook"))?;
     }
-    Ok(target)
+    Ok(render)
 }
 
 const NOTICE_ACTION_ID: &str = "equicord-notice-action";
@@ -156,6 +120,19 @@ fn notice_bar(notice: &crate::plugin_api::notices::Notice) -> Div {
     g.child(bar, g.child(corner, close))
 }
 
+pub(crate) fn overlay() -> Option<[u64; 4]> {
+    if BANNER_TRAMP.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let notice = crate::plugin_api::notices::current_notice()?;
+    let bar = Gpui.style(notice_bar(&notice), |style| {
+        style.put(style.layout.position, 1u8);
+        style.px::<1>(style.layout.inset, 36.0);
+        style.px::<1>(style.layout.inset + 24, 0.0);
+    });
+    Gpui.deferred(bar)
+}
+
 extern "C" fn frame_notices_post(out: *mut FrameNotices) {
     if out.is_null() || !gpui::is_ready() {
         return;
@@ -197,15 +174,14 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_frame_notices_entry",
+    ".globl {eq_frame_notices_entry}",
     ".p2align 2",
-    "_eq_frame_notices_entry:",
+    "{eq_frame_notices_entry}:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
     "    str x19, [sp, #16]",
     "    mov x19, x8",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    bl {post}",
@@ -214,26 +190,15 @@ core::arch::global_asm!(
     "    ret",
     tramp = sym BANNER_TRAMP,
     post = sym frame_notices_post,
+    eq_frame_notices_entry = sym eq_frame_notices_entry,
 );
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 extern "C-unwind" fn detour(out: *mut FrameNotices, window: usize, context: usize) -> *mut FrameNotices {
     type Render = extern "C-unwind" fn(*mut FrameNotices, usize, usize) -> *mut FrameNotices;
-    // SAFETY: the checked renderer initializes this tuple and uses three Win64 arguments.
+    // SAFETY: the renderer initializes the notice tuple in the caller's output slot.
     let original: Render = unsafe { std::mem::transmute(BANNER_TRAMP.load(Ordering::Acquire)) };
     original(out, window, context);
-    frame_notices_post(out);
-    out
-}
-
-#[cfg(all(not(windows), target_arch = "x86_64"))]
-type Render = extern "C-unwind" fn(*mut FrameNotices, usize, usize, usize, usize) -> *mut FrameNotices;
-
-#[cfg(all(not(windows), target_arch = "x86_64"))]
-extern "C-unwind" fn detour(out: *mut FrameNotices, a: usize, b: usize, c: usize, d: usize) -> *mut FrameNotices {
-    // SAFETY: set before the entry is patched.
-    let original: Render = unsafe { std::mem::transmute(BANNER_TRAMP.load(Ordering::Acquire)) };
-    original(out, a, b, c, d);
     frame_notices_post(out);
     out
 }
@@ -242,7 +207,7 @@ pub fn install(image: &Image) -> String {
     use crate::utils::hook::Hook;
     let target = match entry(image) {
         Ok(target) => target,
-        Err(err) => return format!("banner: {err}"),
+        Err(err) => return format!("banner: using title bar overlay, {err}"),
     };
     #[cfg(target_arch = "aarch64")]
     let detour = eq_frame_notices_entry as *const () as usize;
@@ -270,6 +235,9 @@ mod tests {
                 continue;
             };
             let found = super::entry(&image).ok();
+            if found.is_none() {
+                crate::plugin_api::header_bar::title_bar::entry(&image).expect("notice overlay host");
+            }
             Pins::open(&image, "banner").pin("frame_notices", found.map(|at| Address(at - image.base)));
         }
     }

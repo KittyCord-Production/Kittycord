@@ -42,10 +42,12 @@ const SURFACE: [f32; 4] = [0.0, 0.0, 1.0, 0.08];
 
 type BuildTabs = unsafe extern "C-unwind" fn(*mut [u64; 4], *mut Div) -> *mut [u64; 4];
 type AppendPanel = unsafe extern "C-unwind" fn(*mut c_void, *mut [u64; 4]) -> *mut c_void;
+type NestedPanel = unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut [u64; 4]) -> *mut c_void;
 type Root = unsafe extern "C-unwind" fn(usize, usize, usize, *mut c_void, *const *mut c_void) -> usize;
 
 static TABS: OnceLock<BuildTabs> = OnceLock::new();
 static PANEL: OnceLock<AppendPanel> = OnceLock::new();
+static NESTED_PANEL: OnceLock<NestedPanel> = OnceLock::new();
 static ROOT: OnceLock<Root> = OnceLock::new();
 type StockClick = unsafe extern "C-unwind" fn(usize, usize, usize, *mut c_void);
 static STOCK_CLICK: AtomicUsize = AtomicUsize::new(0);
@@ -100,6 +102,7 @@ thread_local! {
 struct Routes {
     tabs: (usize, usize),
     panel: (usize, usize),
+    nested: bool,
     root: (usize, usize),
     stock_click: usize,
     compact_tabs: (usize, usize),
@@ -201,7 +204,7 @@ fn locate_stock_click(image: &Image, builders: impl IntoIterator<Item = usize>) 
 fn locate(image: &Image) -> Result<Routes, String> {
     let background = references(image, b"expression-picker-refresh-tab-bg");
     let text = references(image, b"expression-picker-refresh-tab-text");
-    let navigation: std::collections::BTreeSet<_> = references(image, b"expression-picker-refresh-tab")
+    let navigation: std::collections::BTreeSet<_> = references(image, b"expression-picker-nav")
         .into_iter()
         .filter_map(|site| image.function_bounds(site))
         .filter(|&(start, end)| {
@@ -289,38 +292,64 @@ fn locate(image: &Image) -> Result<Routes, String> {
         "composer expression panel unavailable",
     )?;
     // The panel moves its selected content's AnyElement into a layout wrapper.
-    let panel = one(
-        code(image, panel_fn)?.windows(8).filter_map(|block| {
-            let [first, second, input, high, low, _, out, branch] = block else {
+    let panel_code = code(image, panel_fn)?;
+    let (panel, nested) = one(
+        panel_code.iter().enumerate().filter_map(|(at, branch)| {
+            let site = call(branch)?;
+            if site.0 <= anchor {
+                return None;
+            }
+            let before = &panel_code[..at];
+            let out = |ins: &Instruction, reg| {
+                ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == reg && ins.memory_base() == Register::RBP
+            };
+            let nested = out(before.last()?, Register::RDX);
+            let input_reg = if nested { Register::R8 } else { Register::RDX };
+            let (output, args) = before[..at - usize::from(nested)].split_last()?;
+            let end = args.iter().rposition(|ins| {
+                !matches!(ins.code(), Code::Mov_rm8_imm8 | Code::Mov_rm8_r8) || ins.memory_base() != Register::RBP
+            })?;
+            let [.., first, second, input, high, low] = &args[..=end] else {
                 return None;
             };
-            let site = call(branch)?;
             let load = |ins: &Instruction| {
                 matches!(ins.code(), Code::Movups_xmm_xmmm128 | Code::Movdqu_xmm_xmmm128)
                     && ins.memory_base() == Register::RBP
             };
             let store = |ins: &Instruction, register, offset| {
                 matches!(ins.code(), Code::Movaps_xmmm128_xmm | Code::Movdqa_xmmm128_xmm)
-                    && ins.memory_base() == Register::RDX
+                    && ins.memory_base() == input_reg
                     && ins.op1_register() == register
                     && ins.memory_displacement64() == offset
             };
-            if site.0 <= anchor
-                || !load(first)
+            if !load(first)
                 || !load(second)
                 || second.memory_displacement64() != first.memory_displacement64().wrapping_add(16)
-                || input.mnemonic() != Mnemonic::Lea
-                || input.op0_register() != Register::RDX
-                || input.memory_base() != Register::RBP
+                || !out(input, input_reg)
                 || !store(high, second.op0_register(), 16)
                 || !store(low, first.op0_register(), 0)
-                || out.mnemonic() != Mnemonic::Lea
-                || out.op0_register() != Register::RCX
-                || out.memory_base() != Register::RBP
+                || !out(output, Register::RCX)
             {
                 return None;
             }
+            if nested {
+                let tail = &panel_code[at + 1..];
+                let next = tail.iter().take(12).position(|ins| call(ins).is_some())?;
+                let child = tail[..next].last()?;
+                if !out(child, Register::R8) || child.memory_displacement64() != output.memory_displacement64() {
+                    return None;
+                }
+            }
             let wrapper = code(image, site.1).ok()?;
+            if nested
+                && !wrapper.iter().take_while(|ins| call(ins).is_none()).any(|ins| {
+                    ins.mnemonic() == Mnemonic::Mov
+                        && ins.op0_register() == Register::RDX
+                        && ins.op1_register() == Register::R8
+                })
+            {
+                return None;
+            }
             let copy = wrapper.iter().find_map(call)?.1;
             let copy: Vec<_> = Decoder::with_ip(64, image.read(copy, 32)?, copy as u64, DecoderOptions::NONE)
                 .into_iter()
@@ -339,7 +368,7 @@ fn locate(image: &Image) -> Result<Routes, String> {
                             && ins.memory_displacement64() == offset
                     })
                 })
-                .then_some(site)
+                .then_some((site, nested))
         }),
         "expression panel content wrapper unavailable",
     )?;
@@ -468,7 +497,7 @@ fn locate(image: &Image) -> Result<Routes, String> {
     )?;
     for (target, count, name) in [
         (direct_target(tabs.1), 2, "tabs"),
-        (panel.1, 2, "panel"),
+        (panel.1, if nested { 3 } else { 2 }, "panel"),
         (root.1, 5, "root"),
     ] {
         arguments::forwards(image, target, count).map_err(|err| err.describe(name))?;
@@ -476,6 +505,7 @@ fn locate(image: &Image) -> Result<Routes, String> {
     Ok(Routes {
         tabs,
         panel,
+        nested,
         root,
         stock_click,
         compact_tabs,
@@ -1085,46 +1115,48 @@ unsafe extern "C-unwind" fn on_compact_click(capture: usize, event: usize, windo
     unsafe { original(capture, event, window, app) };
 }
 
-unsafe extern "C-unwind" fn render_compact_panel(out: *mut Div, parent: *mut Div, child: *mut [u64; 4]) -> *mut Div {
-    trace_picker(8, "compact content");
-    let original = COMPACT_PANEL
-        .get()
-        .expect("compact expression panel installed before use");
-    let entry = (IN_PICKER.get() && ACTIVE.load(Relaxed) && gpui::is_ready())
-        .then(|| extensions::visible_for_slot(SLOT).into_iter().next())
-        .flatten();
-    let Some(entry) = entry else {
-        return unsafe { original(out, parent, child) };
-    };
+unsafe fn panel_content(child: *mut [u64; 4], width: f32) -> Option<[u64; 4]> {
+    if !IN_PICKER.get() || !ACTIVE.load(Relaxed) || !gpui::is_ready() {
+        return None;
+    }
+    let entry = extensions::visible_for_slot(SLOT).into_iter().next()?;
     let g = Gpui;
-    let body = content(&g, &entry, COMPACT_GRID_WIDTH);
-    let hidden = g.style(g.div(), |s| s.put(s.layout.display, 3u8));
-    // SAFETY: move the original child into the hidden parent exactly once.
-    let stock = g.push_any(hidden, unsafe { child.read() });
-    let mut element = [0; 4];
-    g.into_any(g.child(body, stock), element.as_mut_ptr().cast());
-    unsafe { original(out, parent, &mut element) }
-}
-
-unsafe extern "C-unwind" fn render_panel(out: *mut c_void, child: *mut [u64; 4]) -> *mut c_void {
-    trace_picker(4, "content");
-    let original = PANEL.get().expect("expression panel installed before use");
-    let extension = (IN_PICKER.get() && ACTIVE.load(Relaxed) && gpui::is_ready())
-        .then(|| extensions::visible_for_slot(SLOT).into_iter().next())
-        .flatten();
-    let Some(entry) = extension else {
-        // SAFETY: forward the stock AnyElement unchanged.
-        return unsafe { original(out, child) };
-    };
-    let g = Gpui;
-    let body = content(&g, &entry, GRID_WIDTH);
+    let body = content(&g, &entry, width);
     let hidden = g.style(g.div(), |s| s.put(s.layout.display, 3u8));
     // SAFETY: take ownership of the stock AnyElement once and keep it mounted off the layout.
     let stock = g.push_any(hidden, unsafe { child.read() });
     let mut element = [0; 4];
     g.into_any(g.child(body, stock), element.as_mut_ptr().cast());
-    // SAFETY: the wrapper consumes this AnyElement and writes its native output.
-    unsafe { original(out, &mut element) }
+    Some(element)
+}
+
+unsafe extern "C-unwind" fn render_compact_panel(out: *mut Div, parent: *mut Div, child: *mut [u64; 4]) -> *mut Div {
+    trace_picker(8, "compact content");
+    let original = COMPACT_PANEL
+        .get()
+        .expect("compact expression panel installed before use");
+    let mut content = unsafe { panel_content(child, COMPACT_GRID_WIDTH) };
+    unsafe { original(out, parent, content.as_mut().map_or(child, std::ptr::from_mut)) }
+}
+
+unsafe extern "C-unwind" fn render_nested_panel(
+    out: *mut c_void,
+    parent: *mut c_void,
+    child: *mut [u64; 4],
+) -> *mut c_void {
+    trace_picker(4, "content");
+    let original = NESTED_PANEL
+        .get()
+        .expect("nested expression panel installed before use");
+    let mut content = unsafe { panel_content(child, GRID_WIDTH) };
+    unsafe { original(out, parent, content.as_mut().map_or(child, std::ptr::from_mut)) }
+}
+
+unsafe extern "C-unwind" fn render_panel(out: *mut c_void, child: *mut [u64; 4]) -> *mut c_void {
+    trace_picker(4, "content");
+    let original = PANEL.get().expect("expression panel installed before use");
+    let mut content = unsafe { panel_content(child, GRID_WIDTH) };
+    unsafe { original(out, content.as_mut().map_or(child, std::ptr::from_mut)) }
 }
 
 pub fn install(image: &Image) -> String {
@@ -1148,12 +1180,21 @@ pub fn install(image: &Image) -> String {
             image,
             routes.panel.0,
             routes.panel.1,
-            render_panel as *const () as usize,
+            if routes.nested {
+                render_nested_panel as *const () as usize
+            } else {
+                render_panel as *const () as usize
+            },
             || {
-                // SAFETY: locate verified the native two-argument AnyElement wrapper.
-                PANEL
-                    .set(unsafe { std::mem::transmute::<usize, AppendPanel>(routes.panel.1) })
-                    .map_err(|_| "panel already installed")
+                if routes.nested {
+                    NESTED_PANEL
+                        .set(unsafe { std::mem::transmute::<usize, NestedPanel>(routes.panel.1) })
+                        .map_err(|_| "nested panel already installed")
+                } else {
+                    PANEL
+                        .set(unsafe { std::mem::transmute::<usize, AppendPanel>(routes.panel.1) })
+                        .map_err(|_| "panel already installed")
+                }
             },
         )?;
         replace_direct_call(

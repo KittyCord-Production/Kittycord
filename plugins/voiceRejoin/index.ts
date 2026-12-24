@@ -1,3 +1,4 @@
+import * as DataStore from "@api/DataStore";
 import { sendGatewayPayload } from "@api/Gateway";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
@@ -6,6 +7,8 @@ import { EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STORAGE_KEY = "lastVoiceSession";
+const CHANNEL_KEY = "VCLastVoiceChannel";
+const SESSION_KEY = "VCLastVoiceChannelSession";
 
 interface SavedSession {
     guildId: string | null;
@@ -16,6 +19,7 @@ interface SavedSession {
     selfDeaf?: boolean;
 }
 
+let generation = 0;
 let selfId: string | null = null;
 const dmChannels = new Set<string>();
 const channelOccupants = new Map<string, Set<string>>();
@@ -50,6 +54,31 @@ const settings = definePluginSettings({
         default: false,
     },
 });
+
+function saveSession(session: SavedSession) {
+    Storage.set(STORAGE_KEY, session as unknown as Equicord.Json);
+    void DataStore.setMany([
+        [CHANNEL_KEY, { guildId: session.guildId, channelId: session.channelId, timestamp: session.savedAt }],
+        [SESSION_KEY, true],
+    ]);
+}
+
+function recordSession(vs: { channel_id?: string | null; guild_id?: string | null; self_mute?: boolean; self_deaf?: boolean }) {
+    if (!vs.channel_id) return clearSession();
+    saveSession({
+        guildId: vs.guild_id ?? null,
+        channelId: vs.channel_id,
+        isDm: isDmChannel(vs.channel_id, vs.guild_id),
+        savedAt: Date.now(),
+        selfMute: Boolean(vs.self_mute),
+        selfDeaf: Boolean(vs.self_deaf),
+    });
+}
+
+function clearSession() {
+    Storage.delete(STORAGE_KEY);
+    void DataStore.set(SESSION_KEY, false);
+}
 
 function isDmChannel(channelId: string, guildId?: string | null): boolean {
     if (!guildId) return true;
@@ -116,24 +145,12 @@ definePlugin({
         for (const g of GuildStore.getGuilds()) recordGuildVoiceStates(g);
         if (selfId) {
             const vs = VoiceStateStore.getVoiceStateForUser(selfId);
-            if (typeof vs?.channel_id === "string") {
-                const isDm = isDmChannel(vs.channel_id, vs.guild_id);
-                if (!settings.store.applyOnlyToDms || isDm) {
-                    const session: SavedSession = {
-                        guildId: typeof vs.guild_id === "string" ? vs.guild_id : null,
-                        channelId: vs.channel_id,
-                        isDm,
-                        savedAt: Date.now(),
-                        selfMute: Boolean(vs.self_mute),
-                        selfDeaf: Boolean(vs.self_deaf),
-                    };
-                    Storage.set(STORAGE_KEY, session as unknown as Equicord.Json);
-                }
-            }
+            if (vs?.channel_id) recordSession(vs);
         }
     },
 
     stop() {
+        generation++;
         if (rejoinTimer !== null) {
             clearTimeout(rejoinTimer);
             rejoinTimer = null;
@@ -144,7 +161,8 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: Record<string, any>) {
+        async READY(data: Record<string, any>) {
+            const request = ++generation;
             if (rejoinTimer !== null) {
                 clearTimeout(rejoinTimer);
                 rejoinTimer = null;
@@ -161,15 +179,33 @@ definePlugin({
                 for (const g of data.guilds) recordGuildVoiceStates(g);
             }
 
-            const saved = Storage.get<SavedSession | null>(STORAGE_KEY, null);
+            const [active, channel] = await Promise.all([
+                DataStore.get<boolean>(SESSION_KEY),
+                DataStore.get<{ guildId: string | null; channelId: string; timestamp: number }>(CHANNEL_KEY),
+            ]);
+            if (request !== generation) return;
+            if (active === false) {
+                Storage.delete(STORAGE_KEY);
+                void DataStore.del(CHANNEL_KEY);
+                return;
+            }
+            const local = Storage.get<SavedSession | null>(STORAGE_KEY, null);
+            const saved = channel
+                ? {
+                    ...(local?.channelId === channel.channelId ? local : {}),
+                    ...channel,
+                    savedAt: channel.timestamp,
+                    isDm: isDmChannel(channel.channelId, channel.guildId),
+                }
+                : local;
             if (!saved || typeof saved.channelId !== "string") return;
             const ageSec = (Date.now() - saved.savedAt) / 1000;
             if (ageSec > (Number(settings.store.rejoinTimeout) || 30)) {
-                Storage.delete(STORAGE_KEY);
+                clearSession();
                 return;
             }
             if (settings.store.applyOnlyToDms && !saved.isDm) {
-                Storage.delete(STORAGE_KEY);
+                clearSession();
                 return;
             }
 
@@ -177,26 +213,25 @@ definePlugin({
             const delayMs = Math.max(0, (Number.isFinite(rawDelay) ? rawDelay : 2) * 1000);
             rejoinTimer = setTimeout(() => {
                 rejoinTimer = null;
-                const latest = Storage.get<SavedSession | null>(STORAGE_KEY, null) ?? saved;
-                const latestAgeSec = (Date.now() - latest.savedAt) / 1000;
-                if (latestAgeSec > (Number(settings.store.rejoinTimeout) || 30)) {
-                    Storage.delete(STORAGE_KEY);
+                if (request !== generation) return;
+                if (Date.now() - saved.savedAt > settings.store.rejoinTimeout * 1000) {
+                    clearSession();
                     return;
                 }
-                if (settings.store.applyOnlyToDms && !latest.isDm) {
-                    Storage.delete(STORAGE_KEY);
+                if (settings.store.applyOnlyToDms && !saved.isDm) {
+                    clearSession();
                     return;
                 }
-                if (isSelfCurrentlyInVoice() || shouldSkipEmpty(latest)) {
-                    Storage.delete(STORAGE_KEY);
+                if (isSelfCurrentlyInVoice() || shouldSkipEmpty(saved)) {
+                    clearSession();
                     return;
                 }
-                Storage.delete(STORAGE_KEY);
+                saveSession(saved);
                 sendGatewayPayload(4, {
-                    guild_id: latest.guildId,
-                    channel_id: latest.channelId,
-                    self_mute: Boolean(latest.selfMute),
-                    self_deaf: Boolean(latest.selfDeaf),
+                    guild_id: saved.guildId,
+                    channel_id: saved.channelId,
+                    self_mute: Boolean(saved.selfMute),
+                    self_deaf: Boolean(saved.selfDeaf),
                 });
             }, delayMs);
         },
@@ -224,22 +259,10 @@ definePlugin({
             }
             const meId = selfId ?? UserStore.getCurrentUser()?.id ?? null;
             if (meId && vs.user_id === meId) {
-                if (typeof vs.channel_id === "string") {
-                    const isDm = isDmChannel(vs.channel_id, vs.guild_id);
-                    if (!settings.store.applyOnlyToDms || isDm) {
-                        const session: SavedSession = {
-                            guildId: typeof vs.guild_id === "string" ? vs.guild_id : null,
-                            channelId: vs.channel_id,
-                            isDm,
-                            savedAt: Date.now(),
-                            selfMute: Boolean(vs.self_mute),
-                            selfDeaf: Boolean(vs.self_deaf),
-                        };
-                        Storage.set(STORAGE_KEY, session as unknown as Equicord.Json);
-                    }
-                } else {
-                    Storage.delete(STORAGE_KEY);
-                }
+                generation++;
+                if (rejoinTimer !== null) clearTimeout(rejoinTimer);
+                rejoinTimer = null;
+                recordSession(vs);
             }
         },
     },

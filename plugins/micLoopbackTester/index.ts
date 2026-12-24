@@ -1,3 +1,4 @@
+import { MediaEngineStore, UserStore, VoiceActions, VoiceStateStore } from "@api/Stores";
 import { addUserAreaButton, updateUserAreaButton } from "@api/UserArea";
 import { EquicordDevs } from "@utils/constants";
 import { log } from "@utils/Logger";
@@ -7,6 +8,7 @@ import definePlugin from "@utils/types";
 const SLOT_ID = "mic-loopback-tester";
 let removeButton: (() => void) | undefined;
 let testing = false;
+let selfDeafenedByPlugin = false;
 let unavailableLogged = false;
 
 function syncButton(): void {
@@ -14,6 +16,17 @@ function syncButton(): void {
         slash: !testing,
         redGlow: !testing,
     });
+}
+
+function isInVoiceChannel(): boolean {
+    const id = UserStore.getCurrentUser()?.id;
+    if (!id) return false;
+    return Boolean(VoiceStateStore.getVoiceStateForUser(String(id))?.channel_id);
+}
+
+function undeafen(): void {
+    if (selfDeafenedByPlugin && MediaEngineStore.isSelfDeaf()) VoiceActions.toggleSelfDeaf();
+    selfDeafenedByPlugin = false;
 }
 
 definePlugin({
@@ -36,6 +49,8 @@ definePlugin({
                     return;
                 }
                 testing = !testing;
+                if (!testing) undeafen();
+                else if (isInVoiceChannel() && !MediaEngineStore.isSelfDeaf()) selfDeafenedByPlugin = VoiceActions.toggleSelfDeaf();
                 syncButton();
             },
         });
@@ -43,6 +58,7 @@ definePlugin({
 
     stop() {
         if (testing) setMicLoopback?.(false);
+        undeafen();
         testing = false;
         removeButton?.();
         removeButton = undefined;

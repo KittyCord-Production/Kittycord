@@ -3,51 +3,6 @@ import { MessageStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-const SUFFIX_RE = /\s*\(\d+ votes?, \d+%\)$/;
-
-function stripSuffix(text: string): string {
-    return text.replace(SUFFIX_RE, "");
-}
-
-function enrichPoll(msg: Record<string, any>): boolean {
-    const poll = msg?.poll;
-    let changed = false;
-    if (poll && Array.isArray(poll.answers)) {
-        const answerCounts = Array.isArray(poll.results?.answer_counts) ? poll.results.answer_counts : [];
-        const counts = new Map<number, number>();
-        let total = 0;
-        for (const c of answerCounts) {
-            if (typeof c?.id === "number" && typeof c?.count === "number") {
-                counts.set(c.id, c.count);
-                total += c.count;
-            }
-        }
-
-        for (const ans of poll.answers) {
-            const rawText = ans?.poll_media?.text;
-            if (typeof ans?.answer_id !== "number" || typeof rawText !== "string") continue;
-            const base = stripSuffix(rawText);
-            const n = counts.get(ans.answer_id) ?? 0;
-            const nextText = total > 0
-                ? `${base} (${n} ${n === 1 ? "vote" : "votes"}, ${Math.round((n / total) * 100)}%)`
-                : base;
-            if (nextText !== rawText) {
-                ans.poll_media.text = nextText;
-                changed = true;
-            }
-        }
-    }
-
-    if (Array.isArray(msg?.message_snapshots)) {
-        for (const snap of msg.message_snapshots) {
-            if (snap?.message && enrichPoll(snap.message)) {
-                changed = true;
-            }
-        }
-    }
-    return changed;
-}
-
 function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; answer_id?: number; user_id?: string; }, delta: 1 | -1): void {
     if (typeof data?.channel_id !== "string" || typeof data?.message_id !== "string" || typeof data?.answer_id !== "number") return;
     const msg = MessageStore.getMessage(data.channel_id, data.message_id);
@@ -66,9 +21,7 @@ function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; a
         poll.results.answer_counts.push({ id: data.answer_id, count: 1, me_voted: isMe });
     }
 
-    if (enrichPoll({ poll })) {
-        updateMessage(data.channel_id, data.message_id, { poll });
-    }
+    updateMessage(data.channel_id, data.message_id, { poll });
 }
 
 definePlugin({
@@ -77,13 +30,32 @@ definePlugin({
     authors: [EquicordDevs.lethied],
     tags: ["Chat", "Utility"],
 
-    gatewayBefore: {
-        MESSAGE_CREATE(msg: Record<string, any>) {
-            if (enrichPoll(msg)) return msg;
-        },
-        MESSAGE_UPDATE(msg: Record<string, any>) {
-            if (enrichPoll(msg)) return msg;
-        },
+    renderMessageAccessory({ message }) {
+        const poll = message.poll ?? message.message_snapshots?.[0]?.message?.poll;
+        if (!Array.isArray(poll?.answers)) return null;
+        const counts = new Map<number, number>();
+        let total = 0;
+        for (const c of Array.isArray(poll.results?.answer_counts) ? poll.results.answer_counts : []) {
+            if (typeof c?.id === "number" && typeof c?.count === "number") {
+                counts.set(c.id, c.count);
+                total += c.count;
+            }
+        }
+        const rows: Equicord.UiNode[] = [];
+        for (const ans of poll.answers) {
+            if (typeof ans?.answer_id !== "number" || typeof ans?.poll_media?.text !== "string") continue;
+            const n = counts.get(ans.answer_id) ?? 0;
+            rows.push({
+                type: "row",
+                gap: 6,
+                align: "center",
+                children: [
+                    { type: "text", text: ans.poll_media.text },
+                    { type: "text", text: `${n} ${n === 1 ? "vote" : "votes"}, ${total > 0 ? Math.round((n / total) * 100) : 0}%`, color: "muted" },
+                ],
+            });
+        }
+        return rows.length ? { type: "stack", gap: 2, children: rows } : null;
     },
 
     gateway: {

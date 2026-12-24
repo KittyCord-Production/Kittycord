@@ -19,13 +19,13 @@ definePlugin({
     start() {
         removeContextMenu = addContextMenuItem("message", {
             id: "unsuppress-embeds",
-            label: "Unsuppress / Suppress Embeds",
+            label: "Unsuppress Embeds",
             icon: "icons/Eye.svg",
             before: "Delete Message",
             requires: "message",
             render: ({ channelId, messageId }) => {
                 const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
-                if (!msg) return {};
+                if (!msg) return null;
                 const isSuppressed = ((typeof msg.flags === "number" ? msg.flags : 0) & EMBED_SUPPRESSED) !== 0;
                 const hasSnapshotEmbeds = Array.isArray(msg.message_snapshots)
                     && msg.message_snapshots.some((s: any) => Array.isArray(s?.message?.embeds) && s.message.embeds.length > 0);

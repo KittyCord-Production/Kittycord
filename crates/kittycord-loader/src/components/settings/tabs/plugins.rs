@@ -103,6 +103,8 @@ static ARMED_DISABLE: AtomicBool = AtomicBool::new(false);
 static MODAL_PLUGIN: Mutex<Option<&'static str>> = Mutex::new(None);
 // What a plugin said about the last value entered, by setting key.
 static ERRORS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static REVEALED_INPUT: Mutex<Option<&'static str>> = Mutex::new(None);
+static COLOR_PICKER: Mutex<Option<&'static str>> = Mutex::new(None);
 static SEARCH: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<&'static str> = Mutex::new(SHOW_ALL);
 static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -302,6 +304,7 @@ fn open_link(url: &'static str) {
 
 // A rejected entry and its error do not outlive the dialog they were typed in.
 pub(crate) fn forget_rejected() {
+    mask_component_input();
     for key in std::mem::take(&mut *ERRORS.lock().unwrap_or_else(|err| err.into_inner())).into_keys() {
         forget_text_inputs(&key);
     }
@@ -394,7 +397,7 @@ fn reset_all(arg: &str) {
     };
     for setting in plugin.settings {
         // Not through change: a reset also covers what is disabled.
-        if !matches!(setting.default, Literal::Component) && setting.value() != setting.default.value() {
+        if !matches!(setting.default, Literal::Component(None)) && setting.value() != setting.default.value() {
             settings_model::put(setting.key, setting.default.value());
             if setting.restart_needed {
                 RESTART.store(true, Ordering::Relaxed);
@@ -403,11 +406,6 @@ fn reset_all(arg: &str) {
     }
     forget_rejected();
     crate::plugin_api::notifications::show_with_kind(format!("Settings for {} have been reset.", plugin.name), 1);
-}
-
-fn reset(arg: &'static str) {
-    let Some((key, _)) = arg.rsplit_once(' ') else { return };
-    change(key, |setting| Some(setting.default.value()));
 }
 
 fn paste(arg: &'static str) {
@@ -608,14 +606,17 @@ fn tile(g: &Gpui, sections: &[(&str, String)]) -> Div {
     g.child(g.card(0.0, 14.0, SURFACE, true), content)
 }
 
-const CARD_HEIGHT: f32 = 96.0;
+const CARD_HEIGHT: f32 = 112.0;
 const ROW_GAP: f32 = 12.0;
 const ROW_STRIDE: f32 = CARD_HEIGHT + ROW_GAP;
+
 // Generous overscan (8 rows = 864px above and below the viewport) prevents any pop-in
 // during fast macOS trackpad flicks while keeping mounted cards ~10x lower than 364.
 const OVERSCAN_ROWS: usize = 8;
 const PLUGINS_HEADER_ESTIMATE: f32 = 440.0;
 const VIRTUALIZE_THRESHOLD_ROWS: usize = 24;
+const ICON_COLUMNS: usize = 9;
+const ICON_ROW_STRIDE: f32 = 84.0;
 pub(super) const SWITCH_LEFT_PADDING: f32 = 13.0;
 
 fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled: bool) -> Div {
@@ -643,7 +644,7 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
         None => icon,
     };
     let icon = g.style(icon, |style| {
-        style.px::<1>(style.layout.inset + 24, SWITCH_LEFT_PADDING)
+        style.px::<1>(style.layout.inset + 24, SWITCH_LEFT_PADDING);
     });
     #[cfg(any(windows, target_os = "macos"))]
     let source_icon = g.style(g.image(meta.source_badge, 20.0), |style| {
@@ -657,10 +658,10 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
     let controls = g.child(g.child(controls, source_icon), icon);
     let change: fn(&'static str, bool) = if plugin.required { |_, _| {} } else { set };
     let controls = g.child(controls, g.switch_row(plugin.name, "", "", enabled, change));
-    card_content(g, plugin, controls, CARD_HEIGHT)
+    card_content(g, plugin, controls, CARD_HEIGHT, true)
 }
 
-fn card_content(g: &Gpui, plugin: &Plugin, controls: Div, height: f32) -> Div {
+fn card_content(g: &Gpui, plugin: &Plugin, controls: Div, height: f32, fixed: bool) -> Div {
     let title = g.style(g.text(plugin.name, 16.0, 700.0, TEXT), |style| {
         style.flex_grow(1.0);
         style.flex_shrink(1.0);
@@ -671,20 +672,30 @@ fn card_content(g: &Gpui, plugin: &Plugin, controls: Div, height: f32) -> Div {
         style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
     });
     let header = g.style(row(g, 6.0, SPACE_BETWEEN), |style| {
-        style.px::<1>(style.layout.min_size + 8, 24.0);
+        let slot = if fixed {
+            style.layout.size
+        } else {
+            style.layout.min_size
+        };
+        style.px::<1>(slot + 8, 24.0);
         style.flex_shrink(0.0);
     });
     let header = g.child(g.child(header, title), controls);
     let note = g.style(g.text(plugin.description, 13.0, 0.0, MUTED), |style| {
         style.px::<1>(style.layout.line_height, 16.25);
-        style.px::<1>(style.layout.size + 8, 40.0);
+        style.px::<1>(style.layout.min_size + 8, 40.0);
         style.put(style.layout.overflow, [2u8; 2]);
         style.put(style.layout.line_clamp, [1u64, 2]);
         style.put(style.layout.text_overflow, 0u64);
         style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
     });
     let card = g.style(g.card(6.0, 12.0, SURFACE, true), |style| {
-        style.px::<1>(style.layout.min_size + 8, height);
+        if fixed {
+            style.px::<1>(style.layout.size + 8, height);
+            style.put(style.layout.overflow, [2u8; 2]);
+        } else {
+            style.px::<1>(style.layout.min_size + 8, height);
+        }
         style.flex_shrink(0.0);
     });
     let card = g.child(g.child(card, header), note);
@@ -731,7 +742,7 @@ pub(crate) fn new_plugin_card(g: &Gpui, name: &str, is_new: bool) -> Div {
     controls = g.child(controls, settings);
     let toggle = g.switch_with(plugin.name, "", "", plugin.enabled(), plugin.required, set_in_modal);
     controls = g.child(controls, toggle);
-    card_content(g, plugin, controls, 90.0)
+    card_content(g, plugin, controls, 90.0, false)
 }
 
 fn set_in_modal(name: &'static str, checked: bool) {
@@ -803,6 +814,19 @@ pub(crate) fn plugin_cards_grid(g: &Gpui, plugins: &[&'static Plugin], header_of
         list = g.child(list, spacer(g, (total_rows - end_row) as f32 * ROW_STRIDE));
     }
     list
+}
+
+pub(crate) fn plugin_cards_column(g: &Gpui, plugins: &[&'static Plugin]) -> Div {
+    let metas = card_meta_batch(plugins);
+    plugins
+        .iter()
+        .zip(metas)
+        .fold(g.stack(ROW_GAP), |list, (plugin, meta)| {
+            let enabled = settings_model::with_read(|store| {
+                plugins::resolve_enabled(plugin.required, plugin.enabled_by_default, store.get(&meta.enabled_key))
+            });
+            g.child(list, card_fast(g, plugin, meta, enabled))
+        })
 }
 
 #[cfg(test)]
@@ -1016,11 +1040,27 @@ fn maybe_mark_component_restart(plugin: &str, key: &str) {
 }
 
 fn component_button(token: &'static str) {
+    mask_component_input();
     let mut parts = token.split('\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
         bridge::ui_action(plugin, key, action, None);
         maybe_mark_component_restart(plugin, key);
     }
+}
+
+pub(crate) fn mask_component_input() {
+    *COLOR_PICKER.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    if let Some(token) = REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner()).take() {
+        forget_text_inputs(token);
+    }
+}
+
+fn toggle_component_input(token: &'static str) {
+    {
+        let mut revealed = REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner());
+        *revealed = (*revealed != Some(token)).then_some(token);
+    }
+    let _ = redraw_view();
 }
 
 fn component_input(token: &'static str, text: &str) {
@@ -1029,6 +1069,28 @@ fn component_input(token: &'static str, text: &str) {
         bridge::ui_action(plugin, key, action, Some(text.to_owned()));
         maybe_mark_component_restart(plugin, key);
     }
+}
+
+fn toggle_color_picker(token: Option<&'static str>, app: *mut c_void) {
+    {
+        let mut open = COLOR_PICKER.lock().unwrap_or_else(|err| err.into_inner());
+        *open = token.filter(|id| Some(*id) != *open);
+    }
+    if redraw_view().is_err() {
+        Gpui::notify_current_view(app);
+    }
+}
+
+fn color_slider_arg(token: &str, hex: &str, offset: usize) -> String {
+    let mut arg = hex.to_ascii_lowercase();
+    arg.replace_range(offset..offset + 2, "xx");
+    format!("#{arg}\x1f{token}")
+}
+
+fn picked_color(arg: &str, fraction: f32) -> Option<(&str, String)> {
+    let (hex, token) = arg.split_once('\x1f')?;
+    let channel = (fraction.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some((token, hex.replace("xx", &format!("{channel:02x}"))))
 }
 
 fn component_slide(arg: &str, fraction: f32, _: *mut c_void) {
@@ -1306,6 +1368,69 @@ fn render_extension_node_at(
     }
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
+        "profile_collection" if slot == "profile_collection" => {
+            let action = node["action"].as_str().unwrap_or_default();
+            let Some((_, token)) = control(next, slot, owner, id, action) else {
+                return g.div();
+            };
+            let label = node["label"].as_str().unwrap_or_default();
+            let mut collection = g.style(row(g, 4.0, SPACE_BETWEEN), |style| {
+                style.width(1.0);
+                style.px::<4>(style.layout.padding, 8.0);
+                style.px::<4>(style.layout.corner_radii, 8.0);
+                style.background([0.0, 0.0, 1.0, 0.14]);
+            });
+            collection = g.hover_background(collection, [0.0, 0.0, 1.0, 0.22]);
+            let title = g.style(g.text(label, 12.0, 500.0, TEXT), |style| {
+                style.put(style.layout.text_color, 0u32)
+            });
+            collection = g.child(collection, title);
+            let mut tiles = g.style(row(g, 4.0, FLEX_END), |style| {
+                style.flex_shrink(0.0);
+                style.px::<1>(style.layout.size + 8, 24.0);
+            });
+            let previews = node["previews"].as_array().map_or(&[][..], Vec::as_slice);
+            let shown = previews.len().min(3);
+            let remaining = node["count"].as_u64().unwrap_or_default().saturating_sub(shown as u64);
+            let more = serde_json::json!({ "text": format!("+{remaining}") });
+            for preview in previews.iter().take(shown).chain((remaining > 0).then_some(&more)) {
+                let background = crate::components::plugin_modal::parse_color(
+                    preview["background"].as_str(),
+                    [0.0, 0.0, 0.08, 0.72],
+                );
+                let mut tile = g.style(row(g, 0.0, CENTER), |style| {
+                    style.px::<2>(style.layout.size, 24.0);
+                    style.px::<4>(style.layout.corner_radii, 4.0);
+                    style.background(background);
+                });
+                let text = preview["text"].as_str().unwrap_or_default();
+                let image = preview["src"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://"))
+                    .and_then(crate::plugin_api::notifications::loaded_image);
+                let content = if let Some((asset, _)) = image {
+                    g.rounded_image_with_radius(asset, 24.0, 4.0)
+                } else if let Some(user) = preview["userId"].as_str().and_then(|id| id.parse().ok())
+                    && crate::plugin_api::extensions::is_snowflake(user)
+                    && let Some(avatar) = g.native_avatar(user, text, 1)
+                {
+                    avatar
+                } else if let Some(icon) = g.valid_icon(preview) {
+                    g.hover_icon(icon, 16.0, TEXT, TEXT)
+                } else {
+                    let color = if background[2] > 0.6 {
+                        [0.0, 0.0, 0.1, 1.0]
+                    } else {
+                        TEXT
+                    };
+                    g.text(text, if text.len() > 3 { 10.0 } else { 12.0 }, 700.0, color)
+                };
+                tile = g.child(tile, content);
+                tiles = g.child(tiles, tile);
+            }
+            collection = g.child(collection, tiles);
+            g.attach_left_click_owned(collection, &token, |token, _| ext_node_button(token))
+        }
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
             let mut stack = g.stack(gap);
@@ -1355,7 +1480,14 @@ fn render_extension_node_at(
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let (color, hover, _) = Gpui::slot_icon_colors(node);
-                g.hover_icon(icon_path, size, color, hover)
+                let icon = g.hover_icon(icon_path, size, color, hover);
+                if let Some(tooltip) = node["tooltip"].as_str().filter(|text| !text.is_empty())
+                    && let Some(place) = next()
+                {
+                    g.child(icon, g.cover_button_owned(place, "", tooltip, 0, |_| {}))
+                } else {
+                    icon
+                }
             } else {
                 g.div()
             }
@@ -1411,6 +1543,11 @@ fn render_extension_node_at(
             let label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
+            if let Some((image, size)) = g.button_image(node, 26.0) {
+                let tooltip = node["tooltip"].as_str().unwrap_or(label);
+                let (_, _, bg) = Gpui::slot_icon_colors(node);
+                return g.slot_glyph_button_owned(place, &token, tooltip, image, size, 4.0, bg, ext_node_button);
+            }
             if let (Some(icon_path), true, false) = (icon, label.is_empty(), disabled) {
                 let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
@@ -1441,7 +1578,14 @@ fn node_token(plugin: &str, key: &str, action: &str, node: &Value) -> Result<&'s
     }
 }
 
-fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Value, depth: usize) -> Div {
+pub(in crate::components::settings) fn render_ui_node(
+    g: &Gpui,
+    plugin: &'static str,
+    key: &'static str,
+    node: &Value,
+    depth: usize,
+    scroll: Option<(f32, f32)>,
+) -> Div {
     if depth >= MAX_UI_NODE_DEPTH {
         return g.div();
     }
@@ -1451,7 +1595,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
             let mut stack = g.stack(gap);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1));
+                stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
             stack
         }
@@ -1468,7 +1612,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1));
+                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
             container
         }
@@ -1478,7 +1622,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let bordered = node["bordered"].as_bool().unwrap_or(true);
             let mut container = g.card(gap, padding, SURFACE, bordered);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1));
+                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
             container
         }
@@ -1536,19 +1680,63 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let action = node["action"].as_str().unwrap_or_default();
             let value = node["value"].as_str().unwrap_or_default();
             let disabled = node["disabled"].as_bool().unwrap_or(false);
+            let sensitive = node["sensitive"].as_bool().unwrap_or(false);
+            let masked = if value.is_empty() { "Not set" } else { "********" };
             let placeholder =
                 interned_placeholder(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let token = node_token(plugin, key, action, node);
             let (false, Ok(token)) = (disabled, token) else {
-                return g.text(value, 13.0, 0.0, MUTED);
+                return g.text(if sensitive { masked } else { value }, 13.0, 0.0, MUTED);
             };
             let holder = || {
                 g.style(g.div(), |style| {
                     style.flex_grow(1.0);
                 })
             };
-            g.text_input(holder, token, value, placeholder, component_input)
-                .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
+            if !sensitive {
+                return (node["multiline"] == true)
+                    .then(|| g.text_area(holder, token, value, placeholder, component_input))
+                    .flatten()
+                    .or_else(|| g.text_input(holder, token, value, placeholder, component_input))
+                    .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED));
+            }
+            let revealed = *REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner()) == Some(token);
+            let field = g
+                .password_input(holder, token, value, placeholder, component_input, !revealed)
+                .or_else(|| {
+                    revealed
+                        .then(|| g.text_input(holder, token, value, placeholder, component_input))
+                        .flatten()
+                })
+                .unwrap_or_else(|| g.child(holder(), g.text(masked, 13.0, 0.0, MUTED)));
+            let (label, icon) = if revealed {
+                ("Hide", "icons/EyeSlash.svg")
+            } else {
+                ("Reveal", "icons/Eye.svg")
+            };
+            let eye = g.style(g.flex(g.div()), |style| {
+                style.put(style.layout.position, 1u8);
+                style.px::<1>(style.layout.inset, 0.0);
+                style.px::<1>(style.layout.inset + 8, 4.0);
+                style.px::<1>(style.layout.inset + 16, 0.0);
+                style.put(style.layout.align_items, CENTER);
+            });
+            let eye = g.child(
+                eye,
+                g.slot_icon_button(
+                    token,
+                    label,
+                    icon,
+                    24.0,
+                    16.0,
+                    4.0,
+                    MUTED,
+                    TEXT,
+                    None,
+                    toggle_component_input,
+                ),
+            );
+            g.child(g.child(g.div(), field), eye)
         }
         "slider" => {
             let action = node["action"].as_str().unwrap_or_default();
@@ -1591,10 +1779,51 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             });
             let mut input = node.clone();
             input["type"] = "input".into();
-            g.child(
-                g.child(row(g, 8.0, START), swatch),
-                render_ui_node(g, plugin, key, &input, depth + 1),
-            )
+            let field = g.child(
+                row(g, 8.0, START),
+                render_ui_node(g, plugin, key, &input, depth + 1, scroll),
+            );
+            let action = node["action"].as_str().unwrap_or_default();
+            let (false, Ok(token)) = (node["disabled"] == true, node_token(plugin, key, action, node)) else {
+                return g.child(field, swatch);
+            };
+            let swatch = g.style(swatch, |style| style.put(style.layout.mouse_cursor, 5u8));
+            let swatch = g.attach_left_click(swatch, token, |token, app| toggle_color_picker(Some(token), app));
+            let field = g.child(field, swatch);
+            if *COLOR_PICKER.lock().unwrap_or_else(|err| err.into_inner()) != Some(token) {
+                return field;
+            }
+            let hex = value
+                .trim()
+                .strip_prefix('#')
+                .filter(|hex| matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("000000");
+            let mut panel = g.style(g.menu_panel(224.0), |style| {
+                style.put(style.layout.position, 1u8);
+                style.px::<1>(style.layout.inset, 40.0);
+                style.px::<1>(style.layout.inset + 8, 0.0);
+                style.px::<4>(style.layout.padding, 16.0);
+            });
+            for (offset, label) in (0..hex.len()).step_by(2).zip(["R", "G", "B", "A"]) {
+                let Ok(channel) = u8::from_str_radix(&hex[offset..offset + 2], 16) else {
+                    continue;
+                };
+                let shown = channel.to_string();
+                let marks = [(0.0, label), (255.0, shown.as_str())];
+                let arg = color_slider_arg(token, hex, offset);
+                let slider = g.slider(channel.into(), &marks, false, &shown, &arg, |arg, fraction, _| {
+                    let Some((id, hex)) = picked_color(arg, fraction) else {
+                        return;
+                    };
+                    let open = *COLOR_PICKER.lock().unwrap_or_else(|err| err.into_inner());
+                    if let Some(token) = open.filter(|token| *token == id) {
+                        component_input(token, &hex);
+                        let _ = redraw_view();
+                    }
+                });
+                panel = g.child(panel, slider);
+            }
+            g.deferred_anchored_overlay(field, panel, Some(|app| toggle_color_picker(None, app)), 32.0, -40.0)
         }
         "select" => {
             let Ok(id) = interned(&format!("{plugin}-{key}-{}", node["id"].as_str().unwrap_or("select"))) else {
@@ -1648,6 +1877,11 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
+            if let Some((image, size)) = g.button_image(node, 28.0) {
+                let tooltip = node["tooltip"].as_str().unwrap_or(raw_label);
+                let (_, _, bg) = Gpui::slot_icon_colors(node);
+                return g.slot_glyph_button(token, tooltip, image, size, 4.0, bg, component_button);
+            }
             if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
                 let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
@@ -1683,8 +1917,57 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 }
             }
         }
+        "icon_grid" => {
+            let icons = node["icons"].as_array().map_or(&[][..], Vec::as_slice);
+            let total_rows = icons.len().div_ceil(ICON_COLUMNS);
+            let rows = visible_icon_rows(total_rows, scroll);
+            let mut list = g.child(g.stack(0.0), spacer(g, rows.start as f32 * ICON_ROW_STRIDE));
+            for icons in icons.chunks(ICON_COLUMNS).take(rows.end).skip(rows.start) {
+                let mut line = g.style(g.flex(g.div()), |style| {
+                    style.px::<1>(style.layout.size + 8, ICON_ROW_STRIDE);
+                    style.flex_shrink(0.0);
+                });
+                for icon in icons {
+                    let cell = g.style(g.stack(4.0), |style| {
+                        style.width(1.0 / ICON_COLUMNS as f32);
+                        style.flex_shrink(0.0);
+                        style.put(style.layout.align_items, CENTER);
+                    });
+                    let action = icon.as_str().unwrap_or_default();
+                    let (Some(path), Ok(token)) = (
+                        g.valid_icon(&serde_json::json!({ "icon": icon })),
+                        interned(&format!("{plugin}\x1f{key}\x1f{action}")),
+                    ) else {
+                        line = g.child(line, cell);
+                        continue;
+                    };
+                    let name = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".svg");
+                    let button =
+                        g.slot_icon_button(token, name, path, 56.0, 32.0, 8.0, ICON, TEXT, None, component_button);
+                    let label = g.style(g.text(name, 12.0, 600.0, TEXT), |style| {
+                        style.px::<1>(style.layout.max_size, 64.0);
+                        style.put(style.layout.overflow, [2u8; 2]);
+                        style.put(style.layout.white_space, 1u8);
+                        style.put(style.layout.text_overflow, 0u64);
+                        style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
+                    });
+                    line = g.child(line, g.child(g.child(cell, button), label));
+                }
+                list = g.child(list, line);
+            }
+            g.child(list, spacer(g, (total_rows - rows.end) as f32 * ICON_ROW_STRIDE))
+        }
         _ => g.div(),
     }
+}
+
+fn visible_icon_rows(total_rows: usize, scroll: Option<(f32, f32)>) -> std::ops::Range<usize> {
+    let Some((scroll_y, viewport_h)) = scroll else {
+        return 0..total_rows;
+    };
+    let visible_rows = (viewport_h / ICON_ROW_STRIDE).ceil() as usize + 2;
+    let first_visible = ((scroll_y / ICON_ROW_STRIDE) as usize).min(total_rows.saturating_sub(visible_rows));
+    first_visible.saturating_sub(OVERSCAN_ROWS)..(first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows)
 }
 
 fn setting_row(
@@ -1693,12 +1976,18 @@ fn setting_row(
     setting: &'static Setting,
     placeholder: &str,
     multiline: bool,
+    password: bool,
+    disabled: bool,
 ) -> Div {
-    let placeholder = interned_placeholder(placeholder).unwrap_or_default();
-    if matches!(setting.default, Literal::Component) {
+    let placeholder = match (placeholder, setting.default) {
+        ("", Literal::Number(_)) => "Enter a number",
+        ("", _) => "Enter a value",
+        _ => interned_placeholder(placeholder).unwrap_or_default(),
+    };
+    if matches!(setting.default, Literal::Component(_)) {
         let short_key = setting.key.rsplit('.').next().unwrap_or(setting.key);
         return match bridge::render_ui(plugin_name, short_key) {
-            Some(tree) => render_ui_node(g, plugin_name, short_key, &tree, 0),
+            Some(tree) => render_ui_node(g, plugin_name, short_key, &tree, 0, None),
             None => g.text(
                 &format!("Enable {plugin_name} to configure this section."),
                 13.0,
@@ -1716,31 +2005,25 @@ fn setting_row(
                 .flat_map(|plugin| plugin.settings)
                 .any(|other| other.key == key && other.value() == true)
         });
-        let switch = g.switch_row(
+        return g.switch_with(
             setting.key,
             setting.label,
             setting.description,
             checked,
-            if locked {
-                |_, _| {}
-            } else {
-                |key, checked| {
-                    change(key, |_| Some(Value::Bool(checked)));
-                }
+            disabled || locked,
+            |key, checked| {
+                change(key, |_| Some(Value::Bool(checked)));
             },
         );
-        if !locked {
-            return switch;
-        }
-        return dim(g, switch);
     }
-    let mut content = g.child(g.stack(8.0), g.text(setting.label, 16.0, 600.0, TEXT));
+    let mut heading = g.child(g.stack(4.0), g.text(setting.label, 16.0, 600.0, TEXT));
     if !setting.description.is_empty() {
-        content = g.child(content, g.text(setting.description, 14.0, 0.0, MUTED));
+        heading = g.child(heading, g.text(setting.description, 14.0, 0.0, MUTED));
     }
+    let content = g.child(g.stack(8.0), heading);
     let list = setting.choices.list();
     match setting.choices {
-        Choices::Options(_) if list.len() > 3 => {
+        Choices::Options(_) => {
             let Ok(id) = interned(&format!("setting-{}", setting.key)) else {
                 return content;
             };
@@ -1760,21 +2043,8 @@ fn setting_row(
                 .position(|choice| choice.value.is(&value))
                 .map(|index| format!("{} {index}", setting.key))
                 .unwrap_or_default();
-            let select = g.select(id, &choices, &current, false, choose);
+            let select = g.select(id, &choices, &current, disabled, choose);
             return g.child(content, select);
-        }
-        Choices::Options(_) => {
-            let mut controls = g.style(row(g, 8.0, START), |style| {
-                style.put(style.layout.flex_wrap, 1u8);
-            });
-            for (index, choice) in list.iter().enumerate() {
-                let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
-                let Ok(arg) = interned(&format!("{} {index}", setting.key)) else {
-                    continue;
-                };
-                controls = g.child(controls, g.button_for(g.div(), arg, choice.label, variant, choose));
-            }
-            return g.child(content, controls);
         }
         Choices::Marks(_) | Choices::Steps(_) if !list.is_empty() => {
             let marks: Vec<(f32, &str)> = list
@@ -1784,12 +2054,12 @@ fn setting_row(
                     _ => None,
                 })
                 .collect();
-            let shown = list
-                .iter()
-                .find(|choice| choice.value.is(&value))
-                .map_or_else(|| value.to_string(), |choice| choice.label.to_owned());
-            let value = value.as_f64().unwrap_or_default() as f32;
-            return g.child(content, g.slider(value, &marks, false, &shown, setting.key, slide));
+            let value = value.as_f64().unwrap_or_default();
+            let shown = format!("{value:.2}");
+            return g.child(
+                content,
+                g.slider(value as f32, &marks, disabled, &shown, setting.key, slide),
+            );
         }
         _ => {}
     }
@@ -1810,12 +2080,52 @@ fn setting_row(
         })
     };
     let value = value.as_str().unwrap_or(&text);
-    if let Some(input) = multiline
-        .then(|| g.text_area(input, setting.key, value, placeholder, edit))
-        .flatten()
-        .or_else(|| g.text_input(input, setting.key, value, placeholder, edit))
-    {
+    if disabled {
+        let shown = match (password, value.is_empty()) {
+            (true, true) => "Not set",
+            (true, false) => "********",
+            _ => &text,
+        };
+        return g.child(content, g.text(shown, 14.0, 0.0, MUTED));
+    }
+    let revealed = *REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner()) == Some(setting.key);
+    let field = if password {
+        g.password_input(input, setting.key, value, placeholder, edit, !revealed)
+    } else {
+        multiline
+            .then(|| g.text_area(input, setting.key, value, placeholder, edit))
+            .flatten()
+            .or_else(|| g.text_input(input, setting.key, value, placeholder, edit))
+    };
+    if let Some(input) = field {
         controls = g.child(controls, input);
+        if password {
+            let (label, icon) = if revealed {
+                ("Hide", "icons/EyeSlash.svg")
+            } else {
+                ("Reveal", "icons/Eye.svg")
+            };
+            controls = g.child(
+                controls,
+                g.slot_icon_button(
+                    setting.key,
+                    label,
+                    icon,
+                    32.0,
+                    16.0,
+                    4.0,
+                    MUTED,
+                    TEXT,
+                    None,
+                    toggle_component_input,
+                ),
+            );
+        }
+    } else if password {
+        controls = g.child(
+            controls,
+            g.text(if value.is_empty() { "Not set" } else { "********" }, 14.0, 0.0, MUTED),
+        );
     } else if number {
         controls = g.child(controls, button("-", "-1", step));
         controls = g.child(controls, g.text(&text, 14.0, 0.0, TEXT));
@@ -1826,15 +2136,7 @@ fn setting_row(
             controls = g.child(controls, button("Paste", "paste", paste));
         }
     }
-    controls = g.child(controls, button("Reset", "reset", reset));
     g.child(content, controls)
-}
-
-fn dim(g: &Gpui, row: Div) -> Div {
-    g.style(row, |style| {
-        style.put(style.layout.opacity, 1u32);
-        style.put(style.layout.opacity + 4, 0.6f32);
-    })
 }
 
 // The body of Phoenix's modal for a plugin, laid out like Equicord's PluginModal.
@@ -1889,6 +2191,9 @@ pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
         ),
     );
     let mut body = g.child(g.stack(16.0), about);
+    if let Some(tree) = bridge::render_ui(plugin.name, "") {
+        body = g.child(body, render_ui_node(g, plugin.name, "", &tree, 0, None));
+    }
     if !plugin.authors.is_empty() {
         let authors_row = g.style(row(g, 6.0, START), |style| {
             style.put(style.layout.flex_wrap, 1u8);
@@ -1933,7 +2238,7 @@ pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
             g.child(g.child(g.stack(6.0), g.text("Authors", 20.0, 600.0, TEXT)), avatars),
         );
     }
-    let mut settings = g.child(g.stack(8.0), g.text("Settings", 20.0, 600.0, TEXT));
+    let mut settings = g.child(g.stack(20.0), g.text("Settings", 20.0, 600.0, TEXT));
     if RESTART.load(Ordering::Relaxed) {
         let notice = g.rich_text(
             &[("Restart required to apply changed settings.", None)],
@@ -1982,14 +2287,13 @@ pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
             setting,
             state["placeholder"].as_str().unwrap_or_default(),
             state["multiline"] == true,
+            state["password"] == true,
+            state["disabled"] == true,
         );
-        if state["disabled"] == true {
-            row = dim(g, row);
+        if let Some(error) = errors.get(setting.key) {
+            row = g.child(g.child(g.stack(8.0), row), g.text(error, 14.0, 0.0, RED));
         }
         settings = g.child(settings, row);
-        if let Some(error) = errors.get(setting.key) {
-            settings = g.child(settings, g.text(error, 14.0, 0.0, RED));
-        }
     }
     let reset = g
         .confirm_button(
@@ -2263,6 +2567,28 @@ pub fn render(g: &Gpui) -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_icon_grid_draws_only_rows_near_the_viewport() {
+        assert_eq!(super::visible_icon_rows(80, None), 0..80);
+        assert_eq!(super::visible_icon_rows(80, Some((0.0, 540.0))), 0..17);
+        assert_eq!(super::visible_icon_rows(80, Some((2520.0, 540.0))), 22..47);
+        assert_eq!(super::visible_icon_rows(80, Some((99999.0, 540.0))), 63..80);
+        assert_eq!(super::visible_icon_rows(3, Some((2520.0, 540.0))), 0..3);
+        assert_eq!(super::visible_icon_rows(0, Some((0.0, 540.0))), 0..0);
+    }
+
+    #[test]
+    fn picking_a_channel_preserves_the_other_channels_and_optional_alpha() {
+        let token = "plugin\x1fkey\x1faction\x1fid";
+        let green = super::color_slider_arg(token, "0A141E", 2);
+        assert_eq!(green, super::color_slider_arg(token, "0a801e", 2));
+        assert_eq!(super::picked_color(&green, 0.5), Some((token, "#0a801e".into())));
+        let alpha = super::color_slider_arg(token, "0a801eff", 6);
+        assert_eq!(super::picked_color(&alpha, 0.0), Some((token, "#0a801e00".into())));
+        let blue = super::color_slider_arg(token, "0a801e00", 4);
+        assert_eq!(super::picked_color(&blue, 1.0), Some((token, "#0a80ff00".into())));
+    }
+
     #[test]
     fn controls_with_20000_distinct_actions_leave_the_shared_pool_alone() {
         let before = crate::components::gpui::interned_count();

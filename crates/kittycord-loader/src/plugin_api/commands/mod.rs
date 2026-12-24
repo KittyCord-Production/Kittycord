@@ -4,6 +4,7 @@ pub mod picker;
 // Each plugin executes its own command handler in its isolated QuickJS sandbox while
 // sharing metadata here so `/eqhelp` and `equicord.commands.list()` see all active commands.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -194,6 +195,10 @@ fn options(definition: &Value) -> Vec<CommandOption> {
 
 static COMMANDS: RwLock<Vec<CommandEntry>> = RwLock::new(Vec::new());
 static NATIVE_ARGS: Mutex<Option<(String, Value)>> = Mutex::new(None);
+pub const MOST_UPLOADS: usize = 32;
+pub static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
+/// Files picked for ATTACHMENT options: upload id, the plugin whose command got it, path.
+pub static UPLOADS: Mutex<Vec<(u64, String, PathBuf)>> = Mutex::new(Vec::new());
 
 pub fn set_native_args(text: String, args: Value) {
     *NATIVE_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, args));
