@@ -46,32 +46,46 @@ pub struct ThemeMeta {
 struct ThemePreset {
     file: &'static str,
     css: &'static str,
+    marker: &'static str,
 }
 
-const PRESETS: [ThemePreset; 6] = [
+const PRESET_MARKERS: [&str; 2] = [".equicord-presets-v1", ".kittycord-presets-v2"];
+
+const PRESETS: [ThemePreset; 7] = [
     ThemePreset {
         file: "midnight.theme.css",
         css: "/**\n * @name Midnight\n * @author Kittycord\n * @version 1.0.0\n * @description Deep obsidian dark theme with soft blurple accents.\n */\n:root {\n  --background-primary: #111218;\n  --background-secondary: #0d0e13;\n  --background-tertiary: #090a0e;\n  --brand-500: #5865f2;\n  --text-normal: #e6e8f0;\n  --text-muted: #9aa0b4;\n}\n",
+        marker: ".equicord-presets-v1",
     },
     ThemePreset {
         file: "catppuccin-mocha.theme.css",
         css: "/**\n * @name Catppuccin Mocha\n * @author Catppuccin\n * @version 1.0.0\n * @description Soothing pastel dark theme with lavender & mauve highlights.\n */\n:root {\n  --background-primary: #1e1e2e;\n  --background-secondary: #181825;\n  --background-tertiary: #11111b;\n  --brand-500: #cba6f7;\n  --text-normal: #cdd6f4;\n  --text-muted: #a6adc8;\n}\n",
+        marker: ".equicord-presets-v1",
     },
     ThemePreset {
         file: "dracula.theme.css",
         css: "/**\n * @name Dracula\n * @author Dracula\n * @version 1.0.0\n * @description Classic dark theme with vivid purple and cyan accents.\n */\n:root {\n  --background-primary: #282a36;\n  --background-secondary: #21222c;\n  --background-tertiary: #191a21;\n  --brand-500: #bd93f9;\n  --text-normal: #f8f8f2;\n  --text-muted: #6272a4;\n}\n",
+        marker: ".equicord-presets-v1",
     },
     ThemePreset {
         file: "nord.theme.css",
         css: "/**\n * @name Nord\n * @author Arctic Ice Studio\n * @version 1.0.0\n * @description Arctic, north-bluish palette with frost cyan accents.\n */\n:root {\n  --background-primary: #2e3440;\n  --background-secondary: #272c36;\n  --background-tertiary: #20242d;\n  --brand-500: #88c0d0;\n  --text-normal: #eceff4;\n  --text-muted: #d8dee9;\n}\n",
+        marker: ".equicord-presets-v1",
     },
     ThemePreset {
         file: "rose-pine.theme.css",
         css: "/**\n * @name Rose Pine\n * @author Rose Pine\n * @version 1.0.0\n * @description All natural pine, faux fur and a bit of soho vibes.\n */\n:root {\n  --background-primary: #191724;\n  --background-secondary: #1f1d2e;\n  --background-tertiary: #14121e;\n  --brand-500: #ebbcba;\n  --text-normal: #e0def4;\n  --text-muted: #908caa;\n}\n",
+        marker: ".equicord-presets-v1",
     },
     ThemePreset {
         file: "amoled-dark.theme.css",
         css: "/**\n * @name AMOLED Dark\n * @author Kittycord\n * @version 1.0.0\n * @description True pitch-black backgrounds crafted for OLED displays.\n */\n:root {\n  --background-primary: #000000;\n  --background-secondary: #050507;\n  --background-tertiary: #000000;\n  --brand-500: #5865f2;\n  --text-normal: #f2f3f5;\n  --text-muted: #949ba4;\n}\n",
+        marker: ".equicord-presets-v1",
+    },
+    ThemePreset {
+        file: "kittycord-candy.theme.css",
+        css: "/**\n * @name Kittycord Candy\n * @author Kittycord\n * @version 1.0.0\n * @description The Kittycord look in deep plum and candy pink.\n */\n:root {\n  --background-primary: #1f1319;\n  --background-secondary: #190f15;\n  --background-secondary-alt: #190f15;\n  --background-tertiary: #110a0e;\n  --background-floating: #190f15;\n  --background-modifier-accent: #402835;\n  --channeltextarea-background: #271721;\n  --brand-500: #ff5fa6;\n  --header-primary: #ffffff;\n  --header-secondary: #d6a4c0;\n  --text-normal: #f3e6ee;\n  --text-muted: #9a7389;\n  --text-link: #ff8ac4;\n  --interactive-normal: #d6a4c0;\n}\n",
+        marker: ".kittycord-presets-v2",
     },
 ];
 
@@ -208,9 +222,12 @@ pub fn prepare_themes_folder() -> std::io::Result<PathBuf> {
         return Ok(dir);
     }
     fs::create_dir_all(&dir)?;
-    let marker = dir.join(".equicord-presets-v1");
-    if !marker.try_exists()? {
-        for preset in &PRESETS {
+    for name in PRESET_MARKERS {
+        let marker = dir.join(name);
+        if marker.try_exists()? {
+            continue;
+        }
+        for preset in PRESETS.iter().filter(|preset| preset.marker == name) {
             let path = dir.join(preset.file);
             match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {

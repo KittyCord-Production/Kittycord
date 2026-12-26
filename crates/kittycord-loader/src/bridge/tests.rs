@@ -6904,6 +6904,7 @@ fn gateway_send_ui_extensions_notices_styles_and_message_updater_work_end_to_end
             "amoled-dark.theme.css",
             "catppuccin-mocha.theme.css",
             "dracula.theme.css",
+            "kittycord-candy.theme.css",
             "midnight.theme.css",
             "neon.theme.css",
             "nord.theme.css",
