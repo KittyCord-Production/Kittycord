@@ -181,6 +181,10 @@ pub(super) fn drawing(window: usize) -> bool {
     PENDING.with_borrow(|pending| pending.window == window)
 }
 
+pub(in crate::components::gpui) fn drawing_window() -> Option<usize> {
+    PENDING.with_borrow(|pending| (pending.window != 0).then_some(pending.window))
+}
+
 pub(super) fn remember_clip(window: usize, scope: usize, index: usize, clip: RawClip) {
     PENDING.with_borrow_mut(|pending| {
         if pending.window == window {

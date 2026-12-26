@@ -17,7 +17,7 @@ use crate::utils::hook::Hook;
 
 mod cached;
 mod elements;
-pub(in crate::components::gpui) use cached::with_draw as with_native_draw;
+pub(in crate::components::gpui) use cached::{drawing_window, with_draw as with_native_draw};
 
 const OPERATION_SIZE: usize = 256;
 const MATRIX_SIZE: usize = size_of::<NativeMatrix>();
