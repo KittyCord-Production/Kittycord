@@ -123,6 +123,28 @@ static CHANNEL_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static GDM_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static USER_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static LAST_MENU_CONTEXT: Mutex<Option<(extensions::LiveUiContext, MenuDetails)>> = Mutex::new(None);
+static MENU_HINT: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
+static LEARNED_MENUS: Mutex<Vec<(Vec<String>, &'static str)>> = Mutex::new(Vec::new());
+
+fn hint_menu(target: &'static str) {
+    *MENU_HINT.lock().unwrap_or_else(|e| e.into_inner()) = Some((target, Instant::now()));
+}
+
+fn learned_menu(labels: &[String]) -> Option<&'static str> {
+    let mut learned = LEARNED_MENUS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, target)) = learned.iter().find(|(known, _)| known.as_slice() == labels) {
+        return Some(target);
+    }
+    let (target, at) = MENU_HINT.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    if at.elapsed() > Duration::from_secs(2) || labels.is_empty() {
+        return None;
+    }
+    if learned.len() >= 64 {
+        learned.remove(0);
+    }
+    learned.push((labels.to_vec(), target));
+    Some(target)
+}
 static CHAT_MSG_AUTHOR_FOR_MSG: AtomicU64 = AtomicU64::new(0);
 static CHAT_MSG_AUTHOR: AtomicU64 = AtomicU64::new(0);
 static LAST_GDM_CHANNEL_ID: AtomicU64 = AtomicU64::new(0);
@@ -1751,7 +1773,7 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&
         }
         // SAFETY: `(entries_ptr, entries_len)` is Phoenix's live `&[MenuEntry]`.
         let (labels, ids) = unsafe { read_slice_texts(entries_ptr, entries_len) };
-        let mut target = classify_menu(&labels, &ids)?;
+        let mut target = classify_menu(&labels, &ids).or_else(|| learned_menu(&labels))?;
         let mut ctx = extensions::live_context();
         if target == "message"
             && ctx.message_id != 0
@@ -3340,11 +3362,13 @@ extern "C" fn record_guild_menu_id(guild_id: u64) {
 }
 
 extern "C" fn record_channel_menu_id(channel_id: u64) {
+    hint_menu("channel-context");
     LAST_GDM_CHANNEL_ID.store(0, Ordering::Release);
     extensions::record_active_channel(channel_id);
 }
 
 extern "C" fn record_gdm_menu_id(channel_id: u64) {
+    hint_menu("gdm-context");
     if extensions::is_snowflake(channel_id) {
         LAST_GDM_CHANNEL_ID.store(channel_id, Ordering::Release);
     }
@@ -3352,6 +3376,7 @@ extern "C" fn record_gdm_menu_id(channel_id: u64) {
 }
 
 extern "C" fn record_user_menu_ids(user_id: u64, a1: usize, a2: usize, opts_ptr: *const u64) {
+    hint_menu("user-context");
     extensions::record_profile_user(user_id);
     // Record channel BEFORE guild so uncached channels don't wipe `LAST_GUILD_ID` back to 0.
     if !opts_ptr.is_null() && (opts_ptr as usize) > 0x10000 {
