@@ -211,7 +211,7 @@ const settings = definePluginSettings({
 });
 
 const Patch: NavContextMenuPatchCallback = (children, { guildId }) => {
-    if (!guildId) return;
+    if (!guildId || findGroupChildrenByChildId("vc-hide-server", children)) return;
     findGroupChildrenByChildId("privacy", children)?.push({
         id: "vc-hide-server",
         label: loadHidden().includes(guildId) ? "Unhide Server" : "Hide Server",
