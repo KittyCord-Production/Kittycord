@@ -4046,7 +4046,7 @@ impl Gpui {
             InputKind::Text | InputKind::Area => None,
         };
         let [element_new, element_child] = match kind {
-            InputKind::Area => *AREAS.get()?,
+            InputKind::Area => return None,
             InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
         };
         let (app, window) = (
