@@ -1,0 +1,4 @@
+# crt-static: without it the installer would need the Visual C++ runtime, which many PCs do not have.
+# /Brepro: the same source gives the same file, so the beta and stable installers are identical.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]

@@ -2,7 +2,7 @@
 
 | Script | Platform | For whom | What it does |
 |---|---|---|---|
-| `Kittycord-Installer-GUI.ps1` | Windows | **End users** (compiled to `Kittycord-Installer.exe` by CI) | Graphical installer: downloads the latest `desktop.asar` from GitHub Releases and patches Discord. No repo/pnpm needed. |
+| `windows/` | Windows | **End users** (built into `Kittycord-Installer.exe` by CI) | Graphical installer in Rust: downloads the latest `desktop.asar` from GitHub Releases, checks its SHA-256 and patches Discord. Also sets up Kittycord for Discord Phoenix. No repo/pnpm needed. |
 | `Kittycord-Install.ps1` | Windows | **Developers** | Patches Discord to load your local `dist/desktop` build (run `pnpm build` first). |
 | `macos/KittycordInstaller` + `macos/dialogs.applescript` | macOS | **End users** (packed into `Kittycord Installer.app` by `build-macos-app.py`) | The app you double-click: native dialogs for Install / Repair / Uninstall, which Discord to patch and the creator code, then it drives the script below. |
 | `Kittycord-Install-macOS.command` | macOS | **End users**, **Developers** | Downloads the latest `desktop.asar` and patches Discord.app. Runs inside the app, from a double-click, or over `curl`. Has Install / Repair / Uninstall built in. |
@@ -46,19 +46,19 @@ repair** to bring Kittycord back; your plugins, themes and settings stay where t
 
 ### Windows
 
-- **Windows 10 (version 1803 or newer) or Windows 11.** Everything the installer needs — .NET
-  Framework, Windows PowerShell and `curl` — is already built into these, so there's **nothing
-  extra to install**.
+- **Windows 10 (version 1803 or newer) or Windows 11**, 64-bit. The installer is a single file and
+  needs **nothing extra to install**.
 - **The standard Discord desktop app** from [discord.com](https://discord.com/download), launched
   at least once so it has finished setting up. (The **Microsoft Store** version of Discord can't be
   patched — use the discord.com one.)
 - **An internet connection** (the installer downloads the build over HTTPS and verifies it
-  against the SHA-256 checksum published with each release).
+  against the SHA-256 checksum published with each release, and stops if they don't match).
 - Administrator is **not required**. Running as your normal user is recommended (elevation can
   affect Discord's file permissions), but the installer no longer blocks it — it just warns.
 - On first launch, Windows SmartScreen may show "Windows protected your PC" because the `.exe` is
-  unsigned — click **"More info" → "Run anyway"**. Some antivirus may flag it for the same reason
-  (it's a PowerShell installer that downloads from GitHub); allow it / add an exclusion if needed.
+  unsigned — click **"More info" → "Run anyway"**. An antivirus can also be wary of a new, unsigned
+  file. Before you allow it, compare the file with its published checksum as described in
+  [SECURITY.md](../SECURITY.md#verify-your-download).
 
 The installer checks these for you and shows a clear message if something's missing (Discord not
 installed, not launched yet, Store version, or no internet).
@@ -116,13 +116,13 @@ Both end-user installers are covered by tests that run against a throwaway Disco
 a real install. CI runs them on every release build.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/test/windows-install.test.ps1
+cd installer/windows; cargo test --release
 ```
 
 ```sh
 bash installer/test/macos-install.test.sh
 ```
 
-The Windows test pulls the patch logic straight out of `Kittycord-Installer-GUI.ps1`, so it can
-never drift from the script CI compiles, and it compares the injected files byte for byte against
-what `src/main/applyHostPatch.ts` writes.
+The Windows tests live next to the code in `windows/src/core.rs`. One of them compares the injected
+files byte for byte against what `src/main/applyHostPatch.ts` writes. Tests that download from GitHub
+only run with `cargo test --release -- --include-ignored`.

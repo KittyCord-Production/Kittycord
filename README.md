@@ -197,7 +197,7 @@ flag accounts that use them. Turning them on is your call.
 <summary><b>Discord updated and Kittycord is gone</b></summary>
 
 Big Discord host updates occasionally replace the patched files. On Windows, run
-`Kittycord-Installer.exe` again and click **Reinstall / Repair**. On macOS, run
+`Kittycord-Installer.exe` again and click **Repair** or **Install**. On macOS, run
 `Kittycord Installer` again (or the one-line Terminal command above) and choose
 **Install or repair**. Your plugins, themes and settings are kept either way.
 </details>
