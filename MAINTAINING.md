@@ -92,7 +92,7 @@ pnpm testTsc && pnpm lint && pnpm lint-styles && pnpm lint:intl && pnpm lint:pat
 The installers have their own tests, which CI runs on every release build:
 
 ```bash
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/test/windows-install.test.ps1
+cd installer/windows && cargo test --release && cd ../..
 bash installer/test/macos-install.test.sh
 ```
 
