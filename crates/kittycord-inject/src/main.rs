@@ -612,12 +612,6 @@ fn launch_and_inject() {
 
     let app = app_dir().unwrap_or_else(|err| fail(err));
     let exe = phoenix_exe(&app).unwrap_or_else(|err| fail(err));
-    if open_for_patching(&exe).is_ok()
-        && let Err(err) = brand::Brand::new("", "".as_ref())
-            .and_then(|brand| branding::install(&app, &exe, &brand).map_err(|err| err.to_string()))
-    {
-        eprintln!("kittycord-inject: could not apply Kittycord branding: {err}");
-    }
 
     let exe_w = wide(exe.as_os_str());
     let mut cmd_w = wide(&OsString::from(format!("\"{}\"", exe.display())));
