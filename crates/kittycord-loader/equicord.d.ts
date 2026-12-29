@@ -1595,6 +1595,8 @@ declare const equicord: {
         cachedDmSummaries(): { channel_id: string; id: string; authorId: string; hasQuestion: boolean; isBot: boolean; group: boolean; }[];
         /** Snapshot unread message channels, or recheck an earlier batch before sending it. */
         unreadChannels(batch?: readonly Equicord.ChannelAck[]): Equicord.ChannelAck[];
+        /** The open threads or forum posts you follow in this channel. */
+        joinedThreads(parentId: string): { id: string; name: string; }[];
         activeChannelId(): string | null;
         /** Whether a Phoenix window is in the foreground. Always true off Windows for now. */
         windowFocused(): boolean;

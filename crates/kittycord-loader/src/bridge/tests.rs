@@ -4779,6 +4779,77 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
 }
 
 #[test]
+fn unfollow_forum_posts_leaves_only_the_followed_posts_of_the_clicked_forum() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    crate::api::state::reset();
+    rig.builtin("UnfollowForumPosts");
+    crate::api::state::ingest(
+        "READY",
+        r#"{"user":{"id":"100"},"guilds":[{"id":"90",
+            "channels":[{"id":"20","type":15},{"id":"21","type":15},{"id":"22","type":0},{"id":"23","type":15}],
+            "threads":[
+                {"id":"31","type":11,"parent_id":"20","name":"Open post"},
+                {"id":"32","type":11,"parent_id":"20","thread_metadata":{"archived":true}},
+                {"id":"33","type":11,"parent_id":"21"},
+                {"id":"34","type":11,"parent_id":"20"},
+                {"id":"35","type":11,"parent_id":"22"}
+            ]}]}"#,
+    );
+    crate::api::state::ingest(
+        "THREAD_CREATE",
+        r#"{"id":"36","type":11,"parent_id":"20","guild_id":"90"}"#,
+    );
+    crate::api::state::ingest(
+        "THREAD_MEMBERS_UPDATE",
+        r#"{"id":"34","guild_id":"90","removed_member_ids":["100"]}"#,
+    );
+
+    assert_eq!(
+        crate::api::state::query_json("joinedThreads", "20", ""),
+        r#"[{"id":"31","name":"Open post"}]"#
+    );
+
+    let offered = |rig: &mut Rig, channel: &str| {
+        let menu =
+            json!({ "navId": "channel-context", "navIds": ["channel-context"], "channelId": channel, "children": [] });
+        matches!(
+            rig.before("equicord:context-menu-patch", &menu.to_string()),
+            Some(Verdict::Replace(out)) if out.contains("vc-unfollow-forum-posts")
+        )
+    };
+    assert!(!offered(&mut rig, "22"), "a text channel is not a forum");
+    assert!(!offered(&mut rig, "23"), "no followed posts");
+
+    let click = json!({ "target": "channel-context", "channelId": "20", "guildId": "90" });
+    assert!(offered(&mut rig, "20"));
+    rig.click(
+        "context_menu",
+        "UnfollowForumPosts",
+        "vc-unfollow-forum-posts",
+        click.clone(),
+    );
+    assert!(
+        rest.lock().unwrap().is_empty(),
+        "nothing is sent before the confirmation"
+    );
+
+    let key = "plugins.UnfollowForumPosts.confirm";
+    settings_model::put(key, json!(false));
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    assert!(offered(&mut rig, "20"));
+    rig.click("context_menu", "UnfollowForumPosts", "vc-unfollow-forum-posts", click);
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["method"], "DELETE");
+        assert_eq!(calls[0]["path"], "/channels/31/thread-members/@me");
+    }
+    settings_model::put(key, json!(true));
+    plugins::unregister("UnfollowForumPosts");
+}
+
+#[test]
 fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_pause_invites_and_export() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

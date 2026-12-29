@@ -1206,6 +1206,44 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             }
             with_state(|s| s.read_states.unread(arg1)).unwrap_or_else(|| "[]".to_owned())
         }
+        "joinedThreads" => {
+            let Some(guild) = with_state(|s| s.channels.get(arg1)?.0.clone()).flatten() else {
+                return "[]".to_owned();
+            };
+            // READY can leave out threads Phoenix already has, so start from its cache and let live events win.
+            let mut threads: Vec<Value> = phoenix_cache(|cache| {
+                cache.texts(
+                    c"SELECT json_object('id', json_extract(j.value, '$.id'), 'name', json_extract(CAST(c.v AS TEXT), '$.name'))
+                    FROM meta, json_each(CAST(meta.v AS TEXT), '$.joined') j
+                    JOIN channels c ON c.k = ?1 || printf(':%020d', json_extract(j.value, '$.id'))
+                    WHERE meta.k = 'domain.threads'
+                    AND json_extract(CAST(c.v AS TEXT), '$.parent_id') = ?2
+                    AND NOT coalesce(json_extract(CAST(c.v AS TEXT), '$.thread_metadata.archived'), 0)",
+                    &[format!("{guild:0>20}").as_bytes(), arg1.as_bytes()],
+                )
+            })
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| serde_json::from_str(row).ok())
+            .collect();
+            with_state(|s| {
+                threads.retain(|thread| {
+                    thread["id"]
+                        .as_str()
+                        .is_some_and(|id| s.read_states.follows(id) != Some(false))
+                });
+                for (id, (_, raw)) in &s.channels {
+                    if s.read_states.follows(id) == Some(true)
+                        && !threads.iter().any(|thread| thread["id"] == id.as_str())
+                        && let Ok(channel) = serde_json::from_str::<Value>(raw)
+                        && channel["parent_id"] == arg1
+                    {
+                        threads.push(json!({ "id": id, "name": channel["name"] }));
+                    }
+                }
+            });
+            serde_json::to_string(&threads).unwrap_or_else(|_| "[]".to_owned())
+        }
         "relationship" => with_state(|s| s.relationships.get(arg1).map_or("null", |(_, v)| v.as_ref()).to_owned())
             .unwrap_or_else(|| "null".to_owned()),
         "relationships" => with_state(|s| {

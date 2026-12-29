@@ -33,7 +33,7 @@ if (typeof host !== "undefined" && host.pluginName) {
     }
     if (!equicord.stores.windowFocused) equicord.stores.windowFocused = () => false;
 }
-declareMethods("stores", "me status user guild guilds channel channels cachedDmSummaries unreadChannels activeChannelId windowFocused relationship friends blocked voiceState voiceChannelUsers presence messages message frecency loadFrecency profile");
+declareMethods("stores", "me status user guild guilds channel channels cachedDmSummaries unreadChannels joinedThreads activeChannelId windowFocused relationship friends blocked voiceState voiceChannelUsers presence messages message frecency loadFrecency profile");
 declareMethods("composer");
 declareMethods("commands.uploads");
 declareMethods("settings");

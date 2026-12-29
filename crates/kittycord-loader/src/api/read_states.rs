@@ -12,6 +12,7 @@ struct ChannelReadState {
     acked: u64,
     mentions: bool,
     eligible: Option<bool>,
+    joined: Option<bool>,
     archived: bool,
     thread_only: bool,
     live: bool,
@@ -58,6 +59,7 @@ impl ReadStates {
             Some(10..=12) => {
                 if let Some(member) = data.get("member") {
                     state.eligible = Some(member.is_object());
+                    state.joined = state.eligible;
                 } else {
                     state.eligible.get_or_insert(false);
                 }
@@ -78,8 +80,16 @@ impl ReadStates {
 
     pub(super) fn joined_thread(&mut self, value: &Value, joined: bool) {
         if let Some(channel) = id(value) {
-            self.0.entry(channel).or_default().eligible = Some(joined);
+            let state = self.0.entry(channel).or_default();
+            state.eligible = Some(joined);
+            state.joined = Some(joined);
         }
+    }
+
+    /// Whether the user follows this open thread, or `None` when the gateway has not said.
+    pub(super) fn follows(&self, thread: &str) -> Option<bool> {
+        let state = self.0.get(&thread.parse().ok()?)?;
+        if state.archived { Some(false) } else { state.joined }
     }
 
     pub(super) fn channel_updates(&mut self, guild: &str, updates: &Value) {
