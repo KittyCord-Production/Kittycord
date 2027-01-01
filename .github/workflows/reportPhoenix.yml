@@ -1,0 +1,57 @@
+name: Nightly Phoenix check
+
+on:
+    schedule:
+        - cron: 30 3 * * *
+    workflow_dispatch:
+        inputs:
+            discord_branch:
+                type: choice
+                description: Discord branch to test against
+                options: [both, stable, canary]
+                default: both
+
+permissions:
+    contents: read
+
+jobs:
+    report:
+        name: Test Phoenix against the newest Discord
+        runs-on: windows-2025
+        timeout-minutes: 120
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - uses: actions/checkout@v4
+              with:
+                  ref: phoenix
+                  path: phoenix
+                  persist-credentials: false
+
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+                  package_json_file: phoenix/plugins/package.json
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+
+            - uses: dtolnay/rust-toolchain@stable
+
+            - run: pnpm --dir phoenix/plugins install --frozen-lockfile
+
+            - run: pnpm --dir phoenix/plugins run bundle
+
+            - name: Run reporter
+              run: |
+                  branch="${{ inputs.discord_branch || 'both' }}"
+                  [ "$branch" = both ] && branch="stable canary"
+                  node scripts/reportPhoenix.mjs phoenix $branch
+              env:
+                  WEBHOOK_URL: ${{ secrets.REPORTER_WEBHOOK_URL }}
