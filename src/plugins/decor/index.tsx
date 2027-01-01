@@ -57,13 +57,13 @@ export default definePlugin({
                     replace: "$self.ProfileEditorSection=$1;$&"
                 },
                 {
-                    match: /(?<=avatarDecorationErrorMessage:\i\}\),)/,
-                    replace: "$self.DecorProfileEditorSection(),"
+                    match: /avatarDecorationErrorMessage:\i\}\),/,
+                    replace: "$&$self.DecorProfileEditorSection(),"
                 }
             ]
         },
         {
-            find: ",hasPendingChange:",
+            find: "showPending:!0,avatarDecorationOverride:",
             replacement: [
                 // Get the decoration tile preview
                 {

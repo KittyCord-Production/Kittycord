@@ -5,12 +5,11 @@
  */
 
 import { BRAND_API } from "@branding";
+import { authHeaders } from "@kittycordplugins/_shared/authHeaders";
 import { DATA_DIR } from "@main/utils/constants";
 import { app, IpcMainInvokeEvent } from "electron";
 import { readFileSync, unlinkSync } from "fs";
 import { join } from "path";
-
-import { authHeaders } from "../_shared/authHeaders";
 
 const ENDPOINT = BRAND_API;
 const SNOWFLAKE_RE = /^\d{17,20}$/;

@@ -8,13 +8,12 @@ import { get, set } from "@api/DataStore";
 import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { ModalSize, openModal } from "@utils/modal";
 import definePlugin from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { ChannelStore, GuildStore, MessageActions, React, SearchableSelect, TextInput } from "@webpack/common";
 import type { PropsWithChildren } from "react";
-
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 
 const COLLECTIONS_KEY = "Kittycord_Collections";
 const BOOKMARKS_KEY = "Kittycord_Bookmarks";

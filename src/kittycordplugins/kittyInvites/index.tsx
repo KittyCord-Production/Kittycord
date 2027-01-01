@@ -10,7 +10,10 @@ import { Button, TextButton } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { OwnerCrownIcon } from "@components/Icons";
 import { Text } from "@components/Text";
+import { INVITE_STATS_FILENAME, renderInviteStatsCard } from "@kittycordplugins/_shared/inviteStatsCard";
 import { getKittyAuth } from "@kittycordplugins/_shared/kittyAuth";
+import { ShareFileModal } from "@kittycordplugins/_shared/ShareFileModal";
+import { CATALOG, type Deko } from "@kittycordplugins/kittyDeko/catalog";
 import SettingsPlugin from "@plugins/_core/settings";
 import { copyWithToast } from "@utils/discord";
 import { removeFromArray } from "@utils/misc";
@@ -18,9 +21,6 @@ import { openModal } from "@utils/modal";
 import definePlugin, { type PluginNative } from "@utils/types";
 import { IconUtils, React, showToast, TextInput, UserStore, UserUtils } from "@webpack/common";
 
-import { INVITE_STATS_FILENAME, renderInviteStatsCard } from "../_shared/inviteStatsCard";
-import { ShareFileModal } from "../_shared/ShareFileModal";
-import { CATALOG, type Deko } from "../kittyDeko/catalog";
 import type { MyInvites } from "./native";
 import style from "./style.css?managed";
 

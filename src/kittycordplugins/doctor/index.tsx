@@ -11,6 +11,7 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { Flex } from "@components/Flex";
 import { ShieldIcon } from "@components/Icons";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import SettingsPlugin from "@plugins/_core/settings";
 import { gitHashShort } from "@shared/vencordUserAgent";
 import { IS_WINDOWS } from "@utils/constants";
@@ -23,8 +24,6 @@ import type { RenderModalProps } from "@vencord/discord-types";
 import { Alerts, React, showToast } from "@webpack/common";
 import { patchResilience } from "@webpack/patcher";
 import type { ReactNode } from "react";
-
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 
 const canRepairHost = IS_DISCORD_DESKTOP && !IS_VESKTOP && !IS_EQUIBOP && IS_WINDOWS;
 const canUpdate = !IS_WEB && !IS_UPDATER_DISABLED;

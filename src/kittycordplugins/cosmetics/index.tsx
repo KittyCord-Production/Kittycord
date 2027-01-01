@@ -9,13 +9,12 @@ import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
 import { getKittyAuth } from "@kittycordplugins/_shared/kittyAuth";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { ModalSize, openModal } from "@utils/modal";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { React, showToast, TextInput, UserStore } from "@webpack/common";
 import type { CSSProperties } from "react";
-
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 
 interface Cosmetic {
     color1: string;

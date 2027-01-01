@@ -241,9 +241,9 @@ export default definePlugin({
             // Nameplate
             find: ".MINI_PREVIEW,[",
             replacement: {
-                match: /function \i\((\i)\)\{(?=.{0,20}?\{nameplate:\i,[^}]*placement:\i\})/,
+                match: /(?<=useReducedMotion\),.{0,50})useRef\(null==\i\);/,
                 replace:
-                    '$&if($1.placement!=="preview"&&$1.placement!=="mini_preview")return null;',
+                    '$&if(arguments[0].placement!=="preview"&&arguments[0].placement!=="mini_preview")return null;',
             },
             predicate: () => settings.store.removeNameplate,
         },
@@ -375,8 +375,9 @@ export default definePlugin({
             // ? Another button tooltips
             find: "#{intl::USER_SETTINGS_WITH_BUILD_OVERRIDE}",
             replacement: {
-                match: /(tooltipText:)\i(?:\?[^,:{]{0,40}:[^,{}]{0,40})?,(tooltipShouldShow:[^,]{0,20},)?tooltipPositionKey/,
-                replace: "$1void 0,$2tooltipPositionKey",
+                // without stable compat: /tooltipText:\i\?\i:\i(?=,tooltipShouldShow:)/
+                match: /tooltipText:(?:\i\?\i:)?\i(?=,(?:tooltipShouldShow:!\i,)?tooltipPositionKey:)/,
+                replace: "tooltipText:void 0",
             },
             predicate: () => settings.store.removeButtonTooltips,
         },

@@ -11,14 +11,14 @@ import { Flex } from "@components/Flex";
 import { FormSwitch } from "@components/FormSwitch";
 import { ErrorBoundary } from "@components/index";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
+import { ShareFileModal } from "@kittycordplugins/_shared/ShareFileModal";
 import { ModalSize, openModal } from "@utils/modal";
 import { relaunch } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import type { Message, RenderModalProps } from "@vencord/discord-types";
 import { Alerts, GuildStore, React, SearchableSelect, showToast, TextInput, UserStore } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
-import { ShareFileModal } from "../_shared/ShareFileModal";
 import { buildModeFile, fetchMode, findModeAttachment } from "./share";
 import { applyMode, type AutoTrigger, captureInto, currentThemes, deleteMode, getActiveId, getModes, getTogglablePlugins, loadModes, type Mode, newMode, notifyManualActivation, runningGameNames, saveMode, startAuto, type StatusValue, stopAuto } from "./utils";
 

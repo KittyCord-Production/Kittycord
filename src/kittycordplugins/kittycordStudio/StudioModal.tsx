@@ -9,13 +9,13 @@ import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { FormSwitch } from "@components/FormSwitch";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
+import { ShareFileModal } from "@kittycordplugins/_shared/ShareFileModal";
 import { Logger } from "@utils/Logger";
 import { ModalSize, openModal } from "@utils/modal";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { Alerts, React, showToast, Slider, TextInput } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
-import { ShareFileModal } from "../_shared/ShareFileModal";
 import { openGallery, openPublish } from "./GalleryModal";
 import { buildThemeFile } from "./share";
 import { enableTheme, galleryAvailable, getThemes, isThemeEnabled, loadThemes, removeTheme, saveTheme } from "./store";

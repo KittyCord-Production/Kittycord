@@ -6,12 +6,12 @@
 
 import { BaseText } from "@components/BaseText";
 import { Paragraph } from "@components/Paragraph";
+import { FriendPicker } from "@kittycordplugins/_shared/FriendPicker";
 import { classNameFactory } from "@utils/css";
 import { fetchUserProfile } from "@utils/discord";
 import type { RenderModalProps, User } from "@vencord/discord-types";
 import { Avatar, IconUtils, Modal, showToast, TextInput, UserStore,useState } from "@webpack/common";
 
-import { FriendPicker } from "../_shared/FriendPicker";
 import { getDisguise, removeDisguise, setDisguise } from "./settings";
 
 const cl = classNameFactory("vc-disguise-");

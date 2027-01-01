@@ -5,10 +5,10 @@
  */
 
 import { DataStore } from "@api/index";
-import { showToast } from "@webpack/common";
+import { settings } from "@equicordplugins/gifCollections/settings";
+import { Collection, Gif } from "@equicordplugins/gifCollections/types";
+import { GIFPickerViewStore, showToast, useStateFromStores } from "@webpack/common";
 
-import { settings } from "../settings";
-import { Collection, Gif } from "../types";
 import { getFormat } from "./getFormat";
 import { logger } from "./misc";
 
@@ -16,10 +16,13 @@ export const DATA_COLLECTION_NAME = "gif-collections-collections";
 
 export let cache_collections: Collection[] = [];
 
+export const useCollections = () => useStateFromStores([GIFPickerViewStore], () => cache_collections);
+
 export const getCollections = async (): Promise<Collection[]> => (await DataStore.get<Collection[]>(DATA_COLLECTION_NAME)) ?? [];
 
 async function saveCollections(collections: Collection[]) {
     cache_collections = collections;
+    GIFPickerViewStore.emitChange();
     await DataStore.set(DATA_COLLECTION_NAME, collections);
 }
 

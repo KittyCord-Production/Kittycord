@@ -40,7 +40,7 @@ export default definePlugin({
         // TY TypingIndicator
         // Normal Channels
         {
-            find: "UNREAD_IMPORTANT:",
+            find: "CHANNEL(void 0===",
             replacement: {
                 match: /\.Children\.count.+?:null(?<=,channel:(\i).+?)/,
                 replace: "$&,$self.renderChannelBadges({channel:$1})"
@@ -48,7 +48,7 @@ export default definePlugin({
         },
         // Threads
         {
-            find: "countInVoice:",
+            find: "collapsedMax:6,voiceStates:",
             replacement: {
                 match: /mentionsCount:\i.{0,30}?null(?<=channel:(\i).{0,100}?)/,
                 replace: "$&,$self.renderChannelBadges({channel:$1})"

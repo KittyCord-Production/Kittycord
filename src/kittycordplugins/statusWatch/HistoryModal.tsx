@@ -7,11 +7,11 @@
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { ModalSize, openModal } from "@utils/modal";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { moment, React, UserStore } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { clearHistory, getHistory, HistoryEntry } from "./history";
 import { bucketColor, bucketLabel } from "./presence";
 

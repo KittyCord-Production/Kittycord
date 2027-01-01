@@ -170,16 +170,16 @@ export default definePlugin({
 
     patches: [
         {
-            // Normal channel.
-            find: "UNREAD_IMPORTANT:",
+            find: ".CHANNEL(void 0===",
             replacement: {
                 match: /\.Children\.count.+?:null(?<=,channel:(\i).+?)/,
                 replace: "$&,$self.TypingIndicator($1.id,$1.getGuildId())"
             }
         },
+        // Threads
         {
             // Thread "spine" that shows in the left.
-            find: "countInVoice:",
+            find: "collapsedMax:6,voiceStates:",
             replacement: {
                 match: /\(\i,\{thread:(\i),countInVoice:.{0,200}?\]\}\)(?=\])/,
                 replace: "$&,$self.TypingIndicator($1.id,$1.getGuildId())"

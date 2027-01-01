@@ -73,6 +73,12 @@ export const settings = definePluginSettings({
             { label: "1 month", value: 30 * 24 * 60 * 60 * 1000 },
         ],
         restartNeeded: false
+    },
+    minMessageLength: {
+        type: OptionType.NUMBER,
+        description: "Ignore messages shorter than this many characters",
+        default: 0,
+        restartNeeded: false
     }
 });
 
@@ -141,6 +147,8 @@ function makeContextItem(props) {
         id="ec-ghosted-clear"
         key="ec-ghosted-clear"
         label="unghost"
+        icon={IconGhost}
+        leadingAccessory={{ type: "icon", icon: IconGhost }}
         action={() => {
             clearChannelFromGhost(props.channel.id);
         }}

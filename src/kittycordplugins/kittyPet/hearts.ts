@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { COL } from "@kittycordplugins/_shared/canvasKit";
 import { Logger } from "@utils/Logger";
 
-import { COL } from "../_shared/canvasKit";
 import { isSuspended } from "./suspend";
 
 const logger = new Logger("KittyPet");

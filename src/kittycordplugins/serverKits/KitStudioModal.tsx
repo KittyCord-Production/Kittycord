@@ -13,13 +13,13 @@ import { Heading } from "@components/Heading";
 import { Margins } from "@components/margins";
 import { Paragraph } from "@components/Paragraph";
 import { getKittyAuth } from "@kittycordplugins/_shared/kittyAuth";
+import { settings as commandSettings } from "@kittycordplugins/commandStudio/settings";
+import { getThemes, loadThemes } from "@kittycordplugins/kittycordStudio/store";
+import { settings as soundSettings } from "@kittycordplugins/soundStudio/store";
 import { copyWithToast } from "@utils/discord";
 import type { Guild, RenderModalProps } from "@vencord/discord-types";
 import { Modal, openModal, showToast, TextInput, useMemo, UserStore,useState } from "@webpack/common";
 
-import { settings as commandSettings } from "../commandStudio/settings";
-import { getThemes, loadThemes } from "../kittycordStudio/store";
-import { settings as soundSettings } from "../soundStudio/store";
 import { importablePlugin, KIT_TOKENS_KEY, kitLink, ServerKit } from "./kit";
 import { Native } from "./native-bridge";
 

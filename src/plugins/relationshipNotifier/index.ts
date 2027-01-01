@@ -19,23 +19,24 @@
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-import { onChannelDelete, onGuildDelete, onRelationshipRemove, removeFriend, removeGroup, removeGuild } from "./functions";
+import { changeRoles, onChannelDelete, onGuildDelete, onGuildMemberUpdate, onRelationshipRemove, removeFriend, removeGroup, removeGuild } from "./functions";
 import settings from "./settings";
 import { syncAndRunChecks, syncFriends, syncGroups, syncGuilds } from "./utils";
 
 export default definePlugin({
     name: "RelationshipNotifier",
-    description: "Notifies you when a friend, group chat, or server removes you.",
+    description: "Notifies you when a friend, group chat, or server removes you, or when your roles in a server change.",
     tags: ["Friends", "Notifications"],
     authors: [Devs.nick],
+    isModified: true,
     settings,
 
     patches: [
         {
             find: "removeRelationship:(",
             replacement: {
-                match: /(removeRelationship:\((\i),\i,\i,\i\)=>)/,
-                replace: "$1($self.removeFriend($2),0)||"
+                match: /removeRelationship:\((\i)(?:,\i)*\)=>/,
+                replace: "$&($self.removeFriend($1),0)||"
             }
         },
         {
@@ -51,6 +52,13 @@ export default definePlugin({
                 match: /(closePrivateChannel\((\i)\){)/,
                 replace: "$1$self.removeGroup($2);"
             }
+        },
+        {
+            find: "async updateMemberRoles(",
+            replacement: {
+                match: /(async updateMemberRoles\((\i),(\i),\i,(\i),(\i)\)\{)/,
+                replace: "$1$self.changeRoles($2,$3,[...$4,...$5]);"
+            }
         }
     ],
 
@@ -65,7 +73,8 @@ export default definePlugin({
             onRelationshipRemove(e);
             syncFriends();
         },
-        CONNECTION_OPEN: syncAndRunChecks
+        CONNECTION_OPEN: syncAndRunChecks,
+        GUILD_MEMBER_UPDATE: onGuildMemberUpdate,
     },
 
     async start() {
@@ -76,5 +85,6 @@ export default definePlugin({
 
     removeFriend,
     removeGroup,
-    removeGuild
+    removeGuild,
+    changeRoles
 });

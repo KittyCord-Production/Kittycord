@@ -8,14 +8,14 @@ import { isPluginEnabled, pluginRequiresRestart, plugins, startPlugin } from "@a
 import { Settings } from "@api/Settings";
 import { FormSwitch } from "@components/FormSwitch";
 import { Paragraph } from "@components/Paragraph";
+import { addCommand, getCommand } from "@kittycordplugins/commandStudio/settings";
+import { enableTheme, saveTheme } from "@kittycordplugins/kittycordStudio/store";
+import { PreviewPane } from "@kittycordplugins/kittycordStudio/StudioModal";
+import { addRule } from "@kittycordplugins/soundStudio/store";
 import { relaunch } from "@utils/native";
 import { RenderModalProps } from "@vencord/discord-types";
 import { Modal, openModal, showToast, useState } from "@webpack/common";
 
-import { addCommand, getCommand } from "../commandStudio/settings";
-import { enableTheme, saveTheme } from "../kittycordStudio/store";
-import { PreviewPane } from "../kittycordStudio/StudioModal";
-import { addRule } from "../soundStudio/store";
 import { ServerKit } from "./kit";
 
 interface Picks {

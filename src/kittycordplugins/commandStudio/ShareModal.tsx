@@ -7,15 +7,15 @@
 import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ensureDmChannel } from "@kittycordplugins/_shared/dm";
+import { FriendPicker } from "@kittycordplugins/_shared/FriendPicker";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { sendMessage } from "@utils/discord";
 import { Logger } from "@utils/Logger";
 import { ModalSize, openModal } from "@utils/modal";
 import type { RenderModalProps, User } from "@vencord/discord-types";
 import { React, showToast } from "@webpack/common";
 
-import { ensureDmChannel } from "../_shared/dm";
-import { FriendPicker } from "../_shared/FriendPicker";
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { packsAvailable, quickShare } from "./PackGallery";
 import { CustomCommand, exportCommands } from "./settings";
 

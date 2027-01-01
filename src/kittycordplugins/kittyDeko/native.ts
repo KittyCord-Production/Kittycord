@@ -5,9 +5,9 @@
  */
 
 import { BRAND_API } from "@branding";
+import { authHeaders } from "@kittycordplugins/_shared/authHeaders";
 import { IpcMainInvokeEvent } from "electron";
 
-import { authHeaders } from "../_shared/authHeaders";
 import { CATALOG, PRICED_IDS } from "./catalog";
 
 const ENDPOINT = BRAND_API;

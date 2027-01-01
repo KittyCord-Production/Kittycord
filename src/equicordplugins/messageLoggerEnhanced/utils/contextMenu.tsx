@@ -6,11 +6,12 @@
 
 import { addContextMenuPatch, NavContextMenuPatchCallback, removeContextMenuPatch } from "@api/ContextMenu";
 import { updateMessage } from "@api/MessageUpdater";
+import { EyeIcon, EyeSlashIcon, LogIcon, TrashIcon } from "@components/Icons";
+import { openLogModal } from "@equicordplugins/messageLoggerEnhanced/components/LogsModal";
+import { deleteMessageIDB } from "@equicordplugins/messageLoggerEnhanced/db";
+import { settings } from "@equicordplugins/messageLoggerEnhanced/index";
 import { FluxDispatcher, Menu, MessageActions, React, showToast,SortedGuildStore, UserStore } from "@webpack/common";
 
-import { openLogModal } from "../components/LogsModal";
-import { deleteMessageIDB } from "../db";
-import { settings } from "../index";
 import { addToXAndRemoveFromOpposite, ListType, removeFromX } from ".";
 
 const idFunctions = {
@@ -46,6 +47,8 @@ function renderListOption(listType: ListType, IdType: idKeys, props: any) {
                     ? `Move ${IdType} to ${list}`
                     : isBlocked ? `Remove ${IdType} From ${list}` : `${list} ${IdType}`
             }
+            icon={listType === "blacklistedIds" ? EyeSlashIcon : EyeIcon}
+            leadingAccessory={{ type: "icon", icon: listType === "blacklistedIds" ? EyeSlashIcon : EyeIcon }}
             action={isBlocked ? removeFromList : addToList}
         />
     );
@@ -60,6 +63,8 @@ function renderOpenLogs(idType: idKeys, props: any) {
         <Menu.MenuItem
             id={`open-logs-for-${idType.toLowerCase()}`}
             label={`Open Logs For ${idType}`}
+            icon={LogIcon}
+            leadingAccessory={{ type: "icon", icon: LogIcon }}
             action={() => openLogModal(`${idType.toLowerCase()}:${id}`)}
         />
     );
@@ -121,11 +126,15 @@ export const contextMenuPath: NavContextMenuPatchCallback = (children, props) =>
             <Menu.MenuItem
                 id="message-logger"
                 label="Message Logger"
+                icon={LogIcon}
+                leadingAccessory={{ type: "icon", icon: LogIcon }}
             >
 
                 <Menu.MenuItem
                     id="open-logs"
                     label="Open Logs"
+                    icon={LogIcon}
+                    leadingAccessory={{ type: "icon", icon: LogIcon }}
                     action={() => openLogModal()}
                 />
 
@@ -151,6 +160,8 @@ export const contextMenuPath: NavContextMenuPatchCallback = (children, props) =>
                             <Menu.MenuItem
                                 id="hide-from-message-loggers"
                                 label="Delete Message (Hide From Message Loggers)"
+                                icon={TrashIcon}
+                                leadingAccessory={{ type: "icon", icon: TrashIcon }}
                                 color="danger"
 
                                 action={async () => {

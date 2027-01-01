@@ -5,8 +5,8 @@
  */
 
 import { BRAND_ICON } from "@branding";
+import { canvasToBlob, COL, drawDiamond, drawGlow, drawSparkle, FONT, loadImage, roundRectPath, truncate, wrapText } from "@kittycordplugins/_shared/canvasKit";
 
-import { canvasToBlob, COL, drawDiamond, drawGlow, drawSparkle, FONT, loadImage, roundRectPath, truncate, wrapText } from "../_shared/canvasKit";
 import type { WrappedSnapshot } from "./storage";
 
 export type WrappedVariant = "year" | "summer";

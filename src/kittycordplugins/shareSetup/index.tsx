@@ -14,6 +14,7 @@ import { UserIcon } from "@components/Icons";
 import { ErrorBoundary } from "@components/index";
 import { Paragraph } from "@components/Paragraph";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import SettingsPlugin from "@plugins/_core/settings";
 import { getUniqueUsername } from "@utils/discord";
 import { Logger } from "@utils/Logger";
@@ -24,7 +25,6 @@ import definePlugin, { OptionType } from "@utils/types";
 import type { Message, MessageAttachment, RenderModalProps, User } from "@vencord/discord-types";
 import { Alerts, Menu, React, RelationshipStore, SearchableSelect, showToast, TextInput, UserStore } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { FriendsListModal, KittycordFriendsRoster, KittycordFriendsTab, useKittycordFriends } from "./friends";
 import { getShareConsent, registerSelf, setShareConsent, unregisterSelf } from "./registry";
 import style from "./style.css?managed";

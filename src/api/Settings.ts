@@ -62,6 +62,7 @@ export interface Settings {
     noRoundCorners: boolean;
     transparent: boolean;
     winCtrlQ: boolean;
+    minimizeOnClose: boolean;
     macosVibrancyStyle:
     | "content"
     | "fullscreen-ui"
@@ -133,6 +134,7 @@ const DefaultSettings: Settings = {
     noRoundCorners: false,
     transparent: false,
     winCtrlQ: false,
+    minimizeOnClose: false,
     macosVibrancyStyle: undefined,
     windowsMaterial: "none",
     disableMinSize: false,

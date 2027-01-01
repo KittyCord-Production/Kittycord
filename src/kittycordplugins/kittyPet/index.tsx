@@ -9,12 +9,12 @@ import { disableStyle, enableStyle } from "@api/Styles";
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { ModalSize, openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { React, SelectedChannelStore, showToast, TextInput, UserStore } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { animalArt } from "./animalArt";
 import { startCursorTracking, stopCursorTracking } from "./cursor";
 import { GhostController } from "./ghost";

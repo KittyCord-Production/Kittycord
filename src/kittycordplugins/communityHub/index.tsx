@@ -11,6 +11,10 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { Flex } from "@components/Flex";
 import { WebsiteIcon } from "@components/Icons";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
+import { openGallery } from "@kittycordplugins/kittycordStudio/GalleryModal";
+import { browseGallery, enableTheme, galleryAvailable, type GalleryTheme, likeGalleryTheme, saveTheme } from "@kittycordplugins/kittycordStudio/store";
+import { derivePalette, type StudioParams } from "@kittycordplugins/kittycordStudio/template";
 import SettingsPlugin from "@plugins/_core/settings";
 import { openInviteModal } from "@utils/discord";
 import { removeFromArray } from "@utils/misc";
@@ -19,10 +23,6 @@ import definePlugin, { type PluginNative } from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { React, showToast } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
-import { openGallery } from "../kittycordStudio/GalleryModal";
-import { browseGallery, enableTheme, galleryAvailable, type GalleryTheme, likeGalleryTheme, saveTheme } from "../kittycordStudio/store";
-import { derivePalette, type StudioParams } from "../kittycordStudio/template";
 import type { NewsItem } from "./native";
 
 const Native = VencordNative?.pluginHelpers?.CommunityHub as PluginNative<typeof import("./native")> | undefined;

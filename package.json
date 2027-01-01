@@ -1,7 +1,7 @@
 {
     "name": "kittycord",
     "private": "true",
-    "version": "1.15.22.1",
+    "version": "1.15.23.4",
     "description": "Kittycord — a Discord client mod",
     "homepage": "https://kittycord.dev",
     "bugs": {
@@ -87,5 +87,5 @@
     "engines": {
         "node": ">=22"
     },
-    "packageManager": "pnpm@12.28.0"
+    "packageManager": "pnpm@12.31.0"
 }

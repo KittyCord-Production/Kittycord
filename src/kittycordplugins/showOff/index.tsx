@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { openLookModal } from "@kittycordplugins/_shared/lookModal";
 import definePlugin from "@utils/types";
-
-import { openLookModal } from "../_shared/lookModal";
 
 export default definePlugin({
     name: "ShowOff",

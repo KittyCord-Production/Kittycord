@@ -7,17 +7,17 @@
 import { BRAND_ICON } from "@branding";
 import { ErrorBoundary } from "@components/index";
 import { Text } from "@components/Text";
+import { sendFileToUser } from "@kittycordplugins/_shared/dm";
+import { openInvite } from "@kittycordplugins/_shared/inviteModal";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
+import { buildModeFile } from "@kittycordplugins/modes/share";
+import { getModes, loadModes, type Mode } from "@kittycordplugins/modes/utils";
 import { openPrivateChannel, openUserProfile } from "@utils/discord";
 import { ModalSize, openModal } from "@utils/modal";
 import type { RenderModalProps, User } from "@vencord/discord-types";
 import { Alerts, IconUtils, PresenceStore, React, RelationshipStore, ScrollerThin, showToast, UserStore, useStateFromStores } from "@webpack/common";
 import type { ReactNode } from "react";
 
-import { sendFileToUser } from "../_shared/dm";
-import { openInvite } from "../_shared/inviteModal";
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
-import { buildModeFile } from "../modes/share";
-import { getModes, loadModes, type Mode } from "../modes/utils";
 import { getKittycordFriendIds, getShareConsent, registerSelf, setShareConsent } from "./registry";
 import { sendShare } from "./utils";
 

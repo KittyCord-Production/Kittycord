@@ -5,11 +5,11 @@
  */
 
 import { plugins } from "@api/PluginManager";
+import { downloadAttachmentText } from "@kittycordplugins/_shared/dm";
 import type { PluginNative } from "@utils/types";
 import { MessageAttachment } from "@vencord/discord-types";
 import { moment, UserStore } from "@webpack/common";
 
-import { downloadAttachmentText } from "../_shared/dm";
 import type { AutoTrigger, Mode, StatusValue } from "./utils";
 
 export interface ModeEnvelope {

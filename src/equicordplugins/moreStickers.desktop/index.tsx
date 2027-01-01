@@ -6,18 +6,32 @@
 
 import "./style.css";
 
+import { ChatBarButton, ChatBarButtonFactory } from "@api/ChatButtons";
 import { definePluginSettings } from "@api/Settings";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 import { Channel } from "@vencord/discord-types";
-import { React } from "@webpack/common";
+import { ExpressionPickerStore, React } from "@webpack/common";
 
-import { Packs, PickerContent, PickerHeader, PickerSidebar, Wrapper } from "./components";
+import { MoreStickersIcon, Packs, PickerContent, PickerHeader, PickerSidebar, Wrapper } from "./components";
 import { getStickerPack, getStickerPackMetas } from "./stickers";
 import { StickerPack, StickerPackMeta } from "./types";
 import { cl, FFmpegStateContext, loadFFmpeg } from "./utils";
+
+interface PickerTabProps {
+    id?: string;
+    className?: string;
+    "aria-controls"?: string;
+    "aria-selected"?: boolean;
+    isActive?: boolean;
+    autoFocus?: boolean;
+    viewType?: string;
+    activeViewType?: string;
+    numTabsVisible?: number;
+    children?: React.ReactNode;
+}
 
 export const settings = definePluginSettings({
     promptToUpload: {
@@ -32,6 +46,21 @@ export const settings = definePluginSettings({
     }
 });
 
+const MoreStickersButton: ChatBarButtonFactory = ({ channel, type }) => {
+    const isActive = ExpressionPickerStore.useExpressionPickerStore(s => s.activeView === "stickers+" && s.activeViewType === type && s.activeChannelId === channel.id);
+
+    if (!type.stickers?.button) return null;
+
+    return (
+        <ChatBarButton
+            tooltip="More Stickers"
+            onClick={() => ExpressionPickerStore.toggleExpressionPicker("stickers+", type, channel.id)}
+        >
+            <MoreStickersIcon className={cl({ "icon-active": isActive })} />
+        </ChatBarButton>
+    );
+};
+
 export default definePlugin({
     name: "MoreStickers",
     description: "Adds sticker packs from other social media platforms. (e.g. LINE)",
@@ -39,35 +68,18 @@ export default definePlugin({
     authors: [EquicordDevs.Leko, Devs.Arjix],
     settings,
 
+    chatBarButton: {
+        icon: MoreStickersIcon,
+        render: MoreStickersButton
+    },
+
     patches: [
-        {
-            find: "#{intl::STICKER_BUTTON_LABEL}",
-            replacement: [{
-                match: /(children:\(0,\i\.jsx\)\()(.{0,10})({className:\i\(\)\(\i\.\i,\i\.\i)/,
-                replace: "$1arguments[0]?.stickersType?$self.stickerButton:$2$3"
-            }, {
-                match: /(\i=)((\i\.useCallback\(\(\)=>\{\(.*?\)\().*?\.STICKER,(\i.{0,25}\]\)))/,
-                replace: '$1arguments[0]?.stickersType?$3"stickers+",$4:$2'
-            }, {
-                match: /(\i)=((\i)===\i\.\i\.STICKER)/,
-                replace: "$1=arguments[0].stickersType?($3===arguments[0].stickersType):($2)"
-            }]
-        },
-        {
-            find: '("ChannelTextAreaButtons")',
-            replacement: [
-                {
-                    match: /(?<=(,\i\.stickers\?\.button.{0,50}\i\.push\(\(.{0,100})\},"sticker"\)\))/,
-                    replace: "$1,stickersType:\"stickers+\"},\"stickers+\"))"
-                },
-            ]
-        },
         {
             find: "#{intl::EXPRESSION_PICKER_CATEGORIES_A11Y_LABEL}",
             replacement: [
                 {
-                    match: /(?<=(\i)\?(\(.{0,15}\))\((\i),\{.{0,150}(\i)===\i\.\i\.STICKER,.{0,150}children:(.{0,50}\.\i,children:.{0,50})\}\)\}\):null)/,
-                    replace: ',vcStickers=$1?$2($3,{id:"stickers+-picker-tab","aria-controls":"more-stickers-picker-tab-panel","aria-selected":$4==="stickers+",isActive:$4==="stickers+",autoFocus:true,viewType:"stickers+",children:$5+"+"})}):null'
+                    match: /(?<=(\i)=\i\?\(.{0,15}\)\(\i,\{.{0,150}(\i)===\i\.\i\.STICKER,.{0,200}?\}\):null)/g,
+                    replace: ",vcStickers=$self.makeStickersTab($1,$2)"
                 },
                 {
                     match: /children:\[\i,\i(?=.{0,150}\.SOUNDBOARD)/g,
@@ -80,32 +92,27 @@ export default definePlugin({
             ]
         },
     ],
-    stickerButton: ErrorBoundary.wrap(({
-        innerClassName,
-        isActive,
-        onClick
-    }) => {
+    makeStickersTab(originalTab: React.ReactElement<PickerTabProps> | null, activeTab: string) {
+        if (!originalTab) return null;
+
+        const { type: Tab, props: { children, ...restProps } } = originalTab;
+
         return (
-            <button
-                className={innerClassName}
-                onClick={onClick}
-                style={{ backgroundColor: "transparent" }}
+            <Tab
+                {...restProps}
+                id="stickers+-picker-tab"
+                aria-controls="more-stickers-picker-tab-panel"
+                aria-selected={activeTab === "stickers+"}
+                isActive={activeTab === "stickers+"}
+                autoFocus={true}
+                viewType="stickers+"
             >
-                {/* Icon taken from: https://github.com/Pitu/Magane/blob/0ebb09acf9901933ebebe19fbd473ec08cf917b3/src/Button.svelte#L29 */}
-                <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="20"
-                    height="20"
-                    preserveAspectRatio="xMidYMid meet"
-                    viewBox="0 0 24 24"
-                    className={cl("icon", { "icon-active": isActive })}
-                >
-                    <path d="M18.5 11c-4.136 0-7.5 3.364-7.5 7.5c0 .871.157 1.704.432 2.482l9.551-9.551A7.462 7.462 0 0 0 18.5 11z" />
-                    <path d="M12 2C6.486 2 2 6.486 2 12c0 4.583 3.158 8.585 7.563 9.69A9.431 9.431 0 0 1 9 18.5C9 13.262 13.262 9 18.5 9c1.12 0 2.191.205 3.19.563C20.585 5.158 16.583 2 12 2z" />
-                </svg >
-            </button >
+                <span style={{ display: "inline-flex", alignItems: "center", whiteSpace: "nowrap" }}>
+                    {children}+
+                </span>
+            </Tab>
         );
-    }, { noop: true }),
+    },
     moreStickersComponent: ErrorBoundary.wrap(({
         channel,
         closePopout

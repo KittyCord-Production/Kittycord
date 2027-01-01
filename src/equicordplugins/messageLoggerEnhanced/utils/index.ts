@@ -17,10 +17,10 @@
 */
 
 import { Settings } from "@api/Settings";
+import { settings } from "@equicordplugins/messageLoggerEnhanced/index";
+import { LoggedMessageJSON } from "@equicordplugins/messageLoggerEnhanced/types";
 import { ChannelStore, SelectedChannelStore, UserGuildSettingsStore, UserStore } from "@webpack/common";
 
-import { settings } from "../index";
-import { LoggedMessageJSON } from "../types";
 import { findLastIndex, getGuildIdByChannel } from "./misc";
 
 export * from "./cleanUp";
@@ -130,7 +130,7 @@ export function shouldIgnore({ channelId, authorId, guildId, flags, bot, ghostPi
 
     if ((ignoreWebhooks && webhookId) && !isAuthorWhitelisted) return true;
 
-    if (ghostPinged) return false; // keep
+    if (settings.store.alwaysLogMentions && ghostPinged) return false; // keep
 
     // author has highest priority
     if (isAuthorWhitelisted) return false; // keep

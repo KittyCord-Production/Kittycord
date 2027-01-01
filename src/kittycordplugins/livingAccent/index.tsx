@@ -7,11 +7,11 @@
 import { definePluginSettings } from "@api/Settings";
 import { managedStyleRootNode } from "@api/Styles";
 import { SpotifyStore } from "@equicordplugins/musicControls/spotify/SpotifyStore";
+import { loadImageCors } from "@kittycordplugins/_shared/canvasKit";
 import { createAndAppendStyle } from "@utils/css";
 import { Logger } from "@utils/Logger";
 import definePlugin, { OptionType } from "@utils/types";
 
-import { loadImageCors } from "../_shared/canvasKit";
 import { Accent, extractAccent, mixAccent } from "./color";
 
 const logger = new Logger("LivingAccent");

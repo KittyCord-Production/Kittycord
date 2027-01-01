@@ -16,21 +16,27 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-import { getUniqueUsername, openUserProfile } from "@utils/discord";
+import { getUniqueUsername } from "@utils/discord";
+import { pluralize } from "@utils/misc";
 import { ChannelType, RelationshipType } from "@vencord/discord-types/enums";
-import { GuildAvailabilityStore, UserUtils } from "@webpack/common";
+import { GuildAvailabilityStore, GuildRoleStore, UserStore, UserUtils } from "@webpack/common";
 
 import settings from "./settings";
-import { ChannelDelete, GuildDelete, RelationshipRemove } from "./types";
-import { deleteGroup, deleteGuild, getGroup, getGuild, notify } from "./utils";
+import { ChannelDelete, GuildDelete, GuildMemberUpdate, RelationshipRemove } from "./types";
+import { deleteGroup, deleteGuild, getGroup, getGuild, notify, setGuildRoles } from "./utils";
 
 let manuallyRemovedFriend: string | undefined;
 let manuallyRemovedGuild: string | undefined;
 let manuallyRemovedGroup: string | undefined;
+const manuallyChangedRoles = new Set<string>();
 
 export const removeFriend = (id: string) => manuallyRemovedFriend = id;
 export const removeGuild = (id: string) => manuallyRemovedGuild = id;
 export const removeGroup = (id: string) => manuallyRemovedGroup = id;
+export const changeRoles = (guildId: string, userId: string, roleIds: string[]) => {
+    if (userId !== UserStore.getCurrentUser().id) return;
+    roleIds.forEach(roleId => manuallyChangedRoles.add(`${guildId}:${roleId}`));
+};
 
 export async function onRelationshipRemove({ relationship: { type, id } }: RelationshipRemove) {
     if (manuallyRemovedFriend === id) {
@@ -48,7 +54,7 @@ export async function onRelationshipRemove({ relationship: { type, id } }: Relat
                 notify(
                     `${getUniqueUsername(user)} removed you as a friend.`,
                     user.getAvatarURL(undefined, undefined, false),
-                    () => openUserProfile(user.id)
+                    user.id
                 );
             break;
         case RelationshipType.INCOMING_REQUEST:
@@ -56,7 +62,7 @@ export async function onRelationshipRemove({ relationship: { type, id } }: Relat
                 notify(
                     `A friend request from ${getUniqueUsername(user)} has been removed.`,
                     user.getAvatarURL(undefined, undefined, false),
-                    () => openUserProfile(user.id)
+                    user.id
                 );
             break;
     }
@@ -93,5 +99,29 @@ export function onChannelDelete({ channel: { id, type } }: ChannelDelete) {
     if (group) {
         deleteGroup(id);
         notify(`You were removed from the group ${group.name}.`, group.iconURL);
+    }
+}
+
+export function onGuildMemberUpdate({ guildId, user: { id }, roles }: GuildMemberUpdate) {
+    if (!settings.store.roles && !settings.store.addedRoles) return;
+    if (id !== UserStore.getCurrentUser().id) return;
+
+    const guild = getGuild(guildId);
+    if (!guild) return;
+    const oldRoles = guild.roles;
+    setGuildRoles(guildId, roles);
+    if (oldRoles === undefined) return;
+
+    const removed = oldRoles.filter(roleId => !roles.includes(roleId) && !manuallyChangedRoles.delete(`${guildId}:${roleId}`));
+    const added = roles.filter(roleId => !oldRoles.includes(roleId) && !manuallyChangedRoles.delete(`${guildId}:${roleId}`));
+
+    if (settings.store.roles && removed.length) {
+        const names = removed.map(roleId => `"${GuildRoleStore.getRole(guildId, roleId)?.name ?? roleId}"`);
+        notify(`You lost ${pluralize(removed.length, "role")} in ${guild.name}: ${names.join(", ")}`, guild.iconURL);
+    }
+
+    if (settings.store.addedRoles && added.length) {
+        const names = added.map(roleId => `"${GuildRoleStore.getRole(guildId, roleId)?.name ?? roleId}"`);
+        notify(`You were given ${pluralize(added.length, "role")} in ${guild.name}: ${names.join(", ")}`, guild.iconURL);
     }
 }

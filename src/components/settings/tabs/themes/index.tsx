@@ -96,7 +96,7 @@ function CspErrorCard() {
     const allowableHosts = new Set(allowableUrls.map(url => new URL(url).host));
 
     const allowUrls = async (urls: string[]) => {
-        const result = await VencordNative.csp.requestAddOverride(urls.map(url => new URL(url).origin), ["connect-src", "img-src", "style-src", "font-src"], "Equicord Themes");
+        const result = await VencordNative.csp.requestAddOverride(urls.map(url => new URL(url).origin), ["connect-src", "img-src", "style-src", "font-src"], "Kittycord Themes");
         if (result !== "ok") return;
 
         const hosts = new Set(urls.map(url => new URL(url).host));
@@ -139,7 +139,7 @@ function CspErrorCard() {
     );
 }
 
-function ThemesTab() {
+function ThemesTab({ query = "" }: { query?: string; }) {
     const settings = useSettings(["themeLinks", "enabledThemeLinks", "enabledThemes", "enableOnlineThemes", "singleThemeMode", "pinnedThemes", "themeActivationModes.*"]);
 
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -150,12 +150,14 @@ function ThemesTab() {
     const [themeNames, setThemeNames] = useState<Record<string, string>>(() => {
         return settings.themeNames ?? {};
     });
-    const [searchQuery, setSearchQuery] = useState("");
+    const [searchQuery, setSearchQuery] = useState(query);
     const [filter, setFilter] = useState(ThemeFilter.All);
 
     useEffect(() => {
         void updateThemes();
     }, []);
+
+    useEffect(() => setSearchQuery(query), [query]);
 
     async function updateThemes() {
         await Promise.allSettled([refreshLocalThemes(), refreshOnlineThemes()]);

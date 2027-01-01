@@ -10,12 +10,11 @@ import { showNotification } from "@api/Notifications";
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { ModalSize, openModal } from "@utils/modal";
 import definePlugin from "@utils/types";
 import { Message, RenderModalProps } from "@vencord/discord-types";
 import { ChannelStore, Menu, MessageActions, React, showToast } from "@webpack/common";
-
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 
 const KEY = "Kittycord_Reminders";
 

@@ -5,9 +5,9 @@
  */
 
 import { BRAND_ICON } from "@branding";
+import { assetUrl, byId } from "@kittycordplugins/kittyDeko/catalog";
 import { IconUtils, UserStore } from "@webpack/common";
 
-import { assetUrl, byId } from "../kittyDeko/catalog";
 import { canvasToBlob, COL, drawCardBackground, drawFooterPill, FONT, loadImage, loadImageCors, roundRectPath, truncate } from "./canvasKit";
 
 const WIDTH = 1200;

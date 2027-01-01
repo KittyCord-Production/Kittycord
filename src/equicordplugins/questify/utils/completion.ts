@@ -5,19 +5,19 @@
  */
 
 import { PlainSettings } from "@api/Settings";
+import { createQuestEnrollmentGuard } from "@equicordplugins/questify/index";
+import { getCurrentUserId, getQuestifySettings } from "@equicordplugins/questify/settings/access";
+import { autoCompleteQuestTaskTypes, defaultAutoCompleteQuestsSimultaneously, isAutoCompleteCompatible, isEnrollmentCompatible } from "@equicordplugins/questify/settings/def";
+import { resetQuestsToResume } from "@equicordplugins/questify/settings/fetching";
+import { getIgnoredQuestIDs, validateQuestBadgeCount } from "@equicordplugins/questify/settings/ignoredQuests";
+import { rerenderQuests } from "@equicordplugins/questify/settings/rerender";
+import { isInjectedDesktopVideoTask } from "@equicordplugins/questify/state";
 import type { PluginNative } from "@utils/types";
 import type { Quest, User } from "@vencord/discord-types";
 import { QuestTargetedContent, QuestTaskJoinOperator, QuestTaskType } from "@vencord/discord-types/enums";
 import { findByCodeLazy, findByPropsLazy, findLazy } from "@webpack";
 import { FluxDispatcher, QuestStore, RestAPI, showToast, SnowflakeUtils, UserStore } from "@webpack/common";
 
-import { createQuestEnrollmentGuard } from "../index";
-import { getCurrentUserId, getQuestifySettings } from "../settings/access";
-import { autoCompleteQuestTaskTypes, defaultAutoCompleteQuestsSimultaneously, isAutoCompleteCompatible, isEnrollmentCompatible } from "../settings/def";
-import { resetQuestsToResume } from "../settings/fetching";
-import { getIgnoredQuestIDs, validateQuestBadgeCount } from "../settings/ignoredQuests";
-import { rerenderQuests } from "../settings/rerender";
-import { isInjectedDesktopVideoTask } from "../state";
 import { hasEnabledAutoCompleteCombinations, normalizeQuestName, questTaskMatchesAutoCompleteCombinations } from "./filtering";
 import { QL } from "./logging";
 import { getQuestStatus, getQuestStoredProgress, isQuestHidden, isVideoQuestTask, QuestStatus, QuestTask, refreshQuest } from "./questState";
@@ -394,8 +394,6 @@ function getQuestAutoCompleteKind(task: QuestTask): AutoCompleteQuestKind | null
         case QuestTaskType.WATCH_VIDEO_ON_MOBILE:
             return "watch";
         case QuestTaskType.PLAY_ON_DESKTOP:
-        case QuestTaskType.PLAY_ON_XBOX:
-        case QuestTaskType.PLAY_ON_PLAYSTATION:
         case QuestTaskType.PLAY_ACTIVITY:
             return "play";
         case QuestTaskType.ACHIEVEMENT_IN_ACTIVITY:

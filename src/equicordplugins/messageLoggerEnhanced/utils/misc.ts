@@ -16,12 +16,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+import { DBMessageStatus } from "@equicordplugins/messageLoggerEnhanced/db";
+import { LoggedMessageJSON } from "@equicordplugins/messageLoggerEnhanced/types";
 import { PluginNative } from "@utils/types";
+import { MessageJSON } from "@vencord/discord-types";
 import { findByCodeLazy, findLazy } from "@webpack";
-import { ChannelStore, moment, UserStore } from "@webpack/common";
+import { ChannelStore, GuildMemberStore, moment, UserStore } from "@webpack/common";
 
-import { DBMessageStatus } from "../db";
-import { LoggedMessageJSON } from "../types";
 import { DEFAULT_ATTACHMENT_FILE_EXTENSIONS, DEFAULT_IMAGE_CACHE_DIR } from "./constants";
 import { DISCORD_EPOCH } from "./index";
 import { memoize } from "./memoize";
@@ -39,10 +40,13 @@ export const isGhostPinged = (message?: LoggedMessageJSON) => {
 
 };
 
-export const hasPingged = (message?: LoggedMessageJSON | { mention_everyone: boolean, mentions: any[]; }) => {
+export const hasPingged = (message?: LoggedMessageJSON | MessageJSON) => {
+    const guildId = message && getGuildIdByChannel(message.channel_id);
     return message && !!(
+        ("mentioned" in message && message.mentioned) ||
         message.mention_everyone ||
-        message.mentions?.find(m => (typeof m === "string" ? m : m.id) === UserStore.getCurrentUser().id)
+        message.mentions?.find(m => (typeof m === "string" ? m : m.id) === UserStore.getCurrentUser().id) ||
+        guildId && message.mention_roles?.some(id => GuildMemberStore.getSelfMember(guildId)?.roles.includes(id))
     );
 };
 

@@ -10,6 +10,7 @@ import { isPluginEnabled, isSettingHidden, plugins } from "@api/PluginManager";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { BackupAndRestoreTab, ChangelogTab, CloudTab, openPluginModal, openSettingsTabModal, PluginsTab, ThemesTab, UpdaterTab, VencordTab } from "@components/settings";
 import { Text } from "@components/Text";
+import { ModalContent, ModalRoot } from "@kittycordplugins/_shared/modal";
 import SettingsPlugin from "@plugins/_core/settings";
 import { classNameFactory } from "@utils/css";
 import { closeModal, ModalSize, openModal } from "@utils/modal";
@@ -18,8 +19,6 @@ import { OptionType } from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { React, ScrollerThin, TextInput, useEffect, useMemo, useState } from "@webpack/common";
 import type { ComponentType, KeyboardEvent } from "react";
-
-import { ModalContent, ModalRoot } from "../_shared/modal";
 
 const cl = classNameFactory("vc-kittysearch-");
 

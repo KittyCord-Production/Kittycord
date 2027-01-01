@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+import { recordUpdateVerified } from "@main/buildInfo";
 import { fetchBuffer, fetchJson } from "@main/utils/http";
 import { IpcEvents } from "@shared/IpcEvents";
 import { VENCORD_USER_AGENT } from "@shared/vencordUserAgent";
@@ -26,7 +27,6 @@ import { writeFileSync } from "original-fs";
 import gitHash from "~git-hash";
 import gitRemote from "~git-remote";
 
-import { recordUpdateVerified } from "../buildInfo";
 import { ASAR_FILE, serializeErrors, storeChangelog } from "./common";
 
 const API_BASE = `https://api.github.com/repos/${gitRemote}`;

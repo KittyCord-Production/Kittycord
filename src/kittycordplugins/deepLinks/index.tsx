@@ -5,13 +5,12 @@
  */
 
 import { isPluginEnabled } from "@api/PluginManager";
+import { type FriendAction, friendConsumed, markFriendConsumed, onboardingPending, stashFriendAction } from "@kittycordplugins/_shared/friendLink";
 import { getKittyAuth } from "@kittycordplugins/_shared/kittyAuth";
+import { openPackImport } from "@kittycordplugins/commandStudio/PackGallery";
+import { applyGalleryThemeById } from "@kittycordplugins/kittycordStudio/store";
 import definePlugin, { type PluginNative } from "@utils/types";
 import { Alerts, showToast, UserStore } from "@webpack/common";
-
-import { type FriendAction, friendConsumed, markFriendConsumed, onboardingPending, stashFriendAction } from "../_shared/friendLink";
-import { openPackImport } from "../commandStudio/PackGallery";
-import { applyGalleryThemeById } from "../kittycordStudio/store";
 
 const Invites = VencordNative?.pluginHelpers?.KittyInvites as PluginNative<typeof import("../kittyInvites/native")> | undefined;
 
@@ -78,12 +77,12 @@ async function openPack(id: string) {
 
 async function openKit(id: string) {
     showToast({ text: "Opening that server kit…" });
-    const { fetchKit } = await import("../serverKits");
+    const { fetchKit } = await import("@kittycordplugins/serverKits");
     const kit = await fetchKit(id);
 
     if (!kit) return showToast({ text: "That server kit couldn't be opened.", variant: "critical" });
 
-    const { openOfferModal } = await import("../serverKits/OfferModal");
+    const { openOfferModal } = await import("@kittycordplugins/serverKits/OfferModal");
     openOfferModal(kit, () => { });
 }
 

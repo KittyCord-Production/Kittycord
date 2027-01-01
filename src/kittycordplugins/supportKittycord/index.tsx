@@ -10,13 +10,13 @@ import { Card } from "@components/Card";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Heart } from "@components/Heart";
 import { Text } from "@components/Text";
+import { assetUrl, CATALOG } from "@kittycordplugins/kittyDeko/catalog";
 import SettingsPlugin from "@plugins/_core/settings";
 import { classNameFactory } from "@utils/css";
 import { removeFromArray } from "@utils/misc";
 import definePlugin, { type PluginNative } from "@utils/types";
 import { React, UserStore } from "@webpack/common";
 
-import { assetUrl, CATALOG } from "../kittyDeko/catalog";
 import type { SupporterStatus } from "./native";
 
 const cl = classNameFactory("vc-supportkc-");

@@ -7,6 +7,7 @@
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { getCurrentChannel, insertTextIntoChatInputBox } from "@utils/discord";
 import { Logger } from "@utils/Logger";
 import { ModalSize, openModal } from "@utils/modal";
@@ -14,7 +15,6 @@ import { saveFile } from "@utils/web";
 import type { RenderModalProps, User } from "@vencord/discord-types";
 import { DraftType, React, showToast, UploadHandler } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { sendFileToUser } from "./dm";
 import { FriendPicker } from "./FriendPicker";
 import { collectLook, LOOK_FILENAME, type LookData, renderLookCard } from "./lookCard";

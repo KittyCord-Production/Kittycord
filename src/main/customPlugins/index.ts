@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { stripBOM } from "@main/themes";
+import { CUSTOM_PLUGINS_DIR } from "@main/utils/constants";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 
-import { stripBOM } from "../themes";
-import { CUSTOM_PLUGINS_DIR } from "../utils/constants";
 import { EXAMPLE_PLUGIN_SOURCE } from "./example";
 
 export interface CustomPluginFile {

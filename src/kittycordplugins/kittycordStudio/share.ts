@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { downloadAttachmentText } from "@kittycordplugins/_shared/dm";
 import type { PluginNative } from "@utils/types";
 import { MessageAttachment } from "@vencord/discord-types";
 import { moment, UserStore } from "@webpack/common";
 
-import { downloadAttachmentText } from "../_shared/dm";
 import { sanitizeParams, type StudioParams } from "./template";
 
 export interface ThemeEnvelope {

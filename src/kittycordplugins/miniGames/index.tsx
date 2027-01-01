@@ -8,14 +8,14 @@ import { updateMessage } from "@api/MessageUpdater";
 import { Button } from "@components/Button";
 import { ErrorBoundary } from "@components/index";
 import { Text } from "@components/Text";
+import { ensureDmChannel } from "@kittycordplugins/_shared/dm";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { sendMessage } from "@utils/discord";
 import { ModalSize, openModal } from "@utils/modal";
 import definePlugin from "@utils/types";
 import type { Message, RenderModalProps, User } from "@vencord/discord-types";
 import { ChannelStore, Menu, MessageStore, React, SelectedChannelStore, showToast, UserStore } from "@webpack/common";
 
-import { ensureDmChannel } from "../_shared/dm";
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { GameCard, RpsBoard, TttBoard } from "./boards";
 import { collectGame, deriveGame, GameMessage, RPS_CHOICES } from "./engine";
 import { decodeGameMessage, encodeGameMessage, GAME_LABELS, GamePayload, MOVE_FALLBACK, newGameId, randomNonce, sha256Hex, startFallback } from "./protocol";

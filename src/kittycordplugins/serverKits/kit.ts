@@ -6,10 +6,9 @@
 
 import { plugins } from "@api/PluginManager";
 import { BRAND_WEBSITE } from "@branding";
+import { CustomCommand, sanitizeCommands } from "@kittycordplugins/commandStudio/settings";
+import { sanitizeParams, StudioParams } from "@kittycordplugins/kittycordStudio/template";
 import { escapeRegExp } from "@utils/text";
-
-import { CustomCommand, sanitizeCommands } from "../commandStudio/settings";
-import { sanitizeParams, StudioParams } from "../kittycordStudio/template";
 
 export const KIT_LINK_RE = new RegExp(`${escapeRegExp(BRAND_WEBSITE)}/k/\\?id=([0-9a-f-]{36})`, "i");
 export const KIT_TOKENS_KEY = "Kittycord_KitTokens";

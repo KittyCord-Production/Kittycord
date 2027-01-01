@@ -15,7 +15,7 @@ import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { disableStyle, enableStyle } from "@api/Styles";
 import ErrorBoundary from "@components/ErrorBoundary";
-import { EyeIcon, HistoryIcon } from "@components/Icons";
+import { EyeIcon, EyeSlashIcon, HistoryIcon } from "@components/Icons";
 import { Devs, EQUIBOT_USER_ID, EquicordDevs, SUPPORT_CHANNEL_ID, VC_SUPPORT_CATEGORY_ID, VENBOT_USER_ID } from "@utils/constants";
 import { getIntlMessage } from "@utils/discord";
 import { Logger } from "@utils/Logger";
@@ -23,7 +23,7 @@ import { classes } from "@utils/misc";
 import definePlugin, { OptionType } from "@utils/types";
 import { Message, MessageAttachment } from "@vencord/discord-types";
 import { findCssClassesLazy } from "@webpack";
-import { AuthenticationStore, ChannelStore, FluxDispatcher, Menu, MessageStore, Parser, SelectedChannelStore, Timestamp, UserStore, useStateFromStores } from "@webpack/common";
+import { AuthenticationStore, ChannelStore, Clickable, FluxDispatcher, Menu, MessageStore, Parser, SelectedChannelStore, Timestamp, UserStore, useState, useStateFromStores } from "@webpack/common";
 
 import overlayStyle from "./deleteStyleOverlay.css?managed";
 import textStyle from "./deleteStyleText.css?managed";
@@ -155,6 +155,8 @@ const patchMessageContextMenu: NavContextMenuPatchCallback = (children, { messag
                 id={TOGGLE_DIFF_VIEW_ID}
                 key={TOGGLE_DIFF_VIEW_ID}
                 label={isDisabled ? "Enable Diff View" : "Disable Diff View"}
+                icon={isDisabled ? EyeIcon : EyeSlashIcon}
+                leadingAccessory={{ type: "icon", icon: isDisabled ? EyeIcon : EyeSlashIcon }}
                 color="danger"
                 action={() => {
                     if (isDisabled) disabledDiffMessages.delete(id);
@@ -203,6 +205,8 @@ const patchChannelContextMenu: NavContextMenuPatchCallback = (
         <Menu.MenuItem
             id="vc-ml-clear-channel"
             label="Clear Message Log"
+            icon={HistoryIcon}
+            leadingAccessory={{ type: "icon", icon: HistoryIcon }}
             color="danger"
             action={() => {
                 messages.forEach(msg => {
@@ -259,8 +263,10 @@ function createDiffSegment(part: DiffPart, message: Message, key: React.Key, hig
         channelId: message.channel_id,
         messageId: message.id,
         allowLinks: true,
-        allowHeading: true,
-        allowList: true,
+        allowHeading: false,
+        allowList: false,
+        allowSubtext: false,
+        inQuote: true,
         allowEmojiLinks: true,
         viewingChannelId: SelectedChannelStore.getChannelId(),
     });
@@ -301,10 +307,14 @@ function buildViewSegments(diffParts: DiffPart[], view: "original" | "updated"):
     return segments;
 }
 
-const DIFF_BREAKING_MARKDOWN_RE = /`|~~|\|\||\*|_|\[[^\]]*\]\([^)]*\)|^\s*(?:#{1,3} |-# |>>> |> |[-*] |\d+\. )/m;
+const DIFF_BREAKING_NODES = new Set(["strong", "em", "u", "s", "spoiler", "inlineCode", "codeBlock", "blockQuote", "heading", "list", "subtext"]);
 
 function diffWouldBreakMarkdown(previous: string, current: string): boolean {
-    return DIFF_BREAKING_MARKDOWN_RE.test(previous) || DIFF_BREAKING_MARKDOWN_RE.test(current);
+    return [previous, current].some(content =>
+        Parser.parseToAST(content, true, { allowLinks: true, allowHeading: true, allowList: true }).some(node =>
+            DIFF_BREAKING_NODES.has(node.type) || node.type === "link" && node.content[0]?.content !== node.target
+        )
+    );
 }
 
 export function parseEditContent(content: string, message: Message, previousContent?: string) {
@@ -408,6 +418,11 @@ export const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Whether to display edit history as part of message content",
         default: true,
+    },
+    collapseEdits: {
+        type: OptionType.BOOLEAN,
+        description: "Only show the latest edit of messages with multiple edits until expanded",
+        default: false,
     },
     ignoreBots: {
         type: OptionType.BOOLEAN,
@@ -529,7 +544,8 @@ export default definePlugin({
                     (oldMsg?.editedTimestamp?.valueOf?.() ?? 0) === (newMsg?.editedTimestamp?.valueOf?.() ?? 0),
             );
 
-            const { showEditDiffs, inlineEdits, separatedDiffs } = settings.use(["showEditDiffs", "inlineEdits", "separatedDiffs"]);
+            const { showEditDiffs, inlineEdits, separatedDiffs, collapseEdits } = settings.use(["showEditDiffs", "inlineEdits", "separatedDiffs", "collapseEdits"]);
+            const [expanded, setExpanded] = useState(false);
             const history = message.editHistory ?? [];
             const useAggregatedDiff = inlineEdits && showEditDiffs && separatedDiffs && history.length > 0
                 && !diffWouldBreakMarkdown(history[0].content, message.content);
@@ -599,7 +615,14 @@ export default definePlugin({
 
             return inlineEdits && (
                 <div key={disabledDiffMessages.has(messageId) ? `diff-off-${messageId}` : `diff-on-${messageId}`}>
+                    {collapseEdits && history.length > 1 && (
+                        <Clickable className="messagelogger-edits-toggle" onClick={() => setExpanded(!expanded)}>
+                            {expanded ? "Hide older edits" : `Show older edits (${history.length - 1})`}
+                        </Clickable>
+                    )}
                     {history.map((edit, idx) => {
+                        if (collapseEdits && !expanded && idx < history.length - 1) return null;
+
                         const nextContent = idx === history.length - 1
                             ? message.content
                             : history[idx + 1]?.content;

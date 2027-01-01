@@ -13,19 +13,18 @@ import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { FormSwitch } from "@components/FormSwitch";
 import { Text } from "@components/Text";
+import { type FriendAction, friendConsumed, markFriendConsumed, ONBOARDING_SEEN_KEY as SEEN_KEY, subscribeFriendAction, takeFriendAction } from "@kittycordplugins/_shared/friendLink";
 import { getKittyAuth } from "@kittycordplugins/_shared/kittyAuth";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
+import { applyGalleryThemeById } from "@kittycordplugins/kittycordStudio/store";
+import { SourceList, useDetectedSources } from "@kittycordplugins/setupImport";
+import { applyShare, parseEnvelope, type ShareEnvelope } from "@kittycordplugins/shareSetup/utils";
 import { parseUrl } from "@utils/misc";
 import { ModalSize, openModal } from "@utils/modal";
 import { relaunch } from "@utils/native";
 import definePlugin, { type PluginNative } from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { React, showToast, TextInput, UserStore } from "@webpack/common";
-
-import { type FriendAction, friendConsumed, markFriendConsumed, ONBOARDING_SEEN_KEY as SEEN_KEY, subscribeFriendAction, takeFriendAction } from "../_shared/friendLink";
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
-import { applyGalleryThemeById } from "../kittycordStudio/store";
-import { SourceList, useDetectedSources } from "../setupImport";
-import { applyShare, parseEnvelope, type ShareEnvelope } from "../shareSetup/utils";
 
 const CODE_RE = /^[a-z0-9_-]{3,20}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -5,12 +5,11 @@
  */
 
 import { BRAND_API } from "@branding";
+import { authHeaders } from "@kittycordplugins/_shared/authHeaders";
 import { THEMES_DIR } from "@main/utils/constants";
 import { ensureSafePath } from "@main/utils/ensureSafePath";
 import { IpcMainInvokeEvent } from "electron";
 import { existsSync, mkdirSync, writeFileSync } from "fs";
-
-import { authHeaders } from "../_shared/authHeaders";
 
 const FILE_NAME_RE = /^Kittycord Studio - [\w\-'!&. ]{1,40}\.theme\.css$/;
 const MAX_CSS_BYTES = 200_000;

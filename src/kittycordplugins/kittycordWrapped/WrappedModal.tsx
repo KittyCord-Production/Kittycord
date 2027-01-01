@@ -8,6 +8,7 @@ import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { FormSwitch } from "@components/FormSwitch";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { getCurrentChannel, insertTextIntoChatInputBox } from "@utils/discord";
 import { Logger } from "@utils/Logger";
 import { ModalSize, openModal } from "@utils/modal";
@@ -15,7 +16,6 @@ import { saveFile } from "@utils/web";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { Alerts, DraftType, React, showToast, UploadHandler } from "@webpack/common";
 
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 import { renderCard, renderShareCard, SKINS, type WrappedVariant } from "./card";
 import { settings } from "./settings";
 import { buildSnapshot, resetData } from "./storage";

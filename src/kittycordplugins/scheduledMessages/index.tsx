@@ -10,14 +10,13 @@ import { showNotification } from "@api/Notifications";
 import { Button, TextButton } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Text } from "@components/Text";
+import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "@kittycordplugins/_shared/modal";
 import { getCurrentChannel, sendMessage } from "@utils/discord";
 import { ModalSize, openModal } from "@utils/modal";
 import definePlugin from "@utils/types";
 import { Channel, RenderModalProps } from "@vencord/discord-types";
 import { React, SearchableSelect, TextInput } from "@webpack/common";
 import type { SVGProps } from "react";
-
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot } from "../_shared/modal";
 
 const KEY = "Kittycord_Scheduled";
 const PINK = "#ff5fa6";

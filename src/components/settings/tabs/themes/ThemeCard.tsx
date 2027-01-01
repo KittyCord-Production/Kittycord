@@ -6,7 +6,7 @@
 
 import type { ThemeActivationMode } from "@api/Settings";
 import { Flex } from "@components/Flex";
-import { CogWheel, DeleteIcon, FolderIcon, PinIcon } from "@components/Icons";
+import { CogWheel, DeleteIcon, FolderIcon, PinIcon, WebsiteIcon } from "@components/Icons";
 import { Link } from "@components/Link";
 import { OnlineThemeCard } from "@components/settings/OnlineThemeCard";
 import { UserThemeHeader } from "@main/themes";
@@ -16,7 +16,6 @@ import { findComponentByCodeLazy } from "@webpack";
 import { Menu, React, showToast, Tooltip, useState } from "@webpack/common";
 import { ContextMenuApi } from "@webpack/common/menu";
 
-const HomeIcon = findComponentByCodeLazy("m2.4 8.4 8.38-6.46a2");
 const RefreshIcon = findComponentByCodeLazy("M21 2a1 1 0 0 1 1 1v6");
 const LinkIcon = findComponentByCodeLazy("M16.32 14.72a1 1 0 0 1 0-1.41l2.51-2.51");
 const DiscordIcon = findComponentByCodeLazy("1.6 5.64-2.87");
@@ -45,7 +44,12 @@ export function ThemeActivationMenu({ themeId, activationMode, onActivationModeC
     return (
         <Menu.Menu navId={`theme-card-menu-${themeId}`} onClose={ContextMenuApi.closeContextMenu}>
             {onActivationModeChange && (
-                <Menu.MenuItem id={`theme-activation-${themeId}`} label="Theme activation">
+                <Menu.MenuItem
+                    id={`theme-activation-${themeId}`}
+                    label="Theme activation"
+                    icon={CogWheel}
+                    leadingAccessory={{ type: "icon", icon: CogWheel }}
+                >
                     {themeActivationModeOptions.map(option => (
                         <Menu.MenuRadioItem
                             key={option.value}
@@ -116,6 +120,7 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="pin-theme"
                         label={isPinned ? "Unpin" : "Pin"}
+                        icon={PinIcon}
                         leadingAccessory={{ type: "icon", icon: PinIcon }}
                         action={onPin}
                     />
@@ -124,7 +129,8 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="open-website"
                         label="Open Website"
-                        leadingAccessory={{ type: "icon", icon: HomeIcon }}
+                        icon={WebsiteIcon}
+                        leadingAccessory={{ type: "icon", icon: WebsiteIcon }}
                         action={() => window.open(theme.website, "_blank")}
                     />
                 )}
@@ -132,6 +138,7 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="join-discord"
                         label="Join Discord"
+                        icon={DiscordIcon}
                         leadingAccessory={{ type: "icon", icon: DiscordIcon }}
                         action={() => {
                             openInviteModal(theme.invite!).catch(() =>
@@ -144,6 +151,7 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="copy-url"
                         label="Copy URL"
+                        icon={LinkIcon}
                         leadingAccessory={{ type: "icon", icon: LinkIcon }}
                         action={onCopyUrl}
                     />
@@ -152,6 +160,7 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="download-theme"
                         label="Download"
+                        icon={DownloadIcon}
                         leadingAccessory={{ type: "icon", icon: DownloadIcon }}
                         action={onDownload}
                     />
@@ -160,6 +169,7 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="open-folder"
                         label="Open in Folder"
+                        icon={FolderIcon}
                         leadingAccessory={{ type: "icon", icon: FolderIcon }}
                         action={onOpenFolder}
                     />
@@ -168,6 +178,7 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                     <Menu.MenuItem
                         id="refresh-theme"
                         label="Refresh"
+                        icon={RefreshIcon}
                         leadingAccessory={{ type: "icon", icon: RefreshIcon }}
                         action={onRefresh}
                     />
@@ -179,7 +190,8 @@ export function ThemeCard({ theme, enabled, onChange, onDelete, showDeleteButton
                             id="delete-theme"
                             label="Delete"
                             color="danger"
-                        leadingAccessory={{ type: "icon", icon: DeleteIcon }}
+                            icon={DeleteIcon}
+                            leadingAccessory={{ type: "icon", icon: DeleteIcon }}
                             action={() => onDelete()}
                         />
                     </>

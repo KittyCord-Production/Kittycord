@@ -7,12 +7,11 @@
 import { Button } from "@components/Button";
 import { ErrorBoundary } from "@components/index";
 import { Text } from "@components/Text";
+import { INVITE_FILENAME } from "@kittycordplugins/_shared/inviteCard";
+import { openInvite } from "@kittycordplugins/_shared/inviteModal";
 import definePlugin from "@utils/types";
 import type { Message, User } from "@vencord/discord-types";
 import { Menu, UserStore } from "@webpack/common";
-
-import { INVITE_FILENAME } from "../_shared/inviteCard";
-import { openInvite } from "../_shared/inviteModal";
 
 function InviteAccessoryInner({ message }: { message: Message; }) {
     const own = message.author?.id === UserStore.getCurrentUser()?.id;

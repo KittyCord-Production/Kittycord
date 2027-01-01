@@ -6,13 +6,12 @@
 
 import { isPluginEnabled, plugins } from "@api/PluginManager";
 import { exportSettings, importSettings } from "@api/SettingsSync/offline";
+import { downloadAttachmentText, sendFileToUser } from "@kittycordplugins/_shared/dm";
+import { renderSetupCard, SETUP_PREVIEW_FILENAME } from "@kittycordplugins/_shared/setupCard";
 import { Logger } from "@utils/Logger";
 import type { PluginNative } from "@utils/types";
 import { MessageAttachment } from "@vencord/discord-types";
 import { IconUtils, moment, UserStore } from "@webpack/common";
-
-import { downloadAttachmentText, sendFileToUser } from "../_shared/dm";
-import { renderSetupCard, SETUP_PREVIEW_FILENAME } from "../_shared/setupCard";
 
 const logger = new Logger("ShareSetup");
 
