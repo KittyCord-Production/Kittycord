@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn locates_relative_time() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

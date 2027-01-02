@@ -60,16 +60,16 @@ pub fn locate(image: &Image) -> Result<AlwaysTrustTargets, String> {
         let mut others: Vec<usize> = sites
             .into_iter()
             .filter_map(|site| image.function_start(site))
-            .filter(|&f| f != click)
+            .filter(|&f| {
+                f != click
+                    && image.function_bounds(f).is_some_and(|(s, e)| e - s < 0x100)
+                    && image.callees(f, OUTSIDE_DIRECT_AND_SLOT_CALLS).first() == Some(&target)
+            })
             .collect();
         others.sort_unstable();
         others.dedup();
         let [trust] = others[..] else { continue };
-        if image.function_bounds(trust).is_some_and(|(s, e)| e - s < 0x100)
-            && image.callees(trust, OUTSIDE_DIRECT_AND_SLOT_CALLS).first() == Some(&target)
-        {
-            checks.push((target, trust));
-        }
+        checks.push((target, trust));
     }
     let confirms = |trust: usize| -> Vec<usize> {
         image

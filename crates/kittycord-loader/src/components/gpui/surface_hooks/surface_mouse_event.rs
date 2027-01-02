@@ -241,7 +241,7 @@ fn modifiers_offset(case: &[Instruction]) -> Option<usize> {
 #[test]
 fn locates_the_mouse_button_fields() {
     use crate::utils::pins::{Address, Offset, Pins};
-    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+    let Some((_memory, image)) = crate::utils::image::testing::load("KITTYCORD_TEST_PE") else {
         return;
     };
     let layout = locate(&image).expect("layout");

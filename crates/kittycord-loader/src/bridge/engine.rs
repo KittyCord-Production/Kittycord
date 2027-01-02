@@ -892,7 +892,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     });
                 }
                 "refresh" => {
-                    let _ = crate::plugin_api::notifications::on_app(gpui::Gpui::notify_current_view);
+                    let _ = crate::plugin_api::notifications::on_app_soon(gpui::Gpui::notify_current_view);
                     let _ = gpui::redraw_view();
                 }
                 _ => return false,

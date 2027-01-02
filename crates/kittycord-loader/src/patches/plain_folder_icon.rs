@@ -12,9 +12,9 @@ use crate::utils::ops::{Cond, Op};
 static PLAIN_FOLDER_SITE: Mutex<Option<(usize, u32, u32)>> = Mutex::new(None);
 
 pub fn locate_plain_folder_icon(image: &Image) -> Result<LivePatchTarget, String> {
-    let fns = functions_referencing(image, b"rail-folder");
+    let fns = functions_referencing(image, b"folder-menu");
     if fns.len() != 1 {
-        return Err(format!("rail-folder renderer not unique ({} matches)", fns.len()));
+        return Err(format!("folder renderer not unique ({} matches)", fns.len()));
     }
     let rf = *fns.iter().next().unwrap();
     let Some((fs, fe)) = image.function_bounds(rf) else {

@@ -128,8 +128,7 @@ fn render_callback_layout(image: &Image, row: usize) -> Result<CallbackLayout, S
         .enumerate()
         .skip(sticker_index + 1)
         .take(48)
-        .find(|(_, ins)| ins.mnemonic() == Mnemonic::Call)
-        .filter(|(_, ins)| win64_dispatch_slot(image, ins).is_some())
+        .find(|(_, ins)| ins.mnemonic() == Mnemonic::Call && win64_dispatch_slot(image, ins).is_some())
         .ok_or("sticker list is not passed to a native render callback")?;
     let callback_reg = code
         .get(dispatch_index - 1)

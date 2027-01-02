@@ -1419,6 +1419,25 @@ pub fn message_author(channel_id: &str, message_id: &str) -> Option<String> {
     .flatten()
 }
 
+/// The one other recipient of a cached DM channel, read without waiting for the state lock.
+pub fn dm_recipient_try(channel_id: u64) -> Option<u64> {
+    let guard = STATE.try_read().ok()?;
+    let state = guard.as_ref()?;
+    let raw = state.channels.get(&channel_id.to_string())?.1.as_ref();
+    let channel: Value = serde_json::from_str(raw).ok()?;
+    if channel["type"].as_u64() != Some(1) {
+        return None;
+    }
+    let me = state.me_id.as_deref();
+    let mut ids = channel["recipient_ids"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| Some(*id) != me);
+    let recipient = ids.next()?.parse().ok()?;
+    ids.next().is_none().then_some(recipient)
+}
+
 /// Fast guild-id lookup for a cached channel snowflake.
 pub fn channel_guild_id(channel_id: u64) -> Option<u64> {
     if channel_id == 0 {

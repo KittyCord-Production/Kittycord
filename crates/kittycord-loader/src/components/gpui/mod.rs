@@ -168,8 +168,8 @@ pub use modal::ViewRefusal;
 pub(crate) use modal::workspace_id;
 pub use modal::{
     Ask, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, forget_text_inputs,
-    open_custom_view_modal, open_plugin_confirm, open_plugin_info, prepare_modals, redraw_view, remember_workspace,
-    render_app, set_view_modal_meta,
+    open_custom_view_modal, open_plugin_confirm, open_plugin_info, prepare_modals, redraw_view, remember_settings_view,
+    remember_workspace, render_app, set_view_modal_meta,
 };
 #[cfg(test)]
 pub use modal::{has_text_input, remember_text_input};
@@ -1820,7 +1820,7 @@ pub(crate) fn composer_controls_pinned() -> bool {
 pub(crate) fn redraw_workspace() {
     let app = click_app();
     if app.is_null() {
-        let _ = crate::plugin_api::notifications::on_app(Gpui::notify_current_view);
+        let _ = crate::plugin_api::notifications::on_app_soon(Gpui::notify_current_view);
     } else {
         Gpui::notify_current_view(app);
     }
@@ -2565,18 +2565,22 @@ impl Gpui {
         self.raster(asset, [width, height], 0.0, false, None)
     }
 
-    pub fn rounded_fill_width_image(&self, asset: &str, radius: f32) -> Div {
-        let frame = self.style(self.div(), |style| {
+    // A full width card with a picture behind its content, which sits in the middle of the height.
+    pub fn picture_card(&self, asset: &str, height: f32, padding: f32, radius: f32) -> Div {
+        let card = self.style(self.stack(2.0), |style| {
             style.width(1.0);
-            style.put(style.layout.padding, percent_length(9.0 / 16.0));
+            style.px::<1>(style.layout.min_size + 8, height);
+            style.px::<4>(style.layout.padding, padding);
+            style.px::<4>(style.layout.corner_radii, radius);
+            style.put(style.layout.justify_content, 4u8);
             style.put(style.layout.overflow, [2u8; 2]);
         });
         let full = [percent_length(1.0); 2];
-        let image = self.style(self.sized_raster(asset, full, radius, false, None), |style| {
+        let picture = self.style(self.sized_raster(asset, full, radius, true, None), |style| {
             style.put(style.layout.position, 1u8);
             style.px::<4>(style.layout.inset, 0.0);
         });
-        self.child(frame, image)
+        self.child(card, picture)
     }
 
     fn raster(&self, asset: &str, size: [f32; 2], radius: f32, cover: bool, animation_id: Option<u64>) -> Div {
@@ -3512,7 +3516,7 @@ mod tests {
             assert!(views[0] < views[1], "{variable}");
             let mut pins = Pins::open(&image, "gpui.dismiss");
             #[cfg(windows)]
-            if image.arm64 && variable == "EQUICORD_TEST_PE" {
+            if image.arm64 && variable == "KITTYCORD_TEST_PE" {
                 assert_eq!(
                     super::MENU_MOVEMENT.get(),
                     Some(&(mouse_down + 2 * size_of::<Vec<usize>>()))

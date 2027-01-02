@@ -893,6 +893,8 @@ declare namespace Equicord {
         setLocalActivity?(id: string, activity: Record<string, any> | null): boolean;
         /** Rounds relative times like "3 days ago" down instead of to the nearest unit. */
         setRelativeTimeFloor?(enabled: boolean): boolean;
+        /** The team members the DM header tag names, each with a user id and the label to show. An empty list turns the tag off. */
+        setDmTeamTag?(team: { id: string; label: string; }[]): void;
         /** Your own self mute and self deafen settings, null before Phoenix has a voice client. `equicord.gateway.on`
          * gets `equicord:self-voice-state` with the same object when either changes. */
         selfVoiceState?(): { mute: boolean; deaf: boolean } | null;

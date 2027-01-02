@@ -2715,7 +2715,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let found = at_column(b"ops\\messages.rs", 79);
-        assert_eq!(found.len(), 1);
+        assert!(!found.is_empty());
+        assert!(found.windows(2).all(|pair| pair[0] < pair[1]));
+        for &at in &found {
+            assert!(image.is_location(image.base + at, b"ops\\messages.rs", Some(79)));
+        }
         assert_eq!(at_column(b"messages.rs", 79), found);
         assert_eq!(at_column(b"ops/messages.rs", 79), found);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());

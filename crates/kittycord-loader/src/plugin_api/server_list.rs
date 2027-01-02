@@ -155,7 +155,7 @@ fn list(image: &Image) -> Result<List, String> {
         _ => return Err("list items not read".to_owned()),
     };
 
-    let remeasures: Vec<usize> = image
+    let mut remeasures: Vec<(usize, usize)> = image
         .functions_at_column(STATE, 28)
         .into_iter()
         .filter(|&(start, end)| {
@@ -170,9 +170,16 @@ fn list(image: &Image) -> Result<List, String> {
             // Remeasure clears the measured heights first, the other rebuild callers do not.
             calls.iter().position(|&target| target == Some(rebuild)) == Some(1)
         })
-        .map(|(start, _)| start)
         .collect();
-    let [remeasure] = remeasures[..] else {
+    // Newer builds have a second such caller, which does not fill the heights with 0xff.
+    if remeasures.len() > 1 {
+        remeasures.retain(|&(start, end)| {
+            ops::code(image, start, end)
+                .iter()
+                .any(|insn| matches!(insn.op, Op::Immediate { value: 0xff, .. }))
+        });
+    }
+    let [(remeasure, _)] = remeasures[..] else {
         return Err(format!("list remeasure not unique ({} matches)", remeasures.len()));
     };
 
@@ -253,7 +260,8 @@ fn rail(image: &Image) -> Result<Rail, String> {
     // The renderer bounds the index by the items' len and reads the item from the ptr just before it. The kind
     // switch reads an entry from a table and adds it, scaled, to a base.
     let (mut loads, mut read, mut count) = (Vec::new(), None, 0);
-    let switch = flow::walk_with_output(image, start, end, |insn, state| {
+    let mut switches = Vec::new();
+    flow::walk_with_output::<()>(image, start, end, |insn, state| {
         count += 1;
         let size = match (insn.op, insn.flags) {
             (Op::Load { size, .. }, _) => Some(size),
@@ -296,24 +304,15 @@ fn rail(image: &Image) -> Result<Rail, String> {
                     .find_map(|(read, other, scaled)| (read == dst && scaled).then_some(other))
                 && let Value::Address(base) = state.value(other) =>
             {
-                return ControlFlow::Break((table, usize::from(size), signed, base, shift));
+                switches.push((table, usize::from(size), signed, base, shift));
             }
             _ => {}
         }
         ControlFlow::Continue(())
     });
-    let Some((table, size, signed, base, shift)) = switch else {
+    if switches.is_empty() {
         return Err("kind switch not found".to_owned());
-    };
-    let cases: Vec<usize> = (0..256)
-        .map_while(|kind| image.read_uint(table + kind * size, size))
-        .map(|entry| match signed {
-            true => (entry << (64 - 8 * size)) as isize >> (64 - 8 * size),
-            false => entry as isize,
-        })
-        .map(|entry| base.wrapping_add_signed(entry << shift))
-        .take_while(|target| (start..end).contains(target))
-        .collect();
+    }
     let next: HashMap<usize, Vec<usize>> = ops::code(image, start, end)
         .into_iter()
         .map(|insn| {
@@ -332,27 +331,44 @@ fn rail(image: &Image) -> Result<Rail, String> {
     if len != ptr + 8 {
         return Err("rail items not read".to_owned());
     }
-    let kinds: Vec<u32> = (0u32..)
-        .zip(&cases)
-        .filter(|&(_, &case)| {
-            let mut seen = HashSet::new();
-            let mut queue = vec![case];
-            while let Some(at) = queue.pop() {
-                if sites.contains(&at) {
-                    return true;
+    let mut found: Vec<u32> = Vec::new();
+    for (table, size, signed, base, shift) in switches {
+        let cases: Vec<usize> = (0..256)
+            .map_while(|kind| image.read_uint(table + kind * size, size))
+            .map(|entry| match signed {
+                true => (entry << (64 - 8 * size)) as isize >> (64 - 8 * size),
+                false => entry as isize,
+            })
+            .map(|entry| base.wrapping_add_signed(entry << shift))
+            .take_while(|target| (start..end).contains(target))
+            .collect();
+        let kinds: Vec<u32> = (0u32..)
+            .zip(&cases)
+            .filter(|&(_, &case)| {
+                let mut seen = HashSet::new();
+                let mut queue = vec![case];
+                while let Some(at) = queue.pop() {
+                    if sites.contains(&at) {
+                        return true;
+                    }
+                    if seen.insert(at)
+                        && let Some(to) = next.get(&at)
+                    {
+                        queue.extend(to.iter().filter(|target| (start..end).contains(*target)));
+                    }
                 }
-                if seen.insert(at)
-                    && let Some(to) = next.get(&at)
-                {
-                    queue.extend(to.iter().filter(|target| (start..end).contains(*target)));
-                }
-            }
-            false
-        })
-        .map(|(kind, _)| kind)
-        .collect();
-    let [separator] = kinds[..] else {
-        return Err(format!("separator kind not unique ({} matches)", kinds.len()));
+                false
+            })
+            .map(|(kind, _)| kind)
+            .collect();
+        if kinds.len() == 1 {
+            found.extend(kinds);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    let [separator] = found[..] else {
+        return Err(format!("separator kind not unique ({} matches)", found.len()));
     };
     Ok(Rail { items: ptr, separator })
 }
@@ -1232,7 +1248,7 @@ mod tests {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            if variable == "EQUICORD_TEST_MACHO" && !image.arm64 {
+            if variable == "KITTYCORD_TEST_MACHO" && !image.arm64 {
                 let rail = super::locate_rail_render(&image).unwrap();
                 crate::utils::arguments::forwards(&image, rail, 4).unwrap();
             }
@@ -1243,7 +1259,7 @@ mod tests {
                     .map(|at| Address(at - image.base))
             };
             let item = found(b"rail-home", super::ITEM_ARGUMENTS);
-            if image.arm64 && variable != "EQUICORD_TEST_MACHO" {
+            if image.arm64 && variable != "KITTYCORD_TEST_MACHO" {
                 assert!(item.is_some(), "{variable}: missing main window capture");
             }
             pins.pin("item_renderer", item);

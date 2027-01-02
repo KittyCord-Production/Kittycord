@@ -1748,7 +1748,7 @@ mod tests {
 
     #[test]
     fn locates_overlay_root_arm64() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF"] {
             let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1763,7 +1763,7 @@ mod tests {
 
     #[test]
     fn locates_overlay_root_macho() {
-        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+        let Some((_mem, image)) = crate::utils::image::testing::load("KITTYCORD_TEST_MACHO") else {
             return;
         };
         let root = locate_view_render(&image, &ROOT_NAMES).expect("root view render");

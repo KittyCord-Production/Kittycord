@@ -548,6 +548,7 @@ fn render_section(sret: *mut u8, view: *mut u8, window: *mut core::ffi::c_void, 
     let page = unsafe { *view.add(PAGE_AT.load(Ordering::Relaxed)) };
     // SAFETY: the section's context argument starts with the app pointer.
     let app = unsafe { *cx };
+    gpui::remember_settings_view(gpui::Gpui::rendered_view_id(window));
     let content = gpui::render_with_app(app, || {
         gpui::remember_workspace(view, app);
         gpui::with_window(app, window, || {

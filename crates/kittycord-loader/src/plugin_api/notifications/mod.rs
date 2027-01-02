@@ -28,6 +28,7 @@ type AppTask = Box<dyn FnOnce(*mut c_void) + Send>;
 static TOAST: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
+static WOKEN: AtomicBool = AtomicBool::new(false);
 pub static CARDS: AtomicBool = AtomicBool::new(false);
 static QUEUE: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
 static APP_TASKS: Mutex<Vec<AppTask>> = Mutex::new(Vec::new());
@@ -41,6 +42,7 @@ extern "C-unwind" fn detour(app: *mut c_void) {
     // SAFETY: set before the entry is patched.
     let original: FlushEffects = unsafe { transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     if PENDING.load(Ordering::Relaxed) && PENDING.swap(false, Ordering::Acquire) {
+        WOKEN.store(false, Ordering::Release);
         show_queued(app);
     }
     super::self_video::watch(app);
@@ -73,7 +75,8 @@ fn show_queued(app: *mut c_void) {
 }
 
 // A mouse leave makes GPUI update its window, which flushes, so queued work does not wait out an idle spell. Not sent
-// to a window under the cursor, whose hover it would drop.
+// to a window under the cursor, whose hover it would drop. That window is invalidated instead, so its next paint
+// flushes too while the pointer stays over it.
 #[cfg(windows)]
 pub fn wake() {
     #[repr(C)]
@@ -88,6 +91,7 @@ pub fn wake() {
         fn PostMessageW(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
         fn GetCursorPos(point: *mut Point) -> i32;
         fn WindowFromPoint(point: Point) -> *mut c_void;
+        fn InvalidateRect(window: usize, rect: *const c_void, erase: i32) -> i32;
     }
     const WM_MOUSELEAVE: u32 = 0x02a3;
     extern "system" fn leave(window: *mut c_void, _: isize) -> i32 {
@@ -96,11 +100,12 @@ pub fn wake() {
         // SAFETY: EnumWindows passes a live window, the rest only fill the locals.
         unsafe {
             GetWindowThreadProcessId(window, &mut process);
-            if process == std::process::id()
-                && IsWindowVisible(window) != 0
-                && (GetCursorPos(&mut cursor) == 0 || WindowFromPoint(cursor) != window)
-            {
-                PostMessageW(window, WM_MOUSELEAVE, 0, 0);
+            if process == std::process::id() && IsWindowVisible(window) != 0 {
+                if GetCursorPos(&mut cursor) == 0 || WindowFromPoint(cursor) != window {
+                    PostMessageW(window, WM_MOUSELEAVE, 0, 0);
+                } else {
+                    InvalidateRect(window as usize, std::ptr::null(), 0);
+                }
             }
         }
         1
@@ -128,6 +133,20 @@ pub fn on_app(task: fn(*mut c_void)) -> Result<(), AppRefusal> {
     }
     queue_task(&mut TASKS.lock().unwrap_or_else(|err| err.into_inner()), task)?;
     PENDING.store(true, Ordering::Release);
+    Ok(())
+}
+
+// For a redraw a plugin asks for outside a click or render. Wakes GPUI at most once until the queue is drained, also
+// when on_app queued work before without waking.
+pub fn on_app_soon(task: fn(*mut c_void)) -> Result<(), AppRefusal> {
+    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+        return Err(AppRefusal::NotHooked);
+    }
+    queue_task(&mut TASKS.lock().unwrap_or_else(|err| err.into_inner()), task)?;
+    PENDING.store(true, Ordering::Release);
+    if !WOKEN.swap(true, Ordering::AcqRel) {
+        wake();
+    }
     Ok(())
 }
 

@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn locates_the_badge_directory() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };

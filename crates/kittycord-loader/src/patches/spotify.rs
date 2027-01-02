@@ -122,7 +122,7 @@ fn presence_builders(image: &Image) -> Vec<usize> {
     builders
 }
 
-fn frame_below_return(image: &Image, start: usize) -> Option<u64> {
+fn frame_below_return(image: &Image, start: usize) -> Option<(u64, Option<u64>)> {
     let code = image.read(start, 12 * 15)?;
     let mut decoder = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE);
     let mut pushed = 0u64;
@@ -136,7 +136,17 @@ fn frame_below_return(image: &Image, start: usize) -> Option<u64> {
             (Mnemonic::Sub, OpKind::Register, OpKind::Immediate8to64 | OpKind::Immediate32to64)
                 if insn.op0_register() == Register::RSP =>
             {
-                return Some(pushed + insn.immediate(1));
+                let frame = pushed + insn.immediate(1);
+                let next = decoder.decode();
+                let rbp = (!next.is_invalid()
+                    && next.mnemonic() == Mnemonic::Lea
+                    && next.op0_kind() == OpKind::Register
+                    && next.op0_register() == Register::RBP
+                    && next.op1_kind() == OpKind::Memory
+                    && next.memory_base() == Register::RSP
+                    && next.memory_index() == Register::None)
+                    .then_some(next.memory_displacement64());
+                return Some((frame, rbp));
             }
             _ => return None,
         }
@@ -145,9 +155,22 @@ fn frame_below_return(image: &Image, start: usize) -> Option<u64> {
 }
 
 fn reads_idle_state(before: &[Instruction], state: Register) -> bool {
+    let state_regs = |insn: &Instruction, candidates: &[Register]| {
+        insn.mnemonic() == Mnemonic::Mov
+            && insn.op0_kind() == OpKind::Register
+            && insn.op1_kind() == OpKind::Register
+            && candidates.contains(&insn.op1_register())
+            && insn.op0_register().is_gpr64()
+    };
+    let mut states = vec![state];
+    for insn in before {
+        if state_regs(insn, &states) && !states.contains(&insn.op0_register()) {
+            states.push(insn.op0_register());
+        }
+    }
     let memory_at = |insn: &Instruction, at: u64, sizes: &[usize]| {
         insn.op0_kind() == OpKind::Memory
-            && insn.memory_base() == state
+            && states.contains(&insn.memory_base())
             && insn.memory_index() == Register::None
             && insn.memory_displacement64() == at
             && sizes.contains(&insn.memory_size().size())
@@ -166,7 +189,7 @@ fn reads_idle_state(before: &[Instruction], state: Register) -> bool {
                 Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
             ) && insn.op0_kind() == OpKind::Register
                 && insn.op1_kind() == OpKind::Memory
-                && insn.memory_base() == state
+                && states.contains(&insn.memory_base())
                 && insn.memory_index() == Register::None
                 && insn.memory_displacement64() == 0
                 && [1, 4].contains(&insn.memory_size().size()))
@@ -177,7 +200,7 @@ fn reads_idle_state(before: &[Instruction], state: Register) -> bool {
             Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
         ) && insn.op0_kind() == OpKind::Register
             && insn.op1_kind() == OpKind::Memory
-            && insn.memory_base() == state
+            && states.contains(&insn.memory_base())
             && insn.memory_index() == Register::None
             && insn.memory_displacement64() == 8
             && insn.memory_size().size() == 8
@@ -202,11 +225,11 @@ pub fn locate_idle_activity(image: &Image) -> Result<usize, String> {
             continue;
         };
         let shown_at = if win64 {
-            let Some(shown_at) = frame_below_return(image, start).and_then(|frame| frame.checked_add(WIN64_SIXTH))
-            else {
+            let Some((frame, rbp)) = frame_below_return(image, start) else {
                 continue;
             };
-            Some(shown_at)
+            let at = frame + WIN64_SIXTH;
+            Some((at, rbp))
         } else {
             None
         };
@@ -240,10 +263,15 @@ pub fn locate_idle_activity(image: &Image) -> Result<usize, String> {
             }
             let valid = if win64 {
                 and.op1_kind() == OpKind::Memory
-                    && and.memory_base() == Register::RSP
                     && and.memory_index() == Register::None
                     && and.memory_size().size() == 1
-                    && Some(and.memory_displacement64()) == shown_at
+                    && shown_at.is_some_and(|(at, rbp)| match and.memory_base() {
+                        Register::RSP => and.memory_displacement64() == at,
+                        Register::RBP => {
+                            rbp.is_some_and(|offset| at.checked_sub(offset) == Some(and.memory_displacement64()))
+                        }
+                        _ => false,
+                    })
             } else {
                 and.op1_kind() == OpKind::Register && and.op1_register().full_register() == Register::R9
             };

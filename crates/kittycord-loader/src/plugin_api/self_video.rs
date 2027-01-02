@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn locates_self_video() {
         use crate::utils::pins::{Address, Index, Offset, Pins};
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

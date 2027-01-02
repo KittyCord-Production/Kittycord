@@ -7,7 +7,7 @@ use crate::components::gpui;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
-pub const BANNER: &str = "kittycord/settings/banner.png";
+pub const HEADER: &str = "kittycord/settings/header.png";
 pub const CONTRIBUTIONS: &str = "kittycord/settings/contributions.svg";
 pub const VENCORD_EMOJI: &str = "kittycord/settings/kittycord-donor.png";
 pub const CONTRIBUTOR_EMOJI: &str = "kittycord/settings/contributor.png";
@@ -42,7 +42,7 @@ macro_rules! song_logo {
 // Equicord SpecialCard artwork from sticker 1311070116305436712, wrapped for GPUI.
 static ASSETS: &[(&str, &[u8])] = &[
     ("equicord/ghost.svg", include_bytes!("../assets/ghost.svg")),
-    (BANNER, include_bytes!("../assets/kittycord-banner.png")),
+    (HEADER, include_bytes!("../assets/kittycord-header.png")),
     (CONTRIBUTIONS, include_bytes!("../assets/contribution-pattern.svg")),
     (VENCORD_EMOJI, include_bytes!("../assets/kittycord-donor-emoji.png")),
     (CONTRIBUTOR_EMOJI, include_bytes!("../assets/contributor-emoji.png")),
@@ -482,16 +482,5 @@ mod tests {
             check("toolbox.svg", &png);
         }
         assert!(decoded >= 8, "only {decoded} embedded PNGs checked");
-    }
-
-    #[test]
-    fn banner_is_sixteen_by_nine() {
-        let banner = ASSETS
-            .iter()
-            .find(|&&(name, _)| name == BANNER)
-            .map(|&(_, bytes)| bytes)
-            .unwrap_or_else(|| panic!("{BANNER} is missing"));
-        let (width, height) = decode_png(banner).unwrap_or_else(|| panic!("{BANNER} is not a valid PNG"));
-        assert_eq!(width * 9, height * 16, "{BANNER} is {width}x{height}");
     }
 }

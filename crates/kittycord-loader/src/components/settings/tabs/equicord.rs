@@ -8,9 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::settings_model;
 use crate::components::artwork;
-use crate::components::gpui::{
-    Ask, Choice, Div, Gpui, MODAL_SIZE_MD, SharedString, open_custom_view_modal, redraw_view,
-};
+use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, open_custom_view_modal, redraw_view};
 use crate::patches::relaunch;
 use crate::plugin_api::badges::{self, recognition};
 use crate::plugin_api::notices;
@@ -20,7 +18,10 @@ use crate::{home, log};
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
+const FAINT: [f32; 4] = [0.0, 0.0, 0.66, 1.0];
 const BLUE: [f32; 4] = [0.60, 0.85, 0.65, 1.0];
+
+const CENTER: u8 = 4;
 
 static RESTART: AtomicBool = AtomicBool::new(false);
 
@@ -328,7 +329,7 @@ fn notification_settings(g: &Gpui) -> Div {
         g.switch_row(
             "notifications.missed",
             "Missed Notification Count",
-            "When refocusing discord a notification will popup with how you missed",
+            "Show how many notifications you missed when you come back to Discord",
             settings_model::get_or("notifications.missed", true),
             set_missed,
         ),
@@ -430,43 +431,35 @@ const POSITION_CHOICES: [Choice; 2] = [
     },
 ];
 
-pub fn render(g: &Gpui) -> Div {
-    let text = |title, description| g.heading(SharedString::new(title), SharedString::new(description));
-    let padding = if cfg!(windows) { 20.0 } else { 18.0 };
-    let support = g.style(g.card(12.0, padding, SURFACE, true), |style| {
-        style.put(style.layout.overflow, [2u8; 2]);
+fn header(g: &Gpui) -> Div {
+    let card = g.picture_card(artwork::HEADER, 160.0, 24.0, 12.0);
+    let card = g.child(card, g.text(crate::branding::NAME, 24.0, 700.0, TEXT));
+    let card = g.child(card, g.text("Plugins and themes for Discord", 14.0, 0.0, MUTED));
+    let buttons = g.style(g.flex(g.div()), |style| {
+        style.px::<2>(style.layout.gap, 8.0);
+        style.px::<1>(style.layout.padding, 12.0);
     });
-    let support = g.child(support, g.rounded_fill_width_image(artwork::BANNER, 6.0));
-    let support = g.child(support, g.card_text("Community", 16.0, true, false));
-    let support = g.child(
-        support,
-        g.card_text(
-            "Join the Kittycord Discord server for updates and support.",
-            14.0,
-            false,
-            false,
-        ),
-    );
-    let support = g.child(
-        support,
-        g.action_row(
-            false,
-            None,
-            &[("Invite\u{2002}\u{2003}", "icons/LinkExternalSmall.svg", 37.0, invite)],
-        ),
-    );
+    let buttons = g.button(buttons, "Join Discord", 1, invite);
+    g.child(card, g.button(buttons, "Source Code", 1, open_source))
+}
 
-    let actions = g.stack(10.0);
-    let actions = g.child(
-        actions,
-        text(
-            "Quick Actions",
-            "Common actions you might want to perform. These shortcuts give you quick access to frequently used features without navigating through menus.",
-        ),
-    );
-    let action_card = g.card(0.0, 6.0, SURFACE, true);
+fn notification_row(g: &Gpui) -> Div {
+    let row = g.style(g.flex(g.div()), |style| {
+        style.px::<2>(style.layout.gap, 8.0);
+        style.put(style.layout.align_items, CENTER);
+    });
+    let names = g.style(g.stack(0.0), |style| style.flex_grow(1.0));
+    let names = g.child(names, g.text("Notifications", 16.0, 500.0, TEXT));
+    let names = g.child(names, g.text("Style, position, timeout and log size", 14.0, 0.0, FAINT));
+    let row = g.child(row, names);
+    let row = g.button_for(row, "eq-test-toast", "Send Test", 1, send_test_toast);
+    g.button(row, "Customize", 1, open_notification_settings)
+}
+
+pub fn render(g: &Gpui) -> Div {
+    let actions = g.child(g.stack(10.0), g.text("Quick Actions", 16.0, 600.0, TEXT));
     let action_grid = g.action_grid(
-        3,
+        2,
         &[
             (
                 "\u{2003}\u{2002}Notification Log",
@@ -481,49 +474,28 @@ pub fn render(g: &Gpui) -> Div {
                 open_quick_css,
             ),
             (
-                "\u{2003}\u{2002}Relaunch Discord",
-                artwork::RESTART,
-                101.0,
-                relaunch::request,
-            ),
-            (
                 "\u{2003}\u{2002}Open Settings Folder",
                 artwork::FOLDER,
                 120.0,
                 open_settings_folder,
             ),
-            ("\u{2003}\u{2002}View Source Code", artwork::GITHUB, 107.0, open_source),
-        ],
-    );
-    let actions = g.child(actions, g.child(action_card, action_grid));
-
-    let client = g.stack(16.0);
-    let client = g.child(
-        client,
-        text(
-            "Client Settings",
-            "Configure how Kittycord behaves and integrates with Discord. These settings affect the Discord client's appearance and behavior.",
-        ),
-    );
-    let settings_hint = g.rich_text(
-        &[
             (
-                "You can customize where this settings section appears in Discord's settings menu by configuring the",
-                None,
+                "\u{2003}\u{2002}Relaunch Discord",
+                artwork::RESTART,
+                101.0,
+                relaunch::request,
             ),
-            ("Settings Plugin.", Some("Settings")),
         ],
-        14.0,
-        BLUE,
-        open_settings_plugin,
     );
-    let mut client = g.child(client, g.notice("icons/CircleInformation.svg", BLUE, settings_hint));
+    let actions = g.child(actions, action_grid);
+
+    let mut client = g.child(g.stack(16.0), g.text("Settings", 16.0, 600.0, TEXT));
     client = g.child(
         client,
         g.switch_row(
             "useQuickCss",
             "Enable Custom CSS",
-            "Apply your configured QuickCSS",
+            "Apply your QuickCSS",
             settings_model::get("useQuickCss"),
             toggle_quick_css,
         ),
@@ -533,7 +505,7 @@ pub fn render(g: &Gpui) -> Div {
         g.switch_row(
             ANALYTICS.key,
             ANALYTICS.label,
-            "Block Discord's tracking analytics",
+            "Stop Discord from sending usage data",
             settings_model::get(ANALYTICS.key),
             set_restartable,
         ),
@@ -551,6 +523,19 @@ pub fn render(g: &Gpui) -> Div {
             ),
         );
     }
+    client = g.child(client, notification_row(g));
+    client = g.child(
+        client,
+        g.rich_text(
+            &[
+                ("You can move this section in the", None),
+                ("Settings plugin.", Some("Settings")),
+            ],
+            13.0,
+            BLUE,
+            open_settings_plugin,
+        ),
+    );
     if RESTART.load(Ordering::Relaxed) {
         let banner = g.child(
             g.card(6.0, 12.0, SURFACE, true),
@@ -560,7 +545,7 @@ pub fn render(g: &Gpui) -> Div {
         client = g.child(client, banner);
     }
 
-    let content = g.child(g.stack(16.0), support);
+    let content = g.child(g.stack(28.0), header(g));
     let contributor = recognition::user().is_some_and(|user| {
         badges::for_profile(&user.to_string(), "")
             .iter()
@@ -602,7 +587,6 @@ pub fn render(g: &Gpui) -> Div {
         content
     };
     let content = g.child(content, actions);
-    let content = g.child(content, g.divider());
     let mut content = g.child(content, client);
 
     if let Some(current) = notices::current() {
@@ -623,19 +607,5 @@ pub fn render(g: &Gpui) -> Div {
         content = g.child(content, notice_card);
     }
 
-    let notif = g.stack(12.0);
-    let notif = g.child(
-        notif,
-        text(
-            "Notification Settings",
-            "Configure how Kittycord displays and logs notifications.",
-        ),
-    );
-    let notif = g.child(notif, notification_settings(g));
-    let notif = g.child(
-        notif,
-        g.button_for(g.div(), "eq-test-toast", "Send Test Notification", 1, send_test_toast),
-    );
-    content = g.child(content, g.divider());
-    g.center(g.child(content, notif))
+    g.center(content)
 }

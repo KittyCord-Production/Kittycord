@@ -20,7 +20,7 @@ use crate::utils::flow::{self, Holder};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Slots, Survivors, choose};
 use crate::utils::intern::Interner;
-use crate::utils::ops::{Addressing, Mem, Op, Operand, Target};
+use crate::utils::ops::{Op, Target};
 
 static POLL: AtomicUsize = AtomicUsize::new(0);
 static CREATE: AtomicUsize = AtomicUsize::new(0);
@@ -55,7 +55,6 @@ static NATIVE_SENDS: Mutex<Vec<(u64, u64, SendState)>> = Mutex::new(Vec::new());
 static FLAGGED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 const MOST_ROUTES: usize = 4096;
 const MOST_ROUTE_BYTES: usize = 1 << 20;
-const CHANNEL_WINDOW: usize = 0x140;
 
 static ROUTES: Interner = Interner::new("rewritten message routes", MOST_ROUTES, MOST_ROUTE_BYTES);
 
@@ -745,38 +744,38 @@ fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, Strin
     Ok(target)
 }
 
-// On its first poll the op moves the channel id within the future: the first store through the future
-// copies a value just loaded through it. The future is the first argument after the hidden return pointer.
+// The channel id is the future field passed beside a pointer into the message: the field_offsets call
+// whose first argument is an offset of the future and whose second argument is a field of the future.
 fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
-    flow::walk_with_output(image, start, end.min(start + CHANNEL_WINDOW), |insn, state| {
-        let Op::Store {
-            src: Operand::Reg(src),
-            pair: None,
-            mem:
-                Mem {
-                    base: Some(base),
-                    offset,
-                    mode: Addressing::Offset,
-                },
-            size: 8,
-        } = insn.op
-        else {
-            return ControlFlow::Continue(());
-        };
-        let copied = matches!(
-            state.value(src),
-            flow::Value::Loaded {
+    let mut found = Vec::new();
+    flow::walk_with_output::<()>(image, start, end, |insn, state| {
+        if let Op::Call(_) = insn.op
+            && matches!(
+                state.argument(0),
+                flow::Value::Offset {
+                    from: Holder::Argument(0),
+                    ..
+                }
+            )
+            && let flow::Value::Loaded {
                 from: Holder::Argument(0),
+                offset: at @ 0..,
                 size: 8,
-                ..
-            }
-        );
-        if copied && offset >= 0 && state.value(base) == flow::Value::Argument(0) {
-            return ControlFlow::Break(offset as usize);
+            } = state.argument(1)
+        {
+            found.push(at as usize);
         }
         ControlFlow::Continue(())
-    })
-    .ok_or_else(|| "messages: channel id offset missing".to_owned())
+    });
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [channel] => Ok(channel),
+        _ => Err(format!(
+            "messages: channel id offset not unique ({} matches)",
+            found.len()
+        )),
+    }
 }
 
 fn field_offsets(image: &Image, (start, end): (usize, usize), channel: usize) -> Result<(usize, usize, usize), String> {
@@ -853,8 +852,12 @@ fn field_offsets(image: &Image, (start, end): (usize, usize), channel: usize) ->
 }
 
 fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
+    let uploads = crate::patches::locate::functions_referencing(image, b"libdiscord-ops-uploads isn't linked");
     image
         .choose_in_file(&[b"messages.rs"], 79, Survivors::One, |bounds| {
+            if !uploads.contains(&bounds.0) {
+                return Err(format!("{:#x} does not reference the uploads library", bounds.0));
+            }
             Ok((bounds.0, create_fn(image, bounds)?, channel_offset(image, bounds)?))
         })
         .named("messages: send poll")

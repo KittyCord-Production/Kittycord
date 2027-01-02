@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn locates_mac_keyboard() {
-        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+        let Some((_mem, image)) = crate::utils::image::testing::load("KITTYCORD_TEST_MACHO") else {
             return;
         };
         let entry = passive_keyboard_entry(&image).unwrap();

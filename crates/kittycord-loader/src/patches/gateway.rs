@@ -1065,16 +1065,43 @@ fn locate_alloc_in_encode_wire(image: &Image, (start, end): (usize, usize)) -> R
     Ok(alloc)
 }
 
-fn locate_outbound(image: &Image, fh_start: usize) -> Result<Outbound, String> {
-    // 1. "<token>" -> log_outbound_frame -> unique caller encode_outbound_message.
+fn locate_logger(image: &Image) -> Vec<(usize, usize)> {
     let mut loggers: Vec<(usize, usize)> = image
         .find(b"<token>")
         .into_iter()
         .flat_map(|at| image.lea_refs(at))
         .filter_map(|lea| image.function_bounds(lea))
         .collect();
+    if loggers.is_empty() && !image.arm64 {
+        // Newer builds keep the format template in a slice table, so the logger is found by the
+        // transport.rs logging location: the only one whose single caller is a tiny wrapper that
+        // calls it first, then the wire encoder.
+        loggers = image
+            .functions_at_column(b"gateway/src/transport.rs", 9)
+            .into_iter()
+            .filter(|&(start, _)| {
+                let [site] = image.callers(start)[..] else {
+                    return false;
+                };
+                let Some((from, to)) = image.function_bounds(site) else {
+                    return false;
+                };
+                to - from <= 0x80
+                    && image
+                        .calls_in(from, to)
+                        .first()
+                        .is_some_and(|&(_, target)| target == start)
+            })
+            .collect();
+    }
     loggers.sort_unstable();
     loggers.dedup();
+    loggers
+}
+
+fn locate_outbound(image: &Image, fh_start: usize) -> Result<Outbound, String> {
+    // 1. "<token>" -> log_outbound_frame -> unique caller encode_outbound_message.
+    let loggers = locate_logger(image);
     let [(log_start, log_end)] = loggers[..] else {
         return Err(format!(
             "gateway: outbound logger not unique ({} matches)",

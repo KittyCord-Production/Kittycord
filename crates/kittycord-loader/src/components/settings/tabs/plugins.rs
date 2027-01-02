@@ -1492,6 +1492,18 @@ fn render_extension_node_at(
                 g.div()
             }
         }
+        "image" if slot == "message_decoration" => {
+            let Some((asset, _)) = node["src"]
+                .as_str()
+                .filter(|url| url.starts_with("https://"))
+                .and_then(crate::plugin_api::notifications::loaded_image)
+            else {
+                return g.div();
+            };
+            let size = node["size"].as_f64().unwrap_or(16.0).clamp(8.0, 24.0) as f32;
+            let radius = node["radius"].as_f64().unwrap_or(0.0) as f32;
+            g.rounded_image_with_radius(asset, size, radius)
+        }
         "heading" => {
             let title = node["title"].as_str().unwrap_or_default();
             let mut box_div = g.child(g.stack(2.0), g.text(title, 13.0, 700.0, TEXT));

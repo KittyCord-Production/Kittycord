@@ -352,9 +352,17 @@ fn plan_pending(old: &OldChoices, mapping: &BTreeMap<String, String>) -> BTreeMa
         let Some(new_name) = mapping.get(old_name) else {
             continue;
         };
-        let entry = pending.entry(new_name.clone()).or_default();
         for (key, value) in values {
-            entry.entry(key.clone()).or_insert_with(|| value.clone());
+            // The previous kittycord-badges had customBadges and dmTag, never memberTag, so a value under that name
+            // was not a choice about the member list tag.
+            if old_name == "kittycord-badges" && normalize_name(key) == "membertag" {
+                continue;
+            }
+            pending
+                .entry(new_name.clone())
+                .or_default()
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
         }
     }
     pending
@@ -1316,6 +1324,49 @@ mod tests {
     }
 
     #[test]
+    fn a_previous_member_tag_value_is_not_imported_for_kittycord_badges() {
+        let old = OldChoices {
+            settings: [
+                (
+                    "kittycord-badges".to_owned(),
+                    [
+                        ("memberTag".to_owned(), json!(false)),
+                        ("customBadges".to_owned(), json!(false)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                (
+                    "signature".to_owned(),
+                    [("text".to_owned(), json!("hi"))].into_iter().collect(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..OldChoices::default()
+        };
+        let pending = plan_pending(
+            &old,
+            &map_of(&[("kittycord-badges", "KittycordBadges"), ("signature", "Signature")]),
+        );
+        assert_eq!(
+            pending,
+            [
+                (
+                    "KittycordBadges".to_owned(),
+                    [("customBadges".to_owned(), json!(false))].into_iter().collect()
+                ),
+                (
+                    "Signature".to_owned(),
+                    [("text".to_owned(), json!("hi"))].into_iter().collect()
+                ),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    #[test]
     fn pending_plan_maps_snake_case_and_drops_unknown_keys() {
         let defined = setting_defs(&[
             ("memberList", json!(true), vec![]),
@@ -1631,7 +1682,7 @@ mod tests {
             ],
             "enabled": ["no-ads", "follow-majority", "mass-mover"],
             "settings": {
-                "kittycord-badges": {"memberTag": false},
+                "kittycord-badges": {"customBadges": false},
                 "show-me-your-name": {"memberList": false, "messageHeaders": false},
                 "signature": {"text": "test signature", "blankLine": true},
                 "silent-typing": {"enabled": true, "show_button": true}
@@ -1706,7 +1757,7 @@ mod tests {
         assert_eq!(
             pending,
             json!({
-                "KittycordBadges": {"memberTag": false},
+                "KittycordBadges": {"customBadges": false},
                 "ShowMeYourName": {"memberList": false, "messageHeaders": false},
                 "Signature": {"blankLine": true, "text": "test signature"},
                 "SilentTyping": {"enabled": true, "show_button": true}

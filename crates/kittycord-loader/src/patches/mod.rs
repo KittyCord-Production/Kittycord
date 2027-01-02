@@ -24,6 +24,7 @@ pub mod declared;
 pub mod declutter;
 pub mod disable_call_idle;
 pub mod div_id;
+pub mod dm_tag;
 pub mod font_loader;
 pub mod force_owner_crown;
 pub mod forward;

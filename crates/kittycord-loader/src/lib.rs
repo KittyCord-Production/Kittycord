@@ -276,6 +276,8 @@ fn on_attach() {
         status.push(patches::cleaner_channel_groups::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::declutter::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::dm_tag::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
         status.push(patches::better_activities::install(host));

@@ -115,12 +115,14 @@ pub(super) fn locate_button(image: &Image) -> Result<Button, String> {
     })
     .ok_or("title bar button builder not found")?;
     let rest: Vec<i64> = fields.iter().skip(1).copied().filter(|&field| field != color).collect();
-    let [field] = rest[..] else {
-        return Err(format!("title bar help closure has {} App candidates", rest.len()));
+    let field = match app {
+        Some(app) if fields.contains(&app) => app,
+        Some(_) => return Err("title bar App argument does not come from the help closure".into()),
+        None => match rest[..] {
+            [field] => field,
+            _ => return Err(format!("title bar help closure has {} App candidates", rest.len())),
+        },
     };
-    if app.is_some_and(|app| app != field) {
-        return Err("title bar App argument does not come from the help closure".into());
-    }
     let calls: Vec<usize> = calls.range(site..).map(|(_, &target)| target).collect();
     let [first, setter, ..] = calls[..] else {
         return Err("title bar button has no click setter".into());

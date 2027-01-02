@@ -257,7 +257,7 @@ fn locates_the_native_layout_fields_and_box_shadow_vector() {
     use crate::utils::arm64::Ins;
     use iced_x86::{Mnemonic, OpKind};
     use std::mem::offset_of;
-    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+    for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             continue;
         };

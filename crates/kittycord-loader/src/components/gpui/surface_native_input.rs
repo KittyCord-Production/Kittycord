@@ -645,7 +645,7 @@ pub(super) fn sites() -> Option<&'static Sites> {
 #[test]
 fn resolves_message_click_listeners() {
     use crate::utils::pins::{Address, Offset, Pins};
-    for variable in ["EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+    for variable in ["KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             continue;
         };

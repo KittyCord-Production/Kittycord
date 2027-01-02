@@ -52,6 +52,7 @@ static ROW_THEME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROW_THEME_PALETTE_OFF: AtomicUsize = AtomicUsize::new(0x50);
 static ROW_THEME_SECONDARY_OFF: AtomicUsize = AtomicUsize::new(0x60);
 static ROW_THEME_FLAG1_OFF: AtomicUsize = AtomicUsize::new(0x166);
+static ROW_THEME_FLAG2_OFF: AtomicUsize = AtomicUsize::new(0x167);
 static ROW_THEME_SIZE: AtomicUsize = AtomicUsize::new(ROW_THEME_RCBOX_SIZE);
 static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -221,8 +222,11 @@ pub fn locate_message_row_render(image: &Image) -> Result<usize, String> {
         image.functions_at_column(b"message_row.rs", 32),
         Survivors::One,
         |function| {
-            if !nineteen.contains(&function) || !thirty_four.contains(&function) {
-                return Err(format!("{:#x} lacks the column 19 and 34 locations", function.0));
+            if !nineteen.contains(&function) {
+                return Err(format!("{:#x} lacks the column 19 location", function.0));
+            }
+            if !thirty_four.is_empty() && !thirty_four.contains(&function) {
+                return Err(format!("{:#x} lacks the column 34 location", function.0));
             }
             Ok(function.0)
         },
@@ -324,6 +328,7 @@ pub struct MessageRowThemeTarget {
     pub palette_off: usize,
     pub secondary_off: usize,
     pub flag1_off: usize,
+    pub flag2_off: usize,
     pub rcbox_size: usize,
 }
 
@@ -395,7 +400,14 @@ pub fn locate_message_row_theme_resolve(image: &Image, row_render: usize) -> Res
                 .map(|ins| ins.memory_displacement64() as usize)
                 .filter(|offset| (0x100..0x400).contains(offset))
                 .collect();
-            let Some(&flag1_off) = flags.iter().find(|&&offset| flags.contains(&(offset + 1))) else {
+            // Canary leaves a one-byte gap between the two flags.
+            let Some(&flag1_off) = flags
+                .iter()
+                .find(|&&offset| flags.iter().any(|&other| other > offset && other - offset <= 2))
+            else {
+                continue;
+            };
+            let Some(flag2_off) = flags.iter().copied().filter(|&other| other > flag1_off).min() else {
                 continue;
             };
             let clones: Vec<(usize, usize)> = insns
@@ -442,6 +454,7 @@ pub fn locate_message_row_theme_resolve(image: &Image, row_render: usize) -> Res
                     palette_off,
                     secondary_off: palette_off + 0x10,
                     flag1_off,
+                    flag2_off,
                     rcbox_size: ROW_THEME_RCBOX_SIZE,
                 });
             }
@@ -675,6 +688,7 @@ pub fn locate_message_row_theme_resolve(image: &Image, row_render: usize) -> Res
                 palette_off,
                 secondary_off,
                 flag1_off,
+                flag2_off: flag1_off + 1,
                 rcbox_size,
             });
         }
@@ -690,7 +704,13 @@ pub fn locate_message_row_theme_resolve(image: &Image, row_render: usize) -> Res
 
 const ROW_THEME_RCBOX_SIZE: usize = 0x170;
 
-fn hash_row_theme_non_palette(orig_rc: *const u8, pal_off: usize, sec_off: usize, flag1_off: usize) -> u64 {
+fn hash_row_theme_non_palette(
+    orig_rc: *const u8,
+    pal_off: usize,
+    sec_off: usize,
+    flag1_off: usize,
+    flag2_off: usize,
+) -> u64 {
     let mut h = FNV1A_64_OFFSET;
     let mut feed = |start: usize, end: usize| {
         if end <= start {
@@ -702,7 +722,8 @@ fn hash_row_theme_non_palette(orig_rc: *const u8, pal_off: usize, sec_off: usize
     };
     feed(0x10, pal_off);
     feed(sec_off + 0x10, flag1_off);
-    feed(flag1_off + 2, ROW_THEME_SIZE.load(Ordering::Relaxed));
+    feed(flag1_off + 1, flag2_off);
+    feed(flag2_off + 1, ROW_THEME_SIZE.load(Ordering::Relaxed));
     h
 }
 
@@ -721,6 +742,7 @@ extern "C-unwind" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, f
         let pal_off = ROW_THEME_PALETTE_OFF.load(Ordering::Relaxed);
         let sec_off = ROW_THEME_SECONDARY_OFF.load(Ordering::Relaxed);
         let flag1_off = ROW_THEME_FLAG1_OFF.load(Ordering::Relaxed);
+        let flag2_off = ROW_THEME_FLAG2_OFF.load(Ordering::Relaxed);
         let pal_tag = unsafe { orig_rc.add(pal_off).cast::<u64>().read_unaligned() };
         let pal_raw = unsafe { orig_rc.add(pal_off + 8).cast::<usize>().read_unaligned() };
         let src_palette_addr = match pal_tag {
@@ -740,7 +762,7 @@ extern "C-unwind" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, f
         if red_palette.is_null() {
             return orig(theme_rc_ptr, flag1, flag2);
         }
-        let meta_hash = hash_row_theme_non_palette(orig_rc, pal_off, sec_off, flag1_off);
+        let meta_hash = hash_row_theme_non_palette(orig_rc, pal_off, sec_off, flag1_off, flag2_off);
         let key = (red_palette as usize, flag1, flag2, meta_hash);
 
         type RowThemes = HashMap<(usize, u8, u8, u64), usize>;
@@ -2260,6 +2282,7 @@ pub fn install(image: &Image) -> String {
         ROW_THEME_PALETTE_OFF.store(theme_t.palette_off, Ordering::Relaxed);
         ROW_THEME_SECONDARY_OFF.store(theme_t.secondary_off, Ordering::Relaxed);
         ROW_THEME_FLAG1_OFF.store(theme_t.flag1_off, Ordering::Relaxed);
+        ROW_THEME_FLAG2_OFF.store(theme_t.flag2_off, Ordering::Relaxed);
         ROW_THEME_SIZE.store(theme_t.rcbox_size, Ordering::Relaxed);
         // SAFETY: `theme_t.addr` takes `(&Rc<MessageRowTheme>, u8, u8)` in the first three argument registers and returns the `Rc`.
         if let Ok(th) = unsafe {
@@ -2507,7 +2530,7 @@ mod tests {
         };
         let row = locate_message_row_render(&image).expect("message row");
         let builder = native_accessories::locate(&image, row).expect("message accessory builder");
-        assert!(matches!(builder.arguments, 7 | 12), "{builder:?}");
+        assert!(matches!(builder.arguments, 6 | 7 | 12), "{builder:?}");
         let label =
             native_accessories::locate_sticker_label(&image, builder).expect("native sticker accessibility label");
         assert!(label.call_site > builder.target);

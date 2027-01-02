@@ -2053,6 +2053,7 @@ impl Gpui {
         let panels = USER_PANELS_VIEW.load(Ordering::Relaxed);
         let ws = super::modal::workspace_id();
         let rail = RAIL_VIEW.load(Ordering::Relaxed);
+        let settings = super::modal::settings_view_id();
         // SAFETY: App::notify takes (app, entity_id_lo, entity_id_hi).
         unsafe {
             let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
@@ -2065,7 +2066,10 @@ impl Gpui {
             if rail != 0 {
                 notify(app, rail as u32, (rail >> 32) as u32);
             }
-            if view != 0 && view != panels && view != ws && view != rail {
+            if settings != 0 && settings != ws && settings != panels && settings != rail {
+                notify(app, settings as u32, (settings >> 32) as u32);
+            }
+            if view != 0 && view != panels && view != ws && view != rail && view != settings {
                 notify(app, view as u32, (view >> 32) as u32);
             }
         }

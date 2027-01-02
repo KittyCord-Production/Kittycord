@@ -166,6 +166,8 @@ static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
 // The EntityId of the view our modal last rendered in, for redraw_view.
 static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
+// The EntityId of the settings view, so a redraw reaches the section rendered inside it.
+static SETTINGS_VIEW: AtomicU64 = AtomicU64::new(0);
 // Mana's text input: a FieldState entity that owns the text and a TextInput element
 // built from it on every render. See docs/re/text-input.md.
 struct Inputs {
@@ -242,6 +244,17 @@ static REDRAW_CALLBACK: CallbackVtable = CallbackVtable::new(on_redraw_workspace
 
 pub(crate) fn workspace_id() -> u64 {
     WORKSPACE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn settings_view_id() -> u64 {
+    SETTINGS_VIEW.load(Ordering::Relaxed)
+}
+
+/// The EntityId of the settings view currently rendering, so a redraw reaches the page rendered inside it.
+pub fn remember_settings_view(entity: u64) {
+    if entity != 0 {
+        SETTINGS_VIEW.store(entity, Ordering::Relaxed);
+    }
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -4433,6 +4446,16 @@ mod tests {
         let fields = FIELDS.lock().unwrap();
         assert!(!fields.contains_key("modal\x1fnobody\x1fname\x1finput"));
         assert!(fields.contains_key("settings nobody"));
+    }
+
+    #[test]
+    fn the_settings_view_stays_remembered_until_a_new_one_renders() {
+        let previous = SETTINGS_VIEW.swap(0, Ordering::Relaxed);
+        remember_settings_view(0x0000_0001_0000_0002);
+        assert_eq!(settings_view_id(), 0x0000_0001_0000_0002);
+        remember_settings_view(0);
+        assert_eq!(settings_view_id(), 0x0000_0001_0000_0002);
+        SETTINGS_VIEW.store(previous, Ordering::Relaxed);
     }
 
     fn locates(variable: &str) {

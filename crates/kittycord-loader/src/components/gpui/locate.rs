@@ -3320,7 +3320,7 @@ mod tests {
 
     #[test]
     fn locates_windows_arm64_raster_builders() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+        let Some((_memory, image)) = load("KITTYCORD_TEST_PE") else {
             return;
         };
         if !image.arm64 {
@@ -3338,7 +3338,7 @@ mod tests {
 
     #[test]
     fn locates_windows_arm64_div_style() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+        let Some((_memory, image)) = load("KITTYCORD_TEST_PE") else {
             return;
         };
         if !image.arm64 {
@@ -3478,7 +3478,7 @@ mod tests {
 
     #[test]
     fn linux_arm64_switch_and_button_callbacks_share_the_allocator() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_ELF") else {
+        let Some((_memory, image)) = load("KITTYCORD_TEST_ELF") else {
             return;
         };
         if !image.arm64 {

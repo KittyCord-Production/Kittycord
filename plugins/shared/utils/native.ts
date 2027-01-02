@@ -18,6 +18,7 @@ export const setMicLoopback = equicord.native.setMicLoopback?.bind(equicord.nati
 export const setStreamerMode = equicord.native.setStreamerMode?.bind(equicord.native);
 export const setLocalActivity = equicord.native.setLocalActivity?.bind(equicord.native);
 export const setRelativeTimeFloor = equicord.native.setRelativeTimeFloor?.bind(equicord.native);
+export const setDmTeamTag = equicord.native.setDmTeamTag?.bind(equicord.native);
 export const selfVoiceState = equicord.native.selfVoiceState?.bind(equicord.native);
 export const toggleSelfMute = equicord.native.toggleSelfMute?.bind(equicord.native);
 export const toggleSelfDeaf = equicord.native.toggleSelfDeaf?.bind(equicord.native);

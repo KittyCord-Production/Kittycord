@@ -362,7 +362,7 @@ fn locates_native_surface_resolver_on_desktop_images() {
 
 #[test]
 fn locates_badge_directory_layout() {
-    for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+    for fixture in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
         let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
             continue;
         };

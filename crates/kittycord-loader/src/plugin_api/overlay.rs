@@ -253,11 +253,11 @@ mod tests {
     fn locates_overlay_cursor() {
         use crate::utils::pins::{Offset, Pins};
 
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        for variable in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            if variable == "EQUICORD_TEST_PE" && !image.arm64 {
+            if variable == "KITTYCORD_TEST_PE" && !image.arm64 {
                 continue;
             }
             let viewport = crate::plugin_api::notifications::card::locate_viewport(&image).unwrap();

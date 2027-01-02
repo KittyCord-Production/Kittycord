@@ -651,10 +651,11 @@ fn locate(image: &crate::utils::image::Image) -> Result<(usize, usize), String> 
         let Some((_, end)) = image.function_bounds(renderer) else {
             continue;
         };
-        if !image
-            .calls_in(renderer, end)
-            .iter()
-            .any(|&(_, target)| renderers.contains(&target) && target != renderer)
+        if renderers.len() > 1
+            && !image
+                .calls_in(renderer, end)
+                .iter()
+                .any(|&(_, target)| renderers.contains(&target) && target != renderer)
         {
             continue;
         }

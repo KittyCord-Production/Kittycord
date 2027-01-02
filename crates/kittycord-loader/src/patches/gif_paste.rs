@@ -1,7 +1,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::locate::{functions_referencing, x86_entry};
+use iced_x86::Code;
+
+use super::locate::{functions_referencing, x86_code, x86_entry};
 use crate::api::settings_model;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
@@ -28,7 +30,16 @@ pub fn locate_gif_paste(image: &Image) -> Result<usize, String> {
         let mut callers: Vec<usize> = image
             .callers(func)
             .into_iter()
-            .filter_map(|site| image.function_start(site))
+            .filter_map(|site| {
+                let start = image.function_start(site)?;
+                let end = image.function_bounds(start)?.1;
+                let decoded = x86_code(image, start, end).into_iter().any(|ins| {
+                    ins.ip() as usize == site
+                        && ins.code() == Code::Call_rel32_64
+                        && ins.near_branch_target() as usize == func
+                });
+                decoded.then_some(start)
+            })
             .collect();
         callers.sort_unstable();
         callers.dedup();

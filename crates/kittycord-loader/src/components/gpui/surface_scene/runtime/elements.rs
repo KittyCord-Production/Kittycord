@@ -384,7 +384,7 @@ fn quad_tint_preserves_the_native_fade_and_geometry() {
 
 #[test]
 fn scene_callers_distinguish_glyphs_icons_and_images() {
-    for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+    for fixture in ["KITTYCORD_TEST_PE", "KITTYCORD_TEST_ELF", "KITTYCORD_TEST_MACHO"] {
         let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
             continue;
         };

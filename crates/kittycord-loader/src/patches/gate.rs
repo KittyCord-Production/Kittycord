@@ -83,7 +83,8 @@ fn access(image: &Image) -> Result<usize, String> {
                 image.read(site, 20).is_some_and(|code| {
                     let mut after = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
                         .into_iter()
-                        .skip(1);
+                        .skip(1)
+                        .filter(|ins| ins.mnemonic() != Mnemonic::Nop);
                     after.next().is_some_and(|ins| {
                         ins.mnemonic() == Mnemonic::Cmp
                             && ins.op0_register() == Register::AL

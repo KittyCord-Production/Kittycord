@@ -29,27 +29,38 @@ fn slot_args(abi: Abi) -> Option<(crate::utils::ops::Reg, crate::utils::ops::Reg
     }
 }
 
+fn shifted_slot_args(abi: Abi) -> Option<(crate::utils::ops::Reg, crate::utils::ops::Reg)> {
+    let registers = flow::argument_registers(abi);
+    Some((*registers.get(1)?, *registers.get(2)?))
+}
+
 fn checked_none(image: &Image, func: usize) -> bool {
     let Some((start, end)) = image.function_bounds(func) else {
         return false;
     };
-    ops::code(image, start, end).into_iter().any(|insn| {
-        matches!(
-            insn.op,
-            Op::Compare {
-                lhs: Operand::Imm(255),
-                ..
-            } | Op::Compare {
-                rhs: Operand::Imm(255),
-                ..
-            }
-        )
-    })
+    let has_none = |(start, end): (usize, usize)| {
+        ops::code(image, start, end).into_iter().any(|insn| {
+            matches!(
+                insn.op,
+                Op::Compare {
+                    lhs: Operand::Imm(255),
+                    ..
+                } | Op::Compare {
+                    rhs: Operand::Imm(255),
+                    ..
+                }
+            )
+        })
+    };
+    has_none((start, end))
+        || image
+            .calls_in(start, end)
+            .into_iter()
+            .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
+            .any(has_none)
 }
 
-pub fn locate_div_id(image: &Image) -> Result<usize, String> {
-    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("div id"))?;
-    let (id_arg, len_arg) = slot_args(abi).ok_or("div id has no argument registers")?;
+fn carousel_calls(image: &Image, id_arg: crate::utils::ops::Reg, len_arg: crate::utils::ops::Reg) -> Vec<usize> {
     let mut calls = BTreeSet::new();
     for hit in image.find(CAROUSEL_ID) {
         let mut loaders: BTreeSet<usize> = image
@@ -81,7 +92,20 @@ pub fn locate_div_id(image: &Image) -> Result<usize, String> {
             });
         }
     }
-    let calls: Vec<usize> = calls.into_iter().collect();
+    calls.into_iter().collect()
+}
+
+fn locate_div_id_entry(image: &Image) -> Result<(usize, bool), String> {
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("div id"))?;
+    let (id_arg, len_arg) = slot_args(abi).ok_or("div id has no argument registers")?;
+    let mut calls = carousel_calls(image, id_arg, len_arg);
+    let mut self_return = false;
+    // Newer builds make Div::id a method on the Div, so the id and length move one argument earlier.
+    if calls.is_empty() && !image.arm64 {
+        let (id_arg, len_arg) = shifted_slot_args(abi).ok_or("div id has no argument registers")?;
+        calls = carousel_calls(image, id_arg, len_arg);
+        self_return = true;
+    }
     let [div_id] = calls[..] else {
         return Err(format!(
             "Div::id call with the carousel id matched {} times",
@@ -91,10 +115,16 @@ pub fn locate_div_id(image: &Image) -> Result<usize, String> {
     if !checked_none(image, div_id) {
         return Err("Div::id element_id check failed".to_owned());
     }
-    Ok(div_id)
+    Ok((div_id, self_return))
+}
+
+#[cfg(test)]
+fn locate_div_id(image: &Image) -> Result<usize, String> {
+    locate_div_id_entry(image).map(|(target, _)| target)
 }
 
 type DivIdFn = extern "C-unwind" fn(*mut c_void, *mut c_void, *const u8, usize) -> *mut c_void;
+type DivIdSelfFn = extern "C-unwind" fn(*mut c_void, *const u8, usize) -> *mut c_void;
 
 fn hidden(id: &[u8]) -> bool {
     (id == b"dm-nitro-row" && crate::plugin_api::tweaks::Tweak::DmNitro.active())
@@ -112,6 +142,15 @@ extern "C-unwind" fn detour(out: *mut c_void, div: *mut c_void, id: *const u8, l
     out
 }
 
+extern "C-unwind" fn detour_self(div: *mut c_void, id: *const u8, len: usize) -> *mut c_void {
+    let original: DivIdSelfFn = unsafe { std::mem::transmute(TRAMP.load(Ordering::Acquire)) };
+    let out = original(div, id, len);
+    if !out.is_null() && !id.is_null() && len > 0 && hidden(unsafe { std::slice::from_raw_parts(id, len) }) {
+        crate::components::gpui::hide_div(out.cast::<u8>());
+    }
+    out
+}
+
 pub fn refresh() {
     crate::components::gpui::redraw_workspace();
 }
@@ -121,16 +160,22 @@ pub fn ready() -> bool {
 }
 
 pub fn install(image: &Image) -> String {
-    let target = match locate_div_id(image) {
-        Ok(target) => target,
+    let (target, self_return) = match locate_div_id_entry(image) {
+        Ok(found) => found,
         Err(error) => return format!("div id: {error}"),
     };
-    if let Err(refusal) = arguments::forwards(image, target, 4) {
+    let arguments = if self_return { 3 } else { 4 };
+    if let Err(refusal) = arguments::forwards(image, target, arguments) {
         return format!("div id: {}", refusal.describe("hook target"));
     }
     #[cfg(target_arch = "x86_64")]
     {
-        match unsafe { crate::utils::hook::Hook::install(target, detour as *const () as usize, &TRAMP) } {
+        let entry = if self_return {
+            detour_self as *const () as usize
+        } else {
+            detour as *const () as usize
+        };
+        match unsafe { crate::utils::hook::Hook::install(target, entry, &TRAMP) } {
             Ok(hook) => {
                 std::mem::forget(hook);
                 READY.store(true, Ordering::Release);
