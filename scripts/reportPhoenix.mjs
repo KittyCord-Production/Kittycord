@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { brotliDecompressSync, constants } from "node:zlib";
 
 const [repoArg, ...channels] = process.argv.slice(2);
@@ -17,6 +18,7 @@ if (!repoArg || !channels.length) {
 }
 
 const repo = resolve(repoArg);
+const run = promisify(execFile);
 
 async function get(url) {
     const res = await fetch(url, { signal: AbortSignal.timeout(10 * 60_000) });
@@ -94,17 +96,18 @@ function parse(output) {
     };
 }
 
-function test(exe, log) {
+async function test(exe, log) {
     const env = { ...process.env, KITTYCORD_TEST_PE: exe, EQUICORD_TEST_PE: exe, KITTYCORD_SURVEY_PINS: "1" };
     delete env.WEBHOOK_URL;
-    const run = spawnSync("cargo", ["test", "-q", "-p", "kittycord-loader", "--", "--test-threads=1"], {
+    const { stdout, stderr } = await run("cargo", ["test", "-q", "-p", "kittycord-loader", "--", "--test-threads=1"], {
         cwd: repo,
         env,
-        encoding: "utf8",
         maxBuffer: 256 * 1024 * 1024
+    }).catch(e => {
+        if (typeof e.code !== "number") throw e;
+        return e;
     });
-    if (run.error) throw run.error;
-    const output = `${run.stderr}\n${run.stdout}`.replace(/\r\n/g, "\n");
+    const output = `${stderr}\n${stdout}`.replace(/\r\n/g, "\n");
     writeFileSync(log, output);
     return parse(output);
 }
@@ -162,7 +165,7 @@ for (const channel of channels) {
     const entry = {};
     try {
         entry.version = await download(channel, exe);
-        entry.result = test(exe, join(dir, "run.log"));
+        entry.result = await test(exe, join(dir, "run.log"));
     } catch (e) {
         entry.error = e.message;
     } finally {
